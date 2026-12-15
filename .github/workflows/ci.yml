@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # The repositories use SHA-256 objects, which plain `git clone` handles; check out by
+      # hand rather than with actions/checkout.
+      - name: Check out this repository
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git clone "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gerbers-tools-rust
+          cd gerbers-tools-rust
+          git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch origin "${GITHUB_REF}"
+          git checkout --detach "${GITHUB_SHA}"
+      # ecad-model comes from a sibling checkout of pcb-viewer-rust: the branch with the same
+      # name when there is one, otherwise main. Set SIBLING_REPO_TOKEN (read access to
+      # pcb-viewer-rust) when that repository is private.
+      - name: Check out pcb-viewer-rust next to it
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
+        run: |
+          url="https://x-access-token:${TOKEN}@github.com/FlamboyantEngineer/pcb-viewer-rust.git"
+          git clone --depth 1 --branch "$BRANCH" "$url" pcb-viewer-rust \
+            || git clone --depth 1 "$url" pcb-viewer-rust
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Format
+        working-directory: gerbers-tools-rust
+        run: cargo fmt --all --check
+      - name: Clippy
+        working-directory: gerbers-tools-rust
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        working-directory: gerbers-tools-rust
+        run: cargo test

@@ -425,14 +425,19 @@ impl Plotter {
             s.parse::<f64>().unwrap_or(0.0)
         } else {
             let neg = s.starts_with('-');
-            let digits: String = s.chars().filter(char::is_ascii_digit).collect();
+            // Read the digits as one integer, without building a string. Trailing-zero
+            // omission pads the digits on the right to the full width.
+            let mut count = 0usize;
+            let mut int = 0u128;
+            for d in s.bytes().filter(u8::is_ascii_digit) {
+                int = int.saturating_mul(10).saturating_add(u128::from(d - b'0'));
+                count += 1;
+            }
             let total = self.int_digits + self.dec_digits;
-            let digits = if self.omit_trailing && digits.len() < total {
-                format!("{digits:0<total$}")
-            } else {
-                digits
-            };
-            let n: f64 = digits.parse().unwrap_or(0.0);
+            if self.omit_trailing && count < total {
+                int = int.saturating_mul(10u128.saturating_pow((total - count) as u32));
+            }
+            let n = int as f64;
             let v = n / 10f64.powi(self.dec_digits as i32);
             if neg { -v } else { v }
         };

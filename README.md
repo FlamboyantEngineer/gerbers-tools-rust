@@ -10,6 +10,9 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
 - Excellon drill files: units and zero suppression, tool tables, plated and non-plated files,
   slots (`G85`) and routed slots.
 - Layer identification from X2 `FileFunction`, then KiCad, Protel/Altium and Eagle file names.
+- Gerber job files (`.gbrjob`) with ordered layer functions and companion drills.
+  Call `group_files` to discover sets from workspace-relative paths, then `read_group`
+  with the documents in one group to load its artwork and drills.
 - The outline layer is assembled into board outlines and cut-outs.
 
 ```rust

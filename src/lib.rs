@@ -14,6 +14,7 @@
 pub mod aperture;
 pub mod excellon;
 pub mod gerber;
+mod groups;
 pub mod layers;
 
 use ecad_model::board::{Board, Drill, Graphic, Hole};
@@ -21,6 +22,7 @@ use ecad_model::geometry::{Shape, Stroke};
 use ecad_model::layer::{Layer, LayerInfo};
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
+pub use groups::{GerberGroup, group_files, read_group};
 pub use layers::{FileKind, identify};
 
 /// One input file: its name and contents.
@@ -38,14 +40,21 @@ pub struct SourceFile<'a> {
 /// Gerber layers are kept as user layers, named after their file.
 pub fn read_set(files: &[SourceFile<'_>]) -> Design {
     let name = files.first().map_or("gerbers", |f| f.name);
+    read_layers(name, files.iter().copied().map(|f| (f, None)))
+}
+
+fn read_layers<'a>(
+    name: &str,
+    files: impl IntoIterator<Item = (SourceFile<'a>, Option<&'a str>)>,
+) -> Design {
     let mut design = Design::new(SourceFormat::Gerber, name);
     let mut board = Board::default();
     let mut user = 0u8;
     let mut inner: Vec<(u8, Layer)> = Vec::new();
     let mut outline_shapes: Vec<Shape> = Vec::new();
     let mut outline_layer_graphics: Vec<Graphic> = Vec::new();
-    for f in files {
-        let kind = identify(f.name, f.text);
+    for (f, function) in files {
+        let kind = layers::identify_with(f.name, f.text, function);
         match kind {
             FileKind::Drill { plated } => {
                 let d = excellon::read(f.text);
@@ -89,7 +98,7 @@ pub fn read_set(files: &[SourceFile<'_>]) -> Design {
                     ));
                 }
                 let layer = layer.unwrap_or_else(|| {
-                    user += 1;
+                    user = user.saturating_add(1);
                     Layer::User(user)
                 });
                 if let Layer::Copper(n) = layer

@@ -1,0 +1,331 @@
+//! Group fabrication files by manifest and board name, without opening artwork.
+
+use crate::{SourceFile, layers::is_gerber_extension};
+use ecad_model::Design;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// One board's ordered fabrication sources, relative to the workspace root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GerberGroup {
+    /// Manifest or first loose layer.
+    pub path: String,
+    /// Board stem, or folder for mixed generic layer names.
+    pub name: String,
+    /// The manifest, if present, followed by artwork and drills.
+    pub documents: Vec<String>,
+}
+
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+fn ext(path: &str) -> &str {
+    file_name(path).rsplit_once('.').map_or("", |(_, e)| e)
+}
+fn is_job(path: &str) -> bool {
+    ext(path).eq_ignore_ascii_case("gbrjob")
+}
+fn is_source(path: &str) -> bool {
+    let e = ext(path);
+    is_gerber_extension(e)
+        || matches!(
+            e.to_ascii_lowercase().as_str(),
+            "drl" | "xln" | "exc" | "drd" | "txt_drl" | "nc" | "tap"
+        )
+}
+fn valid_path(path: &str) -> bool {
+    !path.contains([':', '\\', '\0'])
+        && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
+const SEP: [char; 4] = ['-', '_', '.', ' '];
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+// KiCad exports both canonical layer names and newer display names.
+fn board_name(path: &str) -> &str {
+    let file = file_name(path);
+    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    let Some((head, last)) = stem.rsplit_once(SEP).filter(|(s, _)| !s.is_empty()) else {
+        return stem;
+    };
+    let last = last.to_ascii_lowercase();
+    if is_job(path) {
+        return if last == "job" { head } else { stem };
+    }
+    if matches!(
+        last.as_str(),
+        "margin" | "pth" | "npth" | "drill" | "outline" | "top" | "bottom"
+    ) {
+        return head;
+    }
+    let Some((base, prev)) = head.rsplit_once(SEP).filter(|(s, _)| !s.is_empty()) else {
+        return stem;
+    };
+    let prev = prev.to_ascii_lowercase();
+    let layer = matches!(prev.as_str(), "f" | "b") || prev.strip_prefix("in").is_some_and(digits);
+    match (prev.as_str(), last.as_str()) {
+        (
+            _,
+            "cu" | "mask" | "paste" | "silks" | "silkscreen" | "fab" | "crtyd" | "courtyard"
+            | "adhes" | "adhesive",
+        ) if layer => base,
+        ("edge", "cuts")
+        | ("user", "drawings" | "comments" | "eco1" | "eco2")
+        | ("dwgs" | "cmts" | "eco1" | "eco2", "user") => base,
+        ("user", n) if digits(n) => base,
+        ("drl", "map") => base
+            .rsplit_once(SEP)
+            .filter(|(s, k)| {
+                !s.is_empty() && (k.eq_ignore_ascii_case("pth") || k.eq_ignore_ascii_case("npth"))
+            })
+            .map_or(base, |(s, _)| s),
+        _ => stem,
+    }
+}
+
+// Never open arbitrary manifest references. Resolve against supplied files,
+// accepting a case-insensitive match only when unambiguous.
+#[derive(Default)]
+struct Sources<'a> {
+    paths: BTreeSet<&'a str>,
+    folded: BTreeMap<String, Option<&'a str>>,
+}
+impl<'a> Sources<'a> {
+    fn new(paths: impl Iterator<Item = &'a str>) -> Self {
+        let mut sources = Self::default();
+        for path in paths.filter(|p| valid_path(p) && is_source(p)) {
+            if sources.paths.insert(path) {
+                sources
+                    .folded
+                    .entry(path.to_lowercase())
+                    .and_modify(|p| *p = None)
+                    .or_insert(Some(path));
+            }
+        }
+        sources
+    }
+    fn resolve(&self, job: &str, reference: &str) -> Option<&'a str> {
+        if reference.starts_with(['/', '\\']) || reference.contains([':', '\0']) {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for part in folder(job).split('/').chain(reference.split(['/', '\\'])) {
+            match part {
+                "" | "." => (),
+                ".." => {
+                    parts.pop()?;
+                }
+                _ => parts.push(part),
+            }
+        }
+        let path = parts.join("/");
+        self.paths
+            .get(path.as_str())
+            .copied()
+            .or_else(|| self.folded.get(&path.to_lowercase()).copied().flatten())
+    }
+}
+
+struct Manifest<'a> {
+    paths: Vec<&'a str>,
+    functions: BTreeMap<&'a str, Option<String>>,
+}
+
+fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manifest<'a>, String> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|_| format!("{job} must contain valid JSON"))?;
+    let entries = value
+        .get("FilesAttributes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{job} must list its fabrication layers in FilesAttributes"))?;
+    let mut paths = Vec::new();
+    let mut functions = BTreeMap::new();
+    for item in entries {
+        let Some(path) = item
+            .get("Path")
+            .and_then(Value::as_str)
+            .and_then(|p| sources.resolve(job, p))
+        else {
+            continue;
+        };
+        let function = match item.get("FileFunction") {
+            Some(Value::String(v)) => Some(v.clone()),
+            Some(Value::Array(v)) => v
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()
+                .map(|tokens| tokens.join(",")),
+            _ => None,
+        };
+        if functions.insert(path, function).is_none() {
+            paths.push(path);
+        }
+    }
+    if paths.is_empty() {
+        return Err(format!("{job} has no available fabrication layers"));
+    }
+    Ok(Manifest { paths, functions })
+}
+
+// KiCad commonly leaves drills out of FilesAttributes. Only add matching
+// drill files in the job's own directory.
+fn matching_drills<'a>(
+    job: &str,
+    layers: &[&str],
+    candidates: impl Iterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    let names: BTreeSet<_> = std::iter::once(job)
+        .chain(layers.iter().copied())
+        .map(|path| board_name(path).to_lowercase())
+        .collect();
+    candidates
+        .filter(|p| {
+            folder(p) == folder(job)
+                && (ext(p).eq_ignore_ascii_case("drl") || ext(p).eq_ignore_ascii_case("xln"))
+                && names.contains(&board_name(p).to_lowercase())
+        })
+        .collect()
+}
+
+/// Discovers jobs and loose sets from workspace-relative, slash-separated paths.
+/// Only job manifests are fetched. Broken jobs are kept individually, so
+/// [`read_group`] reports their errors when opened. Jobs can share artwork.
+pub fn group_files(
+    paths: &[String],
+    mut read_job: impl FnMut(&str) -> Option<Arc<Vec<u8>>>,
+) -> Vec<GerberGroup> {
+    let sources = Sources::new(paths.iter().map(String::as_str));
+    let mut groups = Vec::new();
+    let mut claimed = BTreeSet::new();
+    let mut jobs = Vec::new();
+    for path in paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| valid_path(p) && is_job(p))
+    {
+        let layers = read_job(path)
+            .and_then(|b| manifest(path, &b, &sources).ok())
+            .map(|m| m.paths)
+            .unwrap_or_default();
+        claimed.extend(layers.iter().copied());
+        jobs.push((path, layers));
+    }
+    let mut folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for &path in sources.paths.difference(&claimed) {
+        folders.entry(folder(path)).or_default().push(path);
+    }
+    for (job, mut layers) in jobs {
+        if !layers.is_empty()
+            && let Some(files) = folders.get(folder(job))
+        {
+            let drills = matching_drills(job, &layers, files.iter().copied());
+            claimed.extend(drills.iter().copied());
+            layers.extend(drills);
+        }
+        groups.push(GerberGroup {
+            path: job.to_owned(),
+            name: board_name(job).to_owned(),
+            documents: std::iter::once(job)
+                .chain(layers)
+                .map(str::to_owned)
+                .collect(),
+        });
+    }
+    for (dir, mut loose) in folders {
+        loose.retain(|p| !claimed.contains(p));
+        if loose.is_empty() {
+            continue;
+        }
+        let mut stems: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for &path in &loose {
+            stems
+                .entry(board_name(path).to_lowercase())
+                .or_default()
+                .push(path);
+        }
+        // Generic names like top.gtl and bottom.gbl share a view until
+        // the exports identify more than one multi-file board.
+        let split = stems.values().filter(|g| g.len() > 1).count() > 1;
+        let mixed = stems.len() > 1 && !split;
+        let sets = if split {
+            stems.into_values().collect()
+        } else {
+            vec![loose]
+        };
+        for files in sets {
+            let name = if mixed {
+                if dir.is_empty() {
+                    "Gerbers"
+                } else {
+                    file_name(dir)
+                }
+            } else {
+                board_name(files[0])
+            };
+            groups.push(GerberGroup {
+                path: files[0].to_owned(),
+                name: name.to_owned(),
+                documents: files.into_iter().map(str::to_owned).collect(),
+            });
+        }
+    }
+    groups.sort_by(|a, b| a.path.cmp(&b.path));
+    groups
+}
+
+/// Reads one [`GerberGroup`] from its ordered workspace-relative documents.
+/// X2 attributes take precedence over manifest file functions.
+///
+/// # Errors
+///
+/// Returns an error for missing layers, malformed JSON or multiple jobs.
+pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, String> {
+    let Some(first) = files.first() else {
+        return Err("No fabrication files available".to_owned());
+    };
+    if files[1..].iter().any(|f| is_job(f.name)) {
+        return Err("Expected a single Gerber job as the first document".to_owned());
+    }
+    let name = file_name(first.name);
+    if !is_job(first.name) {
+        let layers = files.iter().map(|f| {
+            (
+                SourceFile {
+                    name: file_name(f.name),
+                    text: f.text,
+                },
+                None,
+            )
+        });
+        return Ok(crate::read_layers(name, layers));
+    }
+    let sources = Sources::new(files.iter().map(|f| f.name));
+    let mut job = manifest(first.name, first.text.as_bytes(), &sources)?;
+    let drills = matching_drills(
+        first.name,
+        &job.paths,
+        sources
+            .paths
+            .iter()
+            .copied()
+            .filter(|p| !job.functions.contains_key(p)),
+    );
+    job.paths.extend(drills);
+    let texts: BTreeMap<_, _> = files.iter().map(|f| (f.name, f.text)).collect();
+    let base = first.name.strip_suffix(name).unwrap_or("");
+    let layers = job.paths.into_iter().map(|path| {
+        let layer = SourceFile {
+            name: path.strip_prefix(base).unwrap_or(path),
+            text: texts[path],
+        };
+        (layer, job.functions.get(path).and_then(Option::as_deref))
+    });
+    Ok(crate::read_layers(name, layers))
+}

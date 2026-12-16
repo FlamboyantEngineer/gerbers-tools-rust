@@ -152,3 +152,47 @@ pub fn read_set(files: &[SourceFile<'_>]) -> Design {
 pub fn read_file(name: &str, text: &str) -> Design {
     read_set(&[SourceFile { name, text }])
 }
+
+#[cfg(test)]
+mod golden {
+    //! Guards for refactors: the whole model read from every fixture must not change. The hash
+    //! is of the model's `Debug` text; when a deliberate change alters the output, check the
+    //! difference and paste the new value from the failure message.
+
+    fn fnv(h: u64, text: &str) -> u64 {
+        text.bytes()
+            .fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                files(&p, out);
+            } else if p.extension().is_some_and(|x| x != "md") {
+                out.push(p);
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_models_are_unchanged() {
+        let mut paths = Vec::new();
+        files(std::path::Path::new("tests/fixtures"), &mut paths);
+        paths.sort();
+        assert!(paths.len() > 60);
+        let mut all = 0xcbf2_9ce4_8422_2325;
+        let mut each = Vec::new();
+        for p in &paths {
+            let text = std::fs::read_to_string(p).unwrap();
+            let name = p.file_name().unwrap().to_str().unwrap();
+            let one = format!("{:?}", crate::read_file(name, &text));
+            all = fnv(all, &one);
+            each.push(format!("{name} {:#018x}", fnv(0xcbf2_9ce4_8422_2325, &one)));
+        }
+        assert_eq!(
+            all, 0xb775_5ac7_1cf9_0fa9,
+            "models changed, hash is now {all:#018x}: {each:#?}"
+        );
+    }
+}

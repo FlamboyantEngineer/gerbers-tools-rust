@@ -37,6 +37,15 @@ jobs:
           git clone --depth 1 --branch "$BRANCH" "$url" pcb-viewer-rust \
             || git clone --depth 1 --branch dev "$url" pcb-viewer-rust \
             || git clone --depth 1 "$url" pcb-viewer-rust
+      # pcb-viewer-rust's workspace includes ecad-egui, which needs rusty-components next to it:
+      # the branch with the same name when there is one, otherwise its development branch.
+      - name: Check out rusty-components next to it
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          url="https://github.com/FlamboyantEngineer/rusty-components.git"
+          git clone --depth 1 --branch "$BRANCH" "$url" rusty-components \
+            || git clone --depth 1 --branch dev "$url" rusty-components
 
       - uses: dtolnay/rust-toolchain@stable
         with:

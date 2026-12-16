@@ -1,6 +1,7 @@
 //! RS-274X Gerber (with X2 attributes): parsing and plotting into shapes.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, Shape};
 
@@ -50,6 +51,9 @@ struct Plotter {
     multi_quadrant: bool,
     aperture: Option<i32>,
     apertures: HashMap<i32, Aperture>,
+    /// The flashed pieces of each aperture, worked out at its first flash. Redefining an
+    /// aperture drops its entry.
+    flashes: HashMap<i32, Rc<[Exposed]>>,
     macros: HashMap<String, Macro>,
     clear: bool,
     mirror_x: bool,
@@ -80,6 +84,7 @@ pub fn read(text: &str) -> Image {
         multi_quadrant: true,
         aperture: None,
         apertures: HashMap::new(),
+        flashes: HashMap::new(),
         macros: HashMap::new(),
         clear: false,
         mirror_x: false,
@@ -190,8 +195,7 @@ impl Plotter {
                         && let Some((Some(d), items)) = self.stack.pop()
                     {
                         self.blocks.push(items);
-                        self.apertures
-                            .insert(d, Aperture::Block(self.blocks.len() - 1));
+                        self.define(d, Aperture::Block(self.blocks.len() - 1));
                     }
                 } else if let Some(d) = rest.strip_prefix('D').and_then(|d| d.parse().ok()) {
                     self.stack.push((Some(d), Vec::new()));
@@ -273,6 +277,11 @@ impl Plotter {
                 Aperture::Macro(m.instantiate(&vals, self.to_nm))
             }
         };
+        self.define(d, ap);
+    }
+
+    fn define(&mut self, d: i32, ap: Aperture) {
+        self.flashes.remove(&d);
         self.apertures.insert(d, ap);
     }
 
@@ -425,14 +434,19 @@ impl Plotter {
             s.parse::<f64>().unwrap_or(0.0)
         } else {
             let neg = s.starts_with('-');
-            let digits: String = s.chars().filter(char::is_ascii_digit).collect();
+            // Read the digits as one integer, without building a string. Trailing-zero
+            // omission pads the digits on the right to the full width.
+            let mut count = 0usize;
+            let mut int = 0u64;
+            for d in s.bytes().filter(u8::is_ascii_digit) {
+                int = int.saturating_mul(10).saturating_add(u64::from(d - b'0'));
+                count += 1;
+            }
             let total = self.int_digits + self.dec_digits;
-            let digits = if self.omit_trailing && digits.len() < total {
-                format!("{digits:0<total$}")
-            } else {
-                digits
-            };
-            let n: f64 = digits.parse().unwrap_or(0.0);
+            if self.omit_trailing && count < total {
+                int = int.saturating_mul(10u64.saturating_pow((total - count) as u32));
+            }
+            let n = int as f64;
             let v = n / 10f64.powi(self.dec_digits as i32);
             if neg { -v } else { v }
         };
@@ -553,13 +567,16 @@ impl Plotter {
     }
 
     fn flash(&mut self, at: Point) {
-        let Some(ap) = self.aperture.and_then(|a| self.apertures.get(&a)).cloned() else {
+        let Some((d, ap)) = self
+            .aperture
+            .and_then(|d| self.apertures.get(&d).map(|ap| (d, ap)))
+        else {
             self.out
                 .warnings
                 .push("flash without a selected aperture".to_owned());
             return;
         };
-        if let Aperture::Block(b) = ap {
+        if let Aperture::Block(b) = *ap {
             let items: Vec<Item> = self.blocks[b].clone();
             for mut it in items {
                 it.shape = self.place_shape(&it.shape, at);
@@ -571,15 +588,20 @@ impl Plotter {
             }
             return;
         }
-        let pieces = merge_holes(ap.pieces());
-        for (piece, dark) in pieces {
+        // Same aperture, same pieces: work them out once, then only place them.
+        let pieces = Rc::clone(
+            self.flashes
+                .entry(d)
+                .or_insert_with(|| merge_holes(ap.pieces()).into()),
+        );
+        for (piece, dark) in pieces.iter() {
             let shape = match piece {
                 Piece::Circle { center, radius } => Shape::Circle {
-                    center: self.place_point(center, at),
-                    radius: (radius as f64 * self.scale).round() as Coord,
+                    center: self.place_point(*center, at),
+                    radius: (*radius as f64 * self.scale).round() as Coord,
                 },
                 Piece::Outline { outline, holes } => Shape::Polygon(Polygon {
-                    outline: self.place_contour(&outline, at),
+                    outline: self.place_contour(outline, at),
                     holes: holes.iter().map(|h| self.place_contour(h, at)).collect(),
                 }),
             };
@@ -836,5 +858,45 @@ mod tests {
     fn step_and_repeat_copies() {
         let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,1*%%SRX2Y3I5.0J5.0*%D10*X0Y0D03*%SR*%M02*");
         assert_eq!(img.items.len(), 6);
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    fn fnv(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// Flashes the same apertures under changing transforms, polarity and a redefinition, in
+    /// every coordinate spelling.
+    #[test]
+    fn flashes_and_coordinates_are_unchanged() {
+        let leading = "%FSLAX36Y36*%%MOMM*%\
+            %ADD10C,1X0.4*%%ADD11R,2X1*%%ADD12O,2X1X0.5*%%ADD13P,2X6X15*%\
+            %AMTHERM*7,0,0,3,2,0.5,45*%%ADD14THERM*%\
+            D10*X0Y0D03*X1500000Y-250000D03*D11*X+2000000Y2000000D03*\
+            %LMX*%D11*X3000000Y0D03*%LMXY*%%LR30*%D12*X4000000Y0D03*%LS0.5*%D13*X5000000Y0D03*\
+            %LMN*%%LR0*%%LS1*%%LPC*%D14*X6000000Y0D03*%LPD*%\
+            %ADD10R,0.3X0.3*%D10*X7000000Y0D03*X7.5Y1.25D03*\
+            D10*X0Y0D02*X1000000Y1000000D01*M02*";
+        let trailing = "%FSTAX24Y24*%%MOIN*%%ADD10C,0.01*%D10*X01Y-01D03*X12345Y1D03*X-0Y0D03*M02*";
+        let incremental = "%FSLIX33Y33*%%MOMM*%%ADD10C,0.1*%D10*X1000Y1000D03*X1000Y-500D03*M02*";
+        let got: Vec<u64> = [leading, trailing, incremental]
+            .iter()
+            .map(|t| fnv(&format!("{:?}", read(t))))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                0x7039_13e0_a394_e7e1,
+                0x1e83_f68a_6d7d_b20b,
+                0xdc3f_0727_5644_caa2
+            ],
+            "{got:#x?}"
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! RS-274X Gerber (with X2 attributes): parsing and plotting into shapes.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, Shape};
 
@@ -50,6 +51,9 @@ struct Plotter {
     multi_quadrant: bool,
     aperture: Option<i32>,
     apertures: HashMap<i32, Aperture>,
+    /// The flashed pieces of each aperture, worked out at its first flash. Redefining an
+    /// aperture drops its entry.
+    flashes: HashMap<i32, Rc<[Exposed]>>,
     macros: HashMap<String, Macro>,
     clear: bool,
     mirror_x: bool,
@@ -80,6 +84,7 @@ pub fn read(text: &str) -> Image {
         multi_quadrant: true,
         aperture: None,
         apertures: HashMap::new(),
+        flashes: HashMap::new(),
         macros: HashMap::new(),
         clear: false,
         mirror_x: false,
@@ -190,8 +195,7 @@ impl Plotter {
                         && let Some((Some(d), items)) = self.stack.pop()
                     {
                         self.blocks.push(items);
-                        self.apertures
-                            .insert(d, Aperture::Block(self.blocks.len() - 1));
+                        self.define(d, Aperture::Block(self.blocks.len() - 1));
                     }
                 } else if let Some(d) = rest.strip_prefix('D').and_then(|d| d.parse().ok()) {
                     self.stack.push((Some(d), Vec::new()));
@@ -273,6 +277,11 @@ impl Plotter {
                 Aperture::Macro(m.instantiate(&vals, self.to_nm))
             }
         };
+        self.define(d, ap);
+    }
+
+    fn define(&mut self, d: i32, ap: Aperture) {
+        self.flashes.remove(&d);
         self.apertures.insert(d, ap);
     }
 
@@ -558,13 +567,16 @@ impl Plotter {
     }
 
     fn flash(&mut self, at: Point) {
-        let Some(ap) = self.aperture.and_then(|a| self.apertures.get(&a)).cloned() else {
+        let Some((d, ap)) = self
+            .aperture
+            .and_then(|d| self.apertures.get(&d).map(|ap| (d, ap)))
+        else {
             self.out
                 .warnings
                 .push("flash without a selected aperture".to_owned());
             return;
         };
-        if let Aperture::Block(b) = ap {
+        if let Aperture::Block(b) = *ap {
             let items: Vec<Item> = self.blocks[b].clone();
             for mut it in items {
                 it.shape = self.place_shape(&it.shape, at);
@@ -576,15 +588,20 @@ impl Plotter {
             }
             return;
         }
-        let pieces = merge_holes(ap.pieces());
-        for (piece, dark) in pieces {
+        // Same aperture, same pieces: work them out once, then only place them.
+        let pieces = Rc::clone(
+            self.flashes
+                .entry(d)
+                .or_insert_with(|| merge_holes(ap.pieces()).into()),
+        );
+        for (piece, dark) in pieces.iter() {
             let shape = match piece {
                 Piece::Circle { center, radius } => Shape::Circle {
-                    center: self.place_point(center, at),
-                    radius: (radius as f64 * self.scale).round() as Coord,
+                    center: self.place_point(*center, at),
+                    radius: (*radius as f64 * self.scale).round() as Coord,
                 },
                 Piece::Outline { outline, holes } => Shape::Polygon(Polygon {
-                    outline: self.place_contour(&outline, at),
+                    outline: self.place_contour(outline, at),
                     holes: holes.iter().map(|h| self.place_contour(h, at)).collect(),
                 }),
             };

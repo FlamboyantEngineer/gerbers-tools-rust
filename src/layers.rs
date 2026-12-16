@@ -277,6 +277,12 @@ mod tests {
                 plated: Some(false)
             }
         );
+        // An aperture macro can be an outline primitive on any layer.
+        assert_eq!(identify("outline-primitive.gbr", G), FileKind::Gerber(None));
+        assert_eq!(
+            identify("board-outline.gbr", G),
+            FileKind::Gerber(Some(Layer::BoardOutline))
+        );
         assert_eq!(identify("readme.txt", "hello"), FileKind::Unknown);
     }
 

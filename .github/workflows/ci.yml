@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
 
 permissions:
@@ -26,7 +26,7 @@ jobs:
           git fetch --depth 1 origin "${GITHUB_SHA}" || git fetch origin "${GITHUB_REF}"
           git checkout --detach "${GITHUB_SHA}"
       # ecad-model comes from a sibling checkout of pcb-viewer-rust: the branch with the same
-      # name when there is one, otherwise main. Set SIBLING_REPO_TOKEN (read access to
+      # name when there is one, then dev, then main. Set SIBLING_REPO_TOKEN (read access to
       # pcb-viewer-rust) when that repository is private.
       - name: Check out pcb-viewer-rust next to it
         env:
@@ -35,6 +35,7 @@ jobs:
         run: |
           url="https://x-access-token:${TOKEN}@github.com/FlamboyantEngineer/pcb-viewer-rust.git"
           git clone --depth 1 --branch "$BRANCH" "$url" pcb-viewer-rust \
+            || git clone --depth 1 --branch dev "$url" pcb-viewer-rust \
             || git clone --depth 1 "$url" pcb-viewer-rust
 
       - uses: dtolnay/rust-toolchain@stable

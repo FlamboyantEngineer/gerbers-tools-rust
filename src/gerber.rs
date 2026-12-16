@@ -319,7 +319,7 @@ impl Plotter {
                 let d = Point::new(di * i64::from(ix), dj * i64::from(iy));
                 for it in &base {
                     let mut c = it.clone();
-                    c.shape = translate_shape(&c.shape, d);
+                    c.shape = c.shape.translated(d);
                     self.current().push(c);
                 }
             }
@@ -634,24 +634,7 @@ impl Plotter {
     }
 
     fn place_contour(&self, c: &Contour, at: Point) -> Contour {
-        let flip = self.mirror_x ^ self.mirror_y;
-        Contour {
-            start: self.place_point(c.start, at),
-            segments: c
-                .segments
-                .iter()
-                .map(|s| match *s {
-                    PathSegment::Line { to } => PathSegment::Line {
-                        to: self.place_point(to, at),
-                    },
-                    PathSegment::Arc { center, to, sweep } => PathSegment::Arc {
-                        center: self.place_point(center, at),
-                        to: self.place_point(to, at),
-                        sweep: if flip { -sweep } else { sweep },
-                    },
-                })
-                .collect(),
-        }
+        c.mapped(|p| self.place_point(p, at), self.mirror_x ^ self.mirror_y)
     }
 
     fn place_shape(&self, s: &Shape, at: Point) -> Shape {
@@ -689,7 +672,7 @@ impl Plotter {
                 outline: self.place_contour(&p.outline, at),
                 holes: p.holes.iter().map(|h| self.place_contour(h, at)).collect(),
             }),
-            other => translate_shape(other, at),
+            other => other.translated(at),
         }
     }
 }
@@ -750,30 +733,6 @@ fn sweep(from: Point, to: Point, center: Point, ccw: bool) -> f64 {
         Shape::Arc { sweep, .. } => sweep,
         _ => 0.0,
     }
-}
-
-fn translate_shape(s: &Shape, d: Point) -> Shape {
-    let mut s = s.clone();
-    match &mut s {
-        Shape::Line { start, end } => {
-            *start = *start + d;
-            *end = *end + d;
-        }
-        Shape::Arc { center, .. }
-        | Shape::Circle { center, .. }
-        | Shape::Ellipse { center, .. } => *center = *center + d,
-        Shape::Rect { min, max, .. } => {
-            *min = *min + d;
-            *max = *max + d;
-        }
-        Shape::Polyline { points } => points.iter_mut().for_each(|p| *p = *p + d),
-        Shape::Polygon(p) => {
-            p.outline.translate(d);
-            p.holes.iter_mut().for_each(|h| h.translate(d));
-        }
-        Shape::Bezier { points } => points.iter_mut().for_each(|p| *p = *p + d),
-    }
-    s
 }
 
 /// Andrew's monotone chain.

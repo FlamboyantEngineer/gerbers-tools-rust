@@ -16,12 +16,68 @@ pub enum FileKind {
     Unknown,
 }
 
+/// Whether an extension (without its leading dot) identifies Gerber artwork.
+/// This includes legacy Protel, Eagle and KiCad exports. Excellon drills and
+/// job manifests are not artwork.
+pub fn is_gerber_extension(extension: &str) -> bool {
+    let ext = extension.to_ascii_lowercase();
+    let numbered = |prefix: &str, allow_zero: bool| {
+        ext.strip_prefix(prefix).is_some_and(|number| {
+            !number.is_empty()
+                && (allow_zero || !number.starts_with('0'))
+                && number.bytes().all(|c| c.is_ascii_digit())
+        })
+    };
+    matches!(
+        ext.as_str(),
+        "gbr"
+            | "ger"
+            | "gerber"
+            | "grb"
+            | "pho"
+            | "art"
+            | "gtl"
+            | "gbl"
+            | "gto"
+            | "gbo"
+            | "gts"
+            | "gbs"
+            | "gtp"
+            | "gbp"
+            | "gta"
+            | "gba"
+            | "gko"
+            | "gml"
+            | "gmb"
+            | "gm"
+            | "gd1"
+            | "gg1"
+            | "cmp"
+            | "sol"
+            | "stc"
+            | "sts"
+            | "plc"
+            | "pls"
+            | "crc"
+            | "crs"
+            | "gpt"
+            | "gpb"
+            | "gbx"
+    ) || numbered("gm", true)
+        || numbered("gp", false)
+        || numbered("g", false)
+}
+
 /// Identifies a file from its contents (X2 attributes first) and then its name.
 pub fn identify(name: &str, text: &str) -> FileKind {
+    identify_with(name, text, None)
+}
+
+pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) -> FileKind {
     let head: String = text.chars().take(4096).collect();
     let lower_name = name.to_ascii_lowercase();
     let is_gerber =
-        head.contains("%FS") || head.contains("%MO") || head.contains("G04") && head.contains("D0");
+        text.contains("%FS") || head.contains("%MO") || head.contains("G04") && head.contains("D0");
     let is_drill = !is_gerber
         && (head.trim_start().starts_with("M48")
             || head.lines().any(|l| {
@@ -46,107 +102,114 @@ pub fn identify(name: &str, text: &str) -> FileKind {
     if !is_gerber {
         return FileKind::Unknown;
     }
-    if let Some(layer) = from_file_function(&head) {
+    // A layer's own X2 attribute, including one saved as a G04 comment,
+    // supersedes any file function provided by the job.
+    let function = text
+        .split_once("TF.FileFunction,")
+        .map(|(_, rest)| rest)
+        .or(job_function);
+    if let Some(layer) = function.and_then(from_file_function) {
         return FileKind::Gerber(Some(layer));
     }
     FileKind::Gerber(from_name(&lower_name))
 }
 
-fn side(v: Option<&str>) -> Side {
-    if v.is_some_and(|s| s.eq_ignore_ascii_case("Bot")) {
-        Side::Bottom
-    } else {
-        Side::Top
-    }
-}
-
-fn from_file_function(head: &str) -> Option<Layer> {
-    let line = head.lines().find(|l| l.contains("TF.FileFunction,"))?;
-    let start = line.find("TF.FileFunction,")? + "TF.FileFunction,".len();
-    let body = line[start..].trim_end_matches(['%', '*', '\r']);
-    let body = body.split('*').next().unwrap_or(body);
-    let v: Vec<&str> = body.split(',').collect();
-    let kind = v.first()?.to_ascii_lowercase();
-    Some(match kind.as_str() {
-        "copper" => {
-            let n: u8 = v
-                .get(1)
-                .and_then(|l| l.trim_start_matches(['L', 'l']).parse().ok())
-                .unwrap_or(1);
-            match v.get(2).map(|s| s.to_ascii_lowercase()) {
-                Some(s) if s == "top" => Layer::Copper(0),
-                Some(s) if s == "bot" => Layer::Copper(255),
-                _ => Layer::Copper(n.saturating_sub(1).max(1)),
-            }
+fn from_file_function(rest: &str) -> Option<Layer> {
+    let body = rest.split(['*', '\r', '\n']).next()?;
+    let mut tokens = body.split(',').map(str::trim);
+    let kind = tokens.next()?.to_ascii_lowercase();
+    let mut side = None;
+    let mut level = None;
+    for token in tokens {
+        if token.eq_ignore_ascii_case("top") {
+            side = Some(Side::Top);
+        } else if token.eq_ignore_ascii_case("bot") || token.eq_ignore_ascii_case("bottom") {
+            side = Some(Side::Bottom);
+        } else if let Some(n) = token
+            .strip_prefix(['L', 'l'])
+            .and_then(|s| s.parse::<u8>().ok())
+        {
+            level = Some(n);
         }
-        "soldermask" => Layer::SolderMask(side(v.get(1).copied())),
-        "legend" => Layer::Silkscreen(side(v.get(1).copied())),
-        "paste" => Layer::SolderPaste(side(v.get(1).copied())),
-        "glue" => Layer::Adhesive(side(v.get(1).copied())),
+    }
+    let face = side.unwrap_or(Side::Top);
+    Some(match kind.as_str() {
+        "copper" => match side {
+            Some(Side::Top) => Layer::TOP_COPPER,
+            Some(Side::Bottom) => Layer::BOTTOM_COPPER,
+            None => {
+                let index = level?.checked_sub(1)?;
+                if index > 253 {
+                    return None;
+                }
+                Layer::Copper(index)
+            }
+        },
+        "soldermask" => Layer::SolderMask(face),
+        "legend" => Layer::Silkscreen(face),
+        "paste" | "solderpaste" => Layer::SolderPaste(face),
+        "glue" => Layer::Adhesive(face),
         "profile" => Layer::BoardOutline,
-        "assemblydrawing" | "component" => Layer::Fabrication(side(v.get(1).copied())),
+        "assemblydrawing" | "component" => Layer::Fabrication(face),
         "keep-out" | "keepout" => Layer::KeepOut,
         "plated" | "nonplated" | "drillmap" => Layer::Drill,
         _ => return None,
     })
 }
 
+// Two outer layers must still fit in the model's u8 copper count.
+fn inner_number(number: &str) -> Option<u8> {
+    number.parse().ok().filter(|n| (1..=253).contains(n))
+}
+
 fn from_name(name: &str) -> Option<Layer> {
-    let ext = name.rsplit('.').next().unwrap_or("");
-    let stem = name.strip_suffix(ext).unwrap_or(name);
-    let has = |s: &str| stem.contains(s);
-    // KiCad: <project>-F_Cu.gbr and friends.
-    for (sep, side) in [
-        ("f_", Side::Top),
-        ("b_", Side::Bottom),
-        ("f.", Side::Top),
-        ("b.", Side::Bottom),
-    ] {
-        let k = |s: &str| has(&format!("-{sep}{s}")) || has(&format!("_{sep}{s}"));
-        if k("cu") {
-            return Some(if side == Side::Top {
-                Layer::Copper(0)
-            } else {
-                Layer::Copper(255)
-            });
-        }
-        if k("mask") {
-            return Some(Layer::SolderMask(side));
-        }
-        if k("silk") {
-            return Some(Layer::Silkscreen(side));
-        }
-        if k("paste") {
-            return Some(Layer::SolderPaste(side));
-        }
-        if k("fab") {
-            return Some(Layer::Fabrication(side));
-        }
-        if k("crtyd") || k("courtyard") {
-            return Some(Layer::Courtyard(side));
-        }
-        if k("adhes") {
-            return Some(Layer::Adhesive(side));
+    let file = name.rsplit(['/', '\\']).next()?;
+    let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
+    // Both modern and canonical KiCad names use the final two tokens.
+    // A matching project name or parent directory is not a layer suffix.
+    let mut words = stem.rsplit(['-', '_', '.', ' ']);
+    let kind = words.next()?;
+    let prefix = words.next().unwrap_or("");
+    if matches!(prefix, "f" | "b") {
+        let side = if prefix == "f" {
+            Side::Top
+        } else {
+            Side::Bottom
+        };
+        match kind {
+            "cu" => {
+                return Some(if side == Side::Top {
+                    Layer::TOP_COPPER
+                } else {
+                    Layer::BOTTOM_COPPER
+                });
+            }
+            "mask" => return Some(Layer::SolderMask(side)),
+            "silk" | "silks" | "silkscreen" => return Some(Layer::Silkscreen(side)),
+            "paste" => return Some(Layer::SolderPaste(side)),
+            "fab" => return Some(Layer::Fabrication(side)),
+            "crtyd" | "courtyard" => return Some(Layer::Courtyard(side)),
+            "adhes" | "adhesive" => return Some(Layer::Adhesive(side)),
+            _ => {}
         }
     }
-    if let Some(i) = stem.find("-in").or_else(|| stem.find("_in")) {
-        let digits: String = stem[i + 3..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        if let Ok(n) = digits.parse::<u8>()
-            && stem[i + 3 + digits.len()..].starts_with(['_', '.'])
-        {
-            return Some(Layer::Copper(n.max(1)));
-        }
+    if kind == "cu"
+        && let Some(n) = prefix.strip_prefix("in").and_then(inner_number)
+    {
+        return Some(Layer::Copper(n));
     }
-    if has("edge_cuts") || has("edge.cuts") || has("outline") || has("profile") {
+    if matches!(kind, "outline" | "profile") || (prefix == "edge" && kind == "cuts") {
         return Some(Layer::BoardOutline);
+    }
+    if prefix == "drl" && kind == "map" {
+        return Some(Layer::Drill);
     }
     // Protel / Altium extensions.
     let layer = match ext {
         "gtl" | "cmp" | "top" => Layer::Copper(0),
         "gbl" | "sol" | "bot" => Layer::Copper(255),
+        "gta" => Layer::Adhesive(Side::Top),
+        "gba" => Layer::Adhesive(Side::Bottom),
         "gto" | "plc" => Layer::Silkscreen(Side::Top),
         "gbo" | "pls" => Layer::Silkscreen(Side::Bottom),
         "gts" | "stc" => Layer::SolderMask(Side::Top),
@@ -157,11 +220,9 @@ fn from_name(name: &str) -> Option<Layer> {
         _ => {
             if let Some(n) = ext.strip_prefix("gm").and_then(|d| d.parse::<u8>().ok()) {
                 Layer::Mechanical(n)
-            } else if let Some(n) = ext.strip_prefix('g').and_then(|d| d.parse::<u8>().ok()) {
-                Layer::Copper(n.max(1))
             } else {
-                let n = ext.strip_prefix("gp").and_then(|d| d.parse::<u8>().ok())?;
-                Layer::Copper(n.max(1))
+                let number = ext.strip_prefix("gp").or_else(|| ext.strip_prefix('g'))?;
+                Layer::Copper(inner_number(number)?)
             }
         }
     };
@@ -217,5 +278,82 @@ mod tests {
             }
         );
         assert_eq!(identify("readme.txt", "hello"), FileKind::Unknown);
+    }
+
+    #[test]
+    fn discovers_numbered_artwork_and_adhesives() {
+        for ext in [
+            "gbr", "GERBER", "grb", "gta", "GBA", "g27", "gp3", "GP12", "gm20",
+        ] {
+            assert!(is_gerber_extension(ext), "{ext}");
+        }
+        for ext in [
+            "", "gp", "g0", "gp01", "gptx", "g7.tmp", "gbrjob", "drl", "xln",
+        ] {
+            assert!(!is_gerber_extension(ext), "{ext}");
+        }
+        for (name, layer) in [
+            ("main.GP12", Layer::Copper(12)),
+            ("main.gta", Layer::Adhesive(Side::Top)),
+            ("main.GBA", Layer::Adhesive(Side::Bottom)),
+            ("main.B-Adhesive.gbr", Layer::Adhesive(Side::Bottom)),
+            ("main F Courtyard.gbr", Layer::Courtyard(Side::Top)),
+            ("main-In7-Cu.gbr", Layer::Copper(7)),
+            ("main-PTH-drl_map.gbr", Layer::Drill),
+            ("outline-F_Cu/main.gbl", Layer::BOTTOM_COPPER),
+        ] {
+            assert_eq!(identify(name, G), FileKind::Gerber(Some(layer)), "{name}");
+        }
+    }
+
+    #[test]
+    fn x2_resolves_level_and_side_aliases() {
+        for (function, layer) in [
+            ("Copper,L1", Layer::TOP_COPPER),
+            ("Copper, L4, Bottom", Layer::BOTTOM_COPPER),
+            ("Copper,L3,Inr", Layer::Copper(2)),
+            ("SolderPaste,Bot", Layer::SolderPaste(Side::Bottom)),
+            ("Paste, Top", Layer::SolderPaste(Side::Top)),
+            ("Legend,Bottom", Layer::Silkscreen(Side::Bottom)),
+        ] {
+            let text = format!("%TF.FileFunction,{function}*%{G}");
+            assert_eq!(
+                identify("main.gtl", &text),
+                FileKind::Gerber(Some(layer)),
+                "{function}"
+            );
+        }
+    }
+
+    #[test]
+    fn npth_artwork_and_drills_keep_their_own_geometry() {
+        use crate::{SourceFile, read_set};
+        use ecad_model::geometry::Point;
+        // An artwork format command can follow a long plot header.
+        let plot = format!(
+            "G04 {}*%FSLAX24Y24*%%MOMM*%%TF.FileFunction,NonPlated,1,2,NPTH*%%ADD10C,1.6*%D10*X200000Y100000D03*M02*",
+            "x".repeat(4096)
+        );
+        let board = read_set(&[
+            SourceFile {
+                name: "board-NPTH.gbr",
+                text: &plot,
+            },
+            SourceFile {
+                name: "board-NPTH.drl",
+                text: "M48\nMETRIC\nT01C1.6\n%\nT01\nX20.0Y10.0\nM30\n",
+            },
+        ])
+        .board
+        .unwrap();
+        assert_eq!(board.graphics.len(), 1);
+        assert_eq!(board.graphics[0].layer, Layer::Drill);
+        assert_eq!(board.holes.len(), 1);
+        assert!(!board.holes[0].drill.plated);
+        assert_eq!(board.holes[0].position, Point::new(20_000_000, 10_000_000));
+        assert_eq!(
+            board.graphics[0].shape.bbox().center(),
+            board.holes[0].position
+        );
     }
 }

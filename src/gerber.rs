@@ -437,14 +437,14 @@ impl Plotter {
             // Read the digits as one integer, without building a string. Trailing-zero
             // omission pads the digits on the right to the full width.
             let mut count = 0usize;
-            let mut int = 0u128;
+            let mut int = 0u64;
             for d in s.bytes().filter(u8::is_ascii_digit) {
-                int = int.saturating_mul(10).saturating_add(u128::from(d - b'0'));
+                int = int.saturating_mul(10).saturating_add(u64::from(d - b'0'));
                 count += 1;
             }
             let total = self.int_digits + self.dec_digits;
             if self.omit_trailing && count < total {
-                int = int.saturating_mul(10u128.saturating_pow((total - count) as u32));
+                int = int.saturating_mul(10u64.saturating_pow((total - count) as u32));
             }
             let n = int as f64;
             let v = n / 10f64.powi(self.dec_digits as i32);

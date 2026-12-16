@@ -1,0 +1,30 @@
+[package]
+name = "gerber-tools"
+description = "Reads Gerber (RS-274X, X2) and Excellon drill files into the format-neutral ecad-model board"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/FlamboyantEngineer/gerbers-tools-rust"
+
+[dependencies]
+ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+similar_names = "allow"
+assigning_clones = "allow"
+many_single_char_names = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"

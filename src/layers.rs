@@ -70,6 +70,10 @@ pub fn is_gerber_extension(extension: &str) -> bool {
 
 /// Identifies a file from its contents (X2 attributes first) and then its name.
 pub fn identify(name: &str, text: &str) -> FileKind {
+    identify_with(name, text, None)
+}
+
+pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) -> FileKind {
     let head: String = text.chars().take(4096).collect();
     let lower_name = name.to_ascii_lowercase();
     let is_gerber =
@@ -98,15 +102,19 @@ pub fn identify(name: &str, text: &str) -> FileKind {
     if !is_gerber {
         return FileKind::Unknown;
     }
-    if let Some(layer) = from_file_function(text) {
+    // A layer's own X2 attribute, including one saved as a G04 comment,
+    // supersedes any file function provided by the job.
+    let function = text
+        .split_once("TF.FileFunction,")
+        .map(|(_, rest)| rest)
+        .or(job_function);
+    if let Some(layer) = function.and_then(from_file_function) {
         return FileKind::Gerber(Some(layer));
     }
     FileKind::Gerber(from_name(&lower_name))
 }
 
-fn from_file_function(text: &str) -> Option<Layer> {
-    // X2 attributes can also appear inside G04 comments in legacy artwork.
-    let (_, rest) = text.split_once("TF.FileFunction,")?;
+fn from_file_function(rest: &str) -> Option<Layer> {
     let body = rest.split(['*', '\r', '\n']).next()?;
     let mut tokens = body.split(',').map(str::trim);
     let kind = tokens.next()?.to_ascii_lowercase();

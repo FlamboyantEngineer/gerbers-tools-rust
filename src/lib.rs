@@ -600,7 +600,8 @@ mod set_tests {
             "f-Edge_Cuts.gbr",
             "%FSLAX24Y24*%%MOMM*%%ADD10C,4*%D10*X0Y0D03*M02*",
         )]);
-        assert!(d.board.unwrap().outlines.is_empty());
+        let outlines = d.board.unwrap().outlines;
+        assert!(outlines.is_empty(), "{outlines:?}");
     }
 
     #[test]
@@ -676,7 +677,7 @@ mod set_tests {
         assert!(b.holes.iter().all(|h| h.drill.plated));
         assert_eq!(b.holes[0].drill.diameter, 400_000);
         assert_eq!(b.holes[2].drill.slot_length, Some(3_000_000));
-        assert!(b.graphics.is_empty());
+        assert!(b.graphics.is_empty(), "{:?}", b.graphics);
         // With the Excellon file of the same holes, they count once.
         let drl = "M48\nMETRIC\nT1C0.4\n%\nT1\nX1.0Y1.0\nX2.0Y1.0\nM30\n";
         let b = set(&[("b-PTH-drl.gbr", pth), ("b-PTH.drl", drl)])
@@ -686,7 +687,7 @@ mod set_tests {
         // A drill map stays artwork.
         let map = pth.replace("Plated,1,2,PTH,Drill", "Drillmap");
         let b = set(&[("b-drl_map.gbr", &map)]).board.unwrap();
-        assert!(b.holes.is_empty());
+        assert!(b.holes.is_empty(), "{:?}", b.holes);
         assert_eq!(b.graphics.len(), 3);
     }
 

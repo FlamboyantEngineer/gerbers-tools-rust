@@ -700,16 +700,10 @@ mod review_tests {
         let d = read("M48\nMETRIC\nT1C1.0\n%\nT1\nX125Y5\nM30\n");
         assert_eq!(d.holes[0].start, Point::new(125_000, 5_000));
         // Declared files and decimal coordinates say nothing.
-        assert!(
-            read("M48\nMETRIC,TZ\nT1C1.0\n%\nT1\nX125Y5\nM30\n")
-                .warnings
-                .is_empty()
-        );
-        assert!(
-            read("M48\nMETRIC\nT1C1.0\n%\nT1\nX1.25Y5.0\nM30\n")
-                .warnings
-                .is_empty()
-        );
+        let warnings = read("M48\nMETRIC,TZ\nT1C1.0\n%\nT1\nX125Y5\nM30\n").warnings;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let warnings = read("M48\nMETRIC\nT1C1.0\n%\nT1\nX1.25Y5.0\nM30\n").warnings;
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     /// GB13: `M71`/`M72` switch the default digits too; `ICI` makes coordinates relative.
@@ -729,7 +723,7 @@ mod review_tests {
         let dia: Vec<_> = d.holes.iter().map(|h| h.diameter).collect();
         assert_eq!(dia, [711_200, 1_016_000]);
         let d = read("M48\nMETRIC\nT1C1.0\n%\nT2\nX1.0Y1.0\nX2.0Y1.0\nM30\n");
-        assert!(d.holes.is_empty());
+        assert!(d.holes.is_empty(), "{:?}", d.holes);
         assert_eq!(d.warnings.len(), 1);
         assert_eq!(d.warnings[0].code, "gerber.drill.undefined-tool");
         assert_eq!(d.warnings[0].count, 2);
@@ -813,6 +807,7 @@ mod review_tests {
         let d = read_bytes(b"M48\nMETRIC\nT1C1.0\n%\nT1\nX1\xe9.0Y1.0\nM30\n");
         assert_eq!(d.holes.len(), 1);
         // An empty NPTH file is not a problem.
-        assert!(read("M48\nMETRIC\n%\nM30\n").warnings.is_empty());
+        let warnings = read("M48\nMETRIC\n%\nM30\n").warnings;
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

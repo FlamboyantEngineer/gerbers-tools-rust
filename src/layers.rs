@@ -458,7 +458,7 @@ mod tests {
         .unwrap();
         // The Gerber drill file is read as holes (GB16); its hole duplicates the Excellon one
         // and counts once.
-        assert!(board.graphics.is_empty());
+        assert!(board.graphics.is_empty(), "{:?}", board.graphics);
         assert_eq!(board.layers.len(), 1);
         assert_eq!(board.layers[0].layer, Layer::Drill);
         assert_eq!(board.holes.len(), 1);

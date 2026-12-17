@@ -1139,7 +1139,7 @@ mod robustness_tests {
         assert_eq!(codes(&read(&neg)), ["gerber.gerber.macro"]);
         let img = read("%FSLAX24Y24*%%MOMM*%%AMX*4,1,3000000000,0,0*%%ADD10X*%D10*X0Y0D03*M02*");
         assert_eq!(codes(&img), ["gerber.gerber.macro"]);
-        assert!(img.items.is_empty());
+        assert!(img.items.is_empty(), "{:?}", img.items);
     }
 
     #[test]
@@ -1152,11 +1152,11 @@ mod robustness_tests {
         assert_eq!(codes(&img), ["gerber.gerber.limit"]);
         // Repeats of nothing cost nothing.
         let img = read("%FSLAX24Y24*%%MOMM*%%SRX4000000000Y4000000000I1J1*%%SR*%M02*");
-        assert!(img.items.is_empty());
+        assert!(img.items.is_empty(), "{:?}", img.items);
         // A legitimate panel still gives every copy.
         let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*%SRX10Y10I5J5*%X0Y0D03*%SR*%M02*");
         assert_eq!(img.items.len(), 100);
-        assert!(img.warnings.is_empty());
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
     }
 
     #[test]
@@ -1257,7 +1257,7 @@ mod behaviour_tests {
         let img = read(
             "%FSLAX24Y24*%%MOMM*%%AMNOTCH*21,1,2,1,0,0,0*21,0,1,1,1,0,0*%%ADD11NOTCH*%%LPC*%D11*X0Y0D03*M02*",
         );
-        assert!(!img.items.is_empty());
+        assert!(!img.items.is_empty(), "the image has no items");
         assert!(img.items.iter().all(|i| i.clear));
     }
 
@@ -1343,7 +1343,7 @@ mod behaviour_tests {
             matches!(img.items[0].shape, Shape::Circle { center, .. } if center == Point::new(1_000_000, 2_000_000))
         );
         let img = read("%FSLAX24Y24*%%MOMM*%%MIA0B0*%%IR0*%%ASAXBY*%%SFA1B1*%M02*");
-        assert!(img.warnings.is_empty());
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
         let img = read("%FSLAX24Y24*%%MOMM*%%MIA1B0*%%IR90*%M02*");
         assert_eq!(img.warnings.len(), 2);
         assert!(

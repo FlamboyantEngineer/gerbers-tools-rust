@@ -8,7 +8,8 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
   multi quadrant mode, polarity (clear shapes stay as clear graphics; exposure off inside a
   macro is resolved within the aperture), mirroring, rotation and scaling of apertures, X2 file
   and object attributes (layer function, net names, file polarity), also written as
-  `G04 #@!` comments.
+  `G04 #@!` comments. A draw with a zero-size aperture carries no image: its path is stored
+  not stroked (negative `Stroke.width`), never as a hairline.
 - Input is read as bytes: a byte order mark is skipped and nothing outside ASCII can make the
   reader fail. Expansion is bounded (step and repeat, nested blocks, macro expressions), with a
   diagnostic when a limit is hit. Diagnostics use `gerber.<gerber|drill|layers|group>.<name>`

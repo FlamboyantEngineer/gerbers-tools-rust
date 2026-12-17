@@ -570,6 +570,26 @@ mod set_tests {
         X0Y0D02*\nX50000000Y0D01*\nX50000000Y30000000D01*\nX0Y30000000D01*\nX0Y50000D01*\n\
         X12000000Y10000000D02*\nG03X12000000Y10000000I-2000000J0D01*\nM02*\n";
 
+    /// DR18 (R10): a profile drawn with a zero-size aperture still gives the outline, and its
+    /// drawings are stored not stroked, so `Stroke.width == 0` keeps meaning hairline.
+    #[test]
+    fn zero_size_draws_are_stored_not_stroked() {
+        let profile = "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Profile,NP*%\n%ADD10C,0*%\nD10*\n\
+            X0Y0D02*\nX50000000Y0D01*\nX50000000Y30000000D01*\nX0Y30000000D01*\nX0Y0D01*\nM02*\n";
+        let d = set(&[("z-Edge_Cuts.gbr", profile)]);
+        let b = d.board.as_ref().unwrap();
+        assert_eq!(b.graphics.len(), 4);
+        assert!(b.graphics.iter().all(|g| g.stroke.is_none() && !g.filled));
+        assert_eq!(b.outlines.len(), 1);
+        assert!(
+            d.diagnostics
+                .iter()
+                .any(|g| g.code == "gerber.gerber.zero-size-draw"),
+            "{:?}",
+            d.diagnostics
+        );
+    }
+
     #[test]
     fn an_open_outline_is_not_replaced_by_another_closed_shape() {
         let d = set(&[("gap-Edge_Cuts.gbr", GAP)]);

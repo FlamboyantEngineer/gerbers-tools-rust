@@ -241,6 +241,7 @@ fn read_layers<'a>(
                 component: None,
                 net,
                 clear: it.clear,
+                keepout: None,
             });
         }
     }
@@ -398,9 +399,9 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
                     diameter: h.diameter,
                     slot_length: (length > 0.0).then(|| length.round() as i64 + h.diameter),
                     plated: h.plated.unwrap_or(true),
+                    slot_rotation: dy.atan2(dx).to_degrees(),
                     ..Drill::default()
                 },
-                rotation: dy.atan2(dx).to_degrees(),
                 span,
             });
         }
@@ -882,7 +883,7 @@ mod golden {
             each.push(format!("{name} {:#018x}", fnv(0xcbf2_9ce4_8422_2325, &one)));
         }
         assert_eq!(
-            all, 0xc1a2_d963_0977_acd8,
+            all, 0x76ed_58d6_d59d_946b,
             "models changed, hash is now {all:#018x}: {each:#?}"
         );
     }

@@ -16,7 +16,8 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
   diagnostic when a limit is hit. Diagnostics use `gerber.<gerber|drill|layers|group>.<name>`
   codes, one per kind with a count.
 - Excellon drill files: units and zero suppression (with the generator's default and a note
-  when undeclared), tool tables, plating per tool, repeat codes, slots (`G85`), routed lines and
+  when undeclared; when such a file's holes fall outside the artwork, the decimal point is
+  moved by one or two places to the reading that fits, with a note), tool tables, plating per tool, repeat codes, slots (`G85`), routed lines and
   arcs, and the layer pair of blind and buried drill files. Gerber X2 drill files also become
   holes.
 - Layer identification from X2 `FileFunction`, then KiCad, Protel/Altium and Eagle file names.

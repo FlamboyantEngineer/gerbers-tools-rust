@@ -1,0 +1,172 @@
+//! Problems found while reading one file, merged by kind.
+
+use std::collections::HashMap;
+
+use ecad_model::Severity;
+
+/// One kind of problem found while reading a file. Repeats of the same problem are merged into
+/// one entry with a count, so a file with a thousand identical defects yields one warning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    /// Diagnostic code, `gerber.<gerber|drill|layers|group>.<kebab-name>`.
+    pub code: &'static str,
+    /// Severity of the diagnostic made from it.
+    pub severity: Severity,
+    /// Message of the first occurrence.
+    pub message: String,
+    /// How many times it occurred (at least 1).
+    pub count: usize,
+}
+
+impl Warning {
+    /// The message with the repeat count, for a diagnostic.
+    pub fn text(&self) -> String {
+        if self.count > 1 {
+            format!("{} ({} times)", self.message, self.count)
+        } else {
+            self.message.clone()
+        }
+    }
+}
+
+/// Collects warnings, merging identical ones.
+#[derive(Debug, Default)]
+pub(crate) struct Warnings {
+    list: Vec<Warning>,
+    index: HashMap<(&'static str, String), usize>,
+}
+
+impl Warnings {
+    /// Records a warning.
+    pub(crate) fn warn(&mut self, code: &'static str, message: impl Into<String>) {
+        self.add(code, Severity::Warning, message.into());
+    }
+
+    /// Records an informational note.
+    pub(crate) fn info(&mut self, code: &'static str, message: impl Into<String>) {
+        self.add(code, Severity::Info, message.into());
+    }
+
+    fn add(&mut self, code: &'static str, severity: Severity, message: String) {
+        if let Some(&i) = self.index.get(&(code, message.clone())) {
+            self.list[i].count += 1;
+        } else {
+            self.index.insert((code, message.clone()), self.list.len());
+            self.list.push(Warning {
+                code,
+                severity,
+                message,
+                count: 1,
+            });
+        }
+    }
+
+    /// The warnings in order of first occurrence.
+    pub(crate) fn into_vec(self) -> Vec<Warning> {
+        self.list
+    }
+}
+
+/// Largest coordinate magnitude accepted, in nanometres (100 m). Larger values are clamped, so
+/// that sums of a few coordinates can never overflow.
+pub(crate) const COORD_LIMIT: i64 = 100_000_000_000;
+
+/// Converts floating nanometres to a coordinate: rounded, clamped to [`COORD_LIMIT`], and 0
+/// for a non-finite value.
+pub(crate) fn to_coord(v: f64) -> i64 {
+    if v.is_finite() {
+        v.round().clamp(-(COORD_LIMIT as f64), COORD_LIMIT as f64) as i64
+    } else {
+        0
+    }
+}
+
+/// Makes a point from floating nanometres with [`to_coord`].
+pub(crate) fn point(x: f64, y: f64) -> ecad_model::Point {
+    ecad_model::Point::new(to_coord(x), to_coord(y))
+}
+
+/// Strips a UTF-8 byte order mark.
+pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+/// Decodes a fixed-point coordinate written without a decimal point: `digits` are the ASCII
+/// characters of the number (sign included), `int`/`dec` the declared digit counts, and
+/// `pad_right` says that trailing zeros were omitted (so the digits are padded on the right to
+/// the full width). A number with a decimal point is read as written. Returns file units.
+pub(crate) fn fixed_point(text: &[u8], int: usize, dec: usize, pad_right: bool) -> f64 {
+    if text.contains(&b'.') {
+        return std::str::from_utf8(text)
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+    }
+    let neg = text.first() == Some(&b'-');
+    let mut count = 0usize;
+    let mut value = 0f64;
+    for d in text.iter().filter(|b| b.is_ascii_digit()) {
+        value = value * 10.0 + f64::from(d - b'0');
+        count += 1;
+    }
+    let total = int.saturating_add(dec);
+    if pad_right && count < total {
+        value *= 10f64.powi((total - count).min(30) as i32);
+    }
+    let v = value / 10f64.powi(dec.min(30) as i32);
+    let v = if v.is_finite() { v } else { 0.0 };
+    if neg { -v } else { v }
+}
+
+/// Splits a block such as `X100Y-20D01` into (letter, number text) pairs. The number is the run
+/// of digits, signs and dots after the letter. Bytes that are not ASCII letters start no word
+/// and are returned as letter `0`, so a caller can report them.
+pub(crate) fn words(block: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut k = 0;
+    std::iter::from_fn(move || {
+        let &c = block.get(k)?;
+        k += 1;
+        let start = k;
+        while k < block.len() && matches!(block[k], b'0'..=b'9' | b'-' | b'+' | b'.') {
+            k += 1;
+        }
+        let letter = if c.is_ascii() {
+            c.to_ascii_uppercase()
+        } else {
+            0
+        };
+        Some((letter, &block[start..k]))
+    })
+}
+
+/// Parses an ASCII integer.
+pub(crate) fn int<T: std::str::FromStr>(text: &[u8]) -> Option<T> {
+    std::str::from_utf8(text).ok()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_point_decodes_both_zero_rules() {
+        assert!((fixed_point(b"0125", 2, 4, true) - 1.25).abs() < 1e-12);
+        assert!((fixed_point(b"-0125", 2, 4, false) + 0.0125).abs() < 1e-12);
+        assert!((fixed_point(b"1.5", 2, 4, false) - 1.5).abs() < 1e-12);
+        // Absurd digit counts neither panic nor allocate.
+        assert!(fixed_point(b"1", 3_000_000_000, 4, true).is_finite());
+        assert!(fixed_point(&[b'9'; 400], 2, 4, false).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn merges_repeats() {
+        let mut w = Warnings::default();
+        w.warn("gerber.gerber.x", "a");
+        w.warn("gerber.gerber.x", "a");
+        w.warn("gerber.gerber.x", "b");
+        let v = w.into_vec();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].text(), "a (2 times)");
+    }
+}

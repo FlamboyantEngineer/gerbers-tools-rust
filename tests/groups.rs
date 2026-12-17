@@ -73,7 +73,7 @@ fn job_preserves_layer_order_and_only_attaches_matching_drills() {
             Layer::Silkscreen(Side::Bottom),
             Layer::SolderPaste(Side::Top),
             Layer::BOTTOM_COPPER,
-            Layer::Drill,
+            // Both drill files draw the one drill layer, listed once.
             Layer::Drill
         ]
     );
@@ -171,4 +171,66 @@ fn loose_boards_group_by_repeated_stems_and_generic_files_by_folder() {
         assert_eq!(set.documents.len(), count);
         assert_eq!(set.path, set.documents[0]);
     }
+}
+
+/// GB23 and GB4: the job's general specs and file polarity reach the board.
+#[test]
+fn job_specs_and_polarity_reach_the_board() {
+    let job = r#"{"GeneralSpecs":{"LayerNumber":4,"BoardThickness":1.2,"Finish":"ENIG"},
+        "FilesAttributes":[
+        {"Path":"b-F_Cu.gbr","FileFunction":"Copper,L1,Top","FilePolarity":"Positive"},
+        {"Path":"b-In1_Cu.gbr","FileFunction":"Copper,L2,Inr","FilePolarity":"Negative"}
+    ]}"#;
+    let plot = "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
+    let board = read_group(&[
+        SourceFile {
+            name: "b-job.gbrjob",
+            text: job,
+        },
+        SourceFile {
+            name: "b-F_Cu.gbr",
+            text: plot,
+        },
+        SourceFile {
+            name: "b-In1_Cu.gbr",
+            text: plot,
+        },
+    ])
+    .unwrap()
+    .board
+    .unwrap();
+    assert_eq!(board.copper_layer_count, 4);
+    assert_eq!(board.thickness, 1_200_000);
+    assert_eq!(board.finish.as_deref(), Some("ENIG"));
+    assert_eq!(board.negative_planes, [Layer::Copper(1)]);
+}
+
+/// GB17: Altium NC drill `.TXT` files and `.dim`/`.top` artwork join their board.
+#[test]
+fn altium_drills_and_legacy_extensions_join_the_board() {
+    let paths = names(&[
+        "fab/board.GTL",
+        "fab/board.GBL",
+        "fab/board.GKO",
+        "fab/board.TXT",
+        "fab/board-RoundHoles.TXT",
+        "fab/board.drl",
+        "fab/board.dim",
+        "fab/board.top",
+        "fab/notes.txt",
+        "readme.txt",
+    ]);
+    let sets = group_files(&paths, |_| None);
+    assert_eq!(sets.len(), 1);
+    let docs = &sets[0].documents;
+    for name in [
+        "fab/board.TXT",
+        "fab/board-RoundHoles.TXT",
+        "fab/board.dim",
+        "fab/board.top",
+    ] {
+        assert!(docs.iter().any(|d| d == name), "{name}: {docs:?}");
+    }
+    assert!(!docs.iter().any(|d| d.ends_with("notes.txt")));
+    assert_eq!(docs.len(), 8);
 }

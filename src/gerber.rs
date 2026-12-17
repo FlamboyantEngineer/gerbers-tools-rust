@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, Shape};
 
-use crate::aperture::{Aperture, Exposed, Macro, Piece};
+use crate::aperture::{self, Aperture, Exposed, Hole, Macro, Piece};
 use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
 
 /// Most objects one image may hold, counting step-and-repeat copies and aperture block
@@ -97,6 +97,11 @@ struct Plotter {
     emitted: usize,
     max_items: usize,
     image_negative: bool,
+    /// The last operation code (1, 2 or 3), repeated by blocks with coordinates only.
+    last_op: i32,
+    /// Deprecated `%SF` scale factors (A, B) and `%OF` offset.
+    image_scale: (f64, f64),
+    image_offset: Point,
     warnings: Warnings,
     out: Image,
 }
@@ -143,6 +148,9 @@ fn read_limited(bytes: &[u8], max_items: usize) -> Image {
         step_repeat: None,
         emitted: 0,
         image_negative: false,
+        last_op: 1,
+        image_scale: (1.0, 1.0),
+        image_offset: Point::ZERO,
         warnings: Warnings::default(),
         out: Image::default(),
     };
@@ -282,7 +290,31 @@ impl Plotter {
                 }
             }
             "IP" => self.image_negative = rest.starts_with("NEG"),
-            "TA" | "IN" | "LN" | "OF" | "SF" | "AS" | "IR" | "MI" => {}
+            "SF" => {
+                let (a, b) = ab(rest);
+                self.image_scale = (a.unwrap_or(1.0), b.unwrap_or(1.0));
+            }
+            "OF" => {
+                let (a, b) = ab(rest);
+                self.image_offset = Point::new(
+                    to_coord(a.unwrap_or(0.0) * self.to_nm),
+                    to_coord(b.unwrap_or(0.0) * self.to_nm),
+                );
+            }
+            "MI" | "IR" | "AS" => {
+                let identity = match code {
+                    "MI" => ab(rest) == (Some(0.0), Some(0.0)) || rest.is_empty(),
+                    "IR" => finite(rest).is_none_or(|r| r == 0.0),
+                    _ => rest == "AXBY" || rest.is_empty(),
+                };
+                if !identity {
+                    self.warnings.warn(
+                        "gerber.gerber.image-transform",
+                        format!("deprecated image transform %{code}{rest}% is ignored"),
+                    );
+                }
+            }
+            "TA" | "IN" | "LN" => {}
             _ => self.unsupported(cmd),
         }
     }
@@ -343,23 +375,23 @@ impl Plotter {
         let ap = match name {
             "C" => Aperture::Circle {
                 diameter: nm(0).unwrap_or(0),
-                hole: nm(1),
+                hole: Hole::from_params(nm(1), nm(2)),
             },
             "R" => Aperture::Rect {
                 w: nm(0).unwrap_or(0),
                 h: nm(1).unwrap_or(0),
-                hole: nm(2),
+                hole: Hole::from_params(nm(2), nm(3)),
             },
             "O" => Aperture::Obround {
                 w: nm(0).unwrap_or(0),
                 h: nm(1).unwrap_or(0),
-                hole: nm(2),
+                hole: Hole::from_params(nm(2), nm(3)),
             },
             "P" => Aperture::Polygon {
                 diameter: nm(0).unwrap_or(0),
                 vertices: vals.get(1).copied().unwrap_or(3.0) as u32,
                 rotation: vals.get(2).copied().unwrap_or(0.0),
-                hole: nm(3),
+                hole: Hole::from_params(nm(3), nm(4)),
             },
             _ => {
                 let Some(m) = self.macros.get(name) else {
@@ -515,7 +547,11 @@ impl Plotter {
             }
             return false;
         }
-        if w == b"M02" || w == b"M00" || w == b"M01" {
+        if w == b"M02" || w == b"M00" {
+            // End of program: gerbview stops reading here too.
+            return true;
+        }
+        if w == b"M01" {
             return false;
         }
         let mut x = None;
@@ -542,10 +578,10 @@ impl Plotter {
                     91 => self.incremental = true,
                     _ => {}
                 },
-                b'X' => x = Some(self.coord(num)),
-                b'Y' => y = Some(self.coord(num)),
-                b'I' => i = Some(self.coord(num)),
-                b'J' => j = Some(self.coord(num)),
+                b'X' => x = Some(self.coord(num, self.image_scale.0)),
+                b'Y' => y = Some(self.coord(num, self.image_scale.1)),
+                b'I' => i = Some(self.coord(num, self.image_scale.0)),
+                b'J' => j = Some(self.coord(num, self.image_scale.1)),
                 b'D' => d = warning::int::<i32>(num),
                 0 => self.warnings.warn(
                     "gerber.gerber.syntax",
@@ -560,9 +596,33 @@ impl Plotter {
                 clamp(self.pos.y + y.unwrap_or(0)),
             )
         } else {
-            Point::new(x.unwrap_or(self.pos.x), y.unwrap_or(self.pos.y))
+            Point::new(
+                x.map_or(self.pos.x, |x| clamp(x + self.image_offset.x)),
+                y.map_or(self.pos.y, |y| clamp(y + self.image_offset.y)),
+            )
         };
-        let offset = Point::new(i.unwrap_or(0), j.unwrap_or(0));
+        let offset =
+            (i.is_some() || j.is_some()).then(|| Point::new(i.unwrap_or(0), j.unwrap_or(0)));
+        let d = match d {
+            Some(op @ 1..=3) => {
+                self.last_op = op;
+                Some(op)
+            }
+            None if x.is_some() || y.is_some() => {
+                // Deprecated: coordinates without an operation repeat the last one.
+                if self.last_op != 1 {
+                    self.warnings.warn(
+                        "gerber.gerber.modal-operation",
+                        format!(
+                            "coordinates without an operation code repeat D0{} (deprecated)",
+                            self.last_op
+                        ),
+                    );
+                }
+                Some(self.last_op)
+            }
+            other => other,
+        };
         match d {
             Some(1) => self.interpolate(target, offset),
             Some(2) => {
@@ -579,18 +639,15 @@ impl Plotter {
                 self.flash(target);
             }
             Some(n) if n >= 10 => self.aperture = Some(n),
-            None if x.is_some() || y.is_some() => {
-                // Deprecated: coordinates without an operation repeat D01.
-                self.interpolate(target, offset);
-            }
             _ => {}
         }
         false
     }
 
-    fn coord(&mut self, s: &[u8]) -> Coord {
+    /// Decodes a coordinate and applies the deprecated `%SF` scale factor of its axis.
+    fn coord(&mut self, s: &[u8], scale: f64) -> Coord {
         let v = warning::fixed_point(s, self.int_digits, self.dec_digits, self.omit_trailing);
-        let nm = v * self.to_nm;
+        let nm = v * self.to_nm * scale;
         if nm.abs() > COORD_LIMIT as f64 {
             self.warnings.warn(
                 "gerber.gerber.coordinate-range",
@@ -600,14 +657,22 @@ impl Plotter {
         to_coord(nm)
     }
 
-    fn interpolate(&mut self, to: Point, offset: Point) {
+    /// A D01 draw to `to`. `offset` is the `(I, J)` of the block, `None` when it has neither:
+    /// an arc mode block without them is drawn straight.
+    fn interpolate(&mut self, to: Point, offset: Option<Point>) {
         let from = self.pos;
         self.pos = to;
-        let arc = match self.interp {
-            Interp::Linear => None,
-            Interp::Cw | Interp::Ccw => Some(self.arc_center(from, to, offset)),
+        let arc = match (self.interp, offset) {
+            (Interp::Linear, _) | (_, None) => None,
+            // In single-quadrant mode an arc is at most 90 degrees: equal ends are a
+            // zero-length draw, not a full circle.
+            (_, Some(_)) if !self.multi_quadrant && from == to => None,
+            (Interp::Cw | Interp::Ccw, Some(offset)) => Some(self.arc_center(from, to, offset)),
         };
         if self.region.is_some() {
+            if arc.is_none() && from == to {
+                return;
+            }
             let contour = self.contour.get_or_insert_with(|| Contour {
                 start: from,
                 segments: Vec::new(),
@@ -628,26 +693,33 @@ impl Plotter {
         };
         let width = to_coord(ap.draw_width() as f64 * self.scale);
         match arc {
-            None if from == to => self.push(
-                Shape::Circle {
-                    center: to,
-                    radius: width / 2,
-                },
-                0,
-                true,
-            ),
+            None if from == to => {
+                if matches!(ap, Aperture::Circle { .. }) {
+                    self.push(
+                        Shape::Circle {
+                            center: to,
+                            radius: width / 2,
+                        },
+                        0,
+                        true,
+                    );
+                } else {
+                    // A zero-length draw leaves the aperture's own image.
+                    self.flash(to);
+                }
+            }
             None => match ap {
-                Aperture::Rect { w, h, .. } if w != h => {
-                    // A rectangle swept along a line: the hull of the rectangle at both ends.
+                Aperture::Rect { w, h, .. } => {
+                    // A rectangle swept along a line: the hull of the transformed rectangle at
+                    // both ends.
                     let (hw, hh) = (w / 2, h / 2);
-                    let corners = |p: Point| {
-                        [
-                            Point::new(p.x - hw, p.y - hh),
-                            Point::new(p.x + hw, p.y - hh),
-                            Point::new(p.x + hw, p.y + hh),
-                            Point::new(p.x - hw, p.y + hh),
-                        ]
-                    };
+                    let corner = [
+                        self.place_point(Point::new(-hw, -hh), Point::ZERO),
+                        self.place_point(Point::new(hw, -hh), Point::ZERO),
+                        self.place_point(Point::new(hw, hh), Point::ZERO),
+                        self.place_point(Point::new(-hw, hh), Point::ZERO),
+                    ];
+                    let corners = |p: Point| corner.map(|c| c + p);
                     let mut pts: Vec<Point> =
                         corners(from).into_iter().chain(corners(to)).collect();
                     let hull = convex_hull(&mut pts);
@@ -753,6 +825,7 @@ impl Plotter {
             let items: Vec<Item> = self.blocks[b].clone();
             for mut it in items {
                 it.shape = self.place_shape(&it.shape, at);
+                it.width = to_coord(it.width as f64 * self.scale);
                 it.clear ^= self.clear;
                 if it.net.is_none() {
                     it.net.clone_from(&self.net);
@@ -767,7 +840,7 @@ impl Plotter {
         let pieces = Rc::clone(
             self.flashes
                 .entry(d)
-                .or_insert_with(|| merge_holes(ap.pieces()).into()),
+                .or_insert_with(|| aperture::resolve_exposure(ap.pieces()).into()),
         );
         for (piece, dark) in pieces.iter() {
             let shape = match piece {
@@ -784,6 +857,7 @@ impl Plotter {
                 shape,
                 width: 0,
                 filled: true,
+                // Only dark pieces remain once exposure is resolved.
                 clear: self.clear ^ !dark,
                 net: self.net.clone(),
             };
@@ -854,55 +928,17 @@ impl Plotter {
     }
 }
 
-/// Turns clear pieces that lie inside an earlier dark outline into holes of that outline, so a
-/// flash does not erase what lies under it.
-fn merge_holes(pieces: Vec<Exposed>) -> Vec<Exposed> {
-    let mut out: Vec<Exposed> = Vec::new();
-    for (piece, dark) in pieces {
-        if !dark {
-            let contour = match &piece {
-                Piece::Circle { center, radius } => Contour::circle(*center, *radius),
-                Piece::Outline { outline, .. } => outline.clone(),
-            };
-            let bb = contour.bbox();
-            let host = out.iter_mut().rev().find(|(p, d)| {
-                *d && match p {
-                    Piece::Outline { outline, .. } => {
-                        let hb = outline.bbox();
-                        hb.min.x <= bb.min.x
-                            && hb.min.y <= bb.min.y
-                            && hb.max.x >= bb.max.x
-                            && hb.max.y >= bb.max.y
-                    }
-                    Piece::Circle { center, radius } => {
-                        let corners = [
-                            bb.min,
-                            bb.max,
-                            Point::new(bb.min.x, bb.max.y),
-                            Point::new(bb.max.x, bb.min.y),
-                        ];
-                        corners
-                            .iter()
-                            .all(|c| c.distance(*center) <= *radius as f64)
-                    }
-                }
-            });
-            if let Some((host, _)) = host {
-                if let Piece::Circle { center, radius } = host {
-                    *host = Piece::Outline {
-                        outline: Contour::circle(*center, *radius),
-                        holes: Vec::new(),
-                    };
-                }
-                if let Piece::Outline { holes, .. } = host {
-                    holes.push(contour);
-                }
-                continue;
-            }
-        }
-        out.push((piece, dark));
-    }
-    out
+/// The `A` and `B` values of a deprecated image command such as `SFA1.5B0.5`.
+fn ab(rest: &str) -> (Option<f64>, Option<f64>) {
+    let value = |key: char| {
+        let i = rest.find(key)?;
+        let s: String = rest[i + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+            .collect();
+        finite(&s)
+    };
+    (value('A'), value('B'))
 }
 
 /// Parses a finite number.
@@ -1038,7 +1074,7 @@ mod guard_tests {
         assert_eq!(
             got,
             vec![
-                0xb9f2_5c63_18ac_6e81,
+                0xd9b3_4181_8b92_872d,
                 0x4f0d_6b33_03f4_0ecf,
                 0x3f3f_ddb6_f418_b544
             ],
@@ -1166,5 +1202,199 @@ mod behaviour_tests {
         assert_eq!(img.items[0].net.as_deref(), Some("GND"));
         assert_eq!(img.items[1].net, None);
         assert!(img.warnings.is_empty(), "{:?}", img.warnings);
+    }
+
+    /// Whether `p` is inside the filled area of `img` (dark minus later clear items).
+    fn covered(img: &Image, p: Point) -> bool {
+        let inside = |pts: &[Point]| {
+            let (x, y) = (p.x as f64, p.y as f64);
+            let mut hit = false;
+            for (k, a) in pts.iter().enumerate() {
+                let b = pts[(k + 1) % pts.len()];
+                let (ax, ay, bx, by) = (a.x as f64, a.y as f64, b.x as f64, b.y as f64);
+                if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax {
+                    hit = !hit;
+                }
+            }
+            hit
+        };
+        let mut on = false;
+        for it in &img.items {
+            let hit = match &it.shape {
+                Shape::Circle { center, radius } => center.distance(p) <= *radius as f64,
+                Shape::Polygon(poly) => {
+                    inside(&poly.outline.flatten(100.0))
+                        && !poly.holes.iter().any(|h| inside(&h.flatten(100.0)))
+                }
+                _ => false,
+            };
+            if hit {
+                on = !it.clear;
+            }
+        }
+        on
+    }
+
+    /// GB7: exposure off only removes what the same macro drew before it.
+    #[test]
+    fn macro_exposure_stays_inside_the_macro() {
+        // A hole through a disc and a bar.
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%AMTGT*1,1,2,0,0*21,1,3,0.5,0,0,0*1,0,1,0,0*%%ADD10TGT*%D10*X0Y0D03*M02*",
+        );
+        assert!(!covered(&img, Point::ZERO));
+        assert!(covered(&img, Point::new(1_200_000, 0)));
+        assert!(covered(&img, Point::new(0, 800_000)));
+        assert!(img.items.iter().all(|i| !i.clear));
+        // The clear part does not erase the disc flashed before the macro.
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%AMNOTCH*21,1,2,1,0,0,0*21,0,1,1,1,0,0*%%ADD10C,5*%%ADD11NOTCH*%\
+             D10*X0Y0D03*D11*X0Y0D03*M02*",
+        );
+        assert!(img.items.iter().all(|i| !i.clear));
+        assert!(covered(&img, Point::new(1_000_000, 0)));
+        // Under clear polarity the flash only clears; it never adds copper.
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%AMNOTCH*21,1,2,1,0,0,0*21,0,1,1,1,0,0*%%ADD11NOTCH*%%LPC*%D11*X0Y0D03*M02*",
+        );
+        assert!(!img.items.is_empty());
+        assert!(img.items.iter().all(|i| i.clear));
+    }
+
+    /// GB6: a block with coordinates only repeats the last operation.
+    #[test]
+    fn coordinates_repeat_the_last_operation() {
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X10000Y10000D03*X20000Y10000*X30000Y10000*\
+             X0Y0D02*X50000Y50000*X60000Y50000D01*M02*",
+        );
+        let flashes = img.items.iter().filter(|i| i.filled).count();
+        assert_eq!(flashes, 3);
+        assert_eq!(img.items.len(), 4);
+        assert!(matches!(
+            img.items[3].shape,
+            Shape::Line {
+                start: Point {
+                    x: 5_000_000,
+                    y: 5_000_000
+                },
+                ..
+            }
+        ));
+        assert_eq!(img.warnings.len(), 2);
+        assert!(
+            img.warnings
+                .iter()
+                .all(|w| w.code == "gerber.gerber.modal-operation")
+        );
+    }
+
+    /// GB11: in single-quadrant mode equal ends are a dot, not a full circle.
+    #[test]
+    fn single_quadrant_zero_length_arc_is_a_dot() {
+        let img = read("%FSLAX34Y34*%%MOIN*%%ADD10C,0.25*%D10*G74*G02*X0Y0I5000D01*M02*");
+        assert_eq!(img.items.len(), 1);
+        assert_eq!(
+            img.items[0].shape,
+            Shape::Circle {
+                center: Point::ZERO,
+                radius: 3_175_000
+            }
+        );
+        // In a region it adds nothing; G75 keeps the full circle.
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%G74*G36*X0Y0D02*X10000Y0D01*X10000Y10000D01*G02*X10000Y10000I1J1D01*G01*X0Y0D01*G37*M02*",
+        );
+        let Shape::Polygon(p) = &img.items[0].shape else {
+            panic!()
+        };
+        assert_eq!(p.outline.segments.len(), 3);
+        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,0.1*%D10*G75*G03*X0Y0I10000J0D01*M02*");
+        assert!(
+            matches!(img.items[0].shape, Shape::Arc { sweep, .. } if (sweep - 360.0).abs() < 1e-9)
+        );
+    }
+
+    /// GB18: `%SF%` and `%OF%` move coordinates; other image transforms are reported.
+    #[test]
+    fn deprecated_image_transforms() {
+        // KiCad's qa/data/gerbview/fractional_scale.gbr.
+        let img = read(
+            "%FSLAX24Y24*%\n%MOMM*%\n%ADD10C,0.1*%\nD10*\n%SFA0.5B1.5*%\nX20000Y20000D03*\n\
+             %SFA1.5B0.5*%\nX20000Y20000D03*\nM02*\n",
+        );
+        let centers: Vec<_> = img
+            .items
+            .iter()
+            .map(|i| match i.shape {
+                Shape::Circle { center, .. } => center,
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(
+            centers,
+            [
+                Point::new(1_000_000, 3_000_000),
+                Point::new(3_000_000, 1_000_000)
+            ]
+        );
+        let img = read("%FSLAX24Y24*%%MOMM*%%OFA1B2*%%ADD10C,0.1*%D10*X0Y0D03*M02*");
+        assert!(
+            matches!(img.items[0].shape, Shape::Circle { center, .. } if center == Point::new(1_000_000, 2_000_000))
+        );
+        let img = read("%FSLAX24Y24*%%MOMM*%%MIA0B0*%%IR0*%%ASAXBY*%%SFA1B1*%M02*");
+        assert!(img.warnings.is_empty());
+        let img = read("%FSLAX24Y24*%%MOMM*%%MIA1B0*%%IR90*%M02*");
+        assert_eq!(img.warnings.len(), 2);
+        assert!(
+            img.warnings
+                .iter()
+                .all(|w| w.code == "gerber.gerber.image-transform")
+        );
+    }
+
+    /// GB19: aperture transforms apply to block widths and rectangle draws.
+    #[test]
+    fn aperture_transforms_apply_to_strokes() {
+        let img = read(
+            "%FSLAX24Y24*%\n%MOMM*%\n%ADD10C,0.2*%\n%ADD11R,1X0.5*%\n%ABD20*%\nD10*\nX0Y0D02*\n\
+             X10000Y0D01*\nD11*\nX20000Y0D02*\nX30000Y0D01*\n%AB*%\n%LS2*%\n%LR90*%\nD20*\n\
+             X0Y0D03*\nD11*\nX0Y0D02*\nX0Y50000D01*\nM02*\n",
+        );
+        assert_eq!(img.items[0].width, 400_000);
+        // The rectangle turned 90 degrees and scaled 2: 1 mm across X, 2 mm along Y.
+        let bb = img.items[2].shape.bbox();
+        assert_eq!((bb.min.x, bb.max.x), (-500_000, 500_000));
+        assert_eq!((bb.min.y, bb.max.y), (-1_000_000, 6_000_000));
+        // A zero-length rectangle draw leaves the rectangle (tracespace rect-tool-zero-length).
+        let img = read("%FSLAX34Y34*%%MOIN*%%ADD10R,0.5X0.25*%D10*G01*X0Y0D01*M02*");
+        let bb = img.items[0].shape.bbox();
+        assert_eq!((bb.width(), bb.height()), (12_700_000, 6_350_000));
+        // A square draws as a swept square, not a round-ended line.
+        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10R,1X1*%D10*X0Y0D02*X100000Y0D01*M02*");
+        assert!(matches!(img.items[0].shape, Shape::Polygon(_)));
+    }
+
+    /// GB20: two hole sizes make a rectangular hole.
+    #[test]
+    fn legacy_rectangular_holes() {
+        let img = read("%FSLAX34Y34*%%MOIN*%%ADD10C,0.5X0.25X0.15*%D10*X0Y0D03*M02*");
+        let Shape::Polygon(p) = &img.items[0].shape else {
+            panic!()
+        };
+        let bb = p.holes[0].bbox();
+        assert_eq!((bb.width(), bb.height()), (6_350_000, 3_810_000));
+    }
+
+    /// GB21: arc mode without I/J draws straight; nothing after M02.
+    #[test]
+    fn arc_without_offsets_and_end_of_program() {
+        let img = read(
+            "%FSLAX24Y24*%\n%MOMM*%\n%ADD10C,0.2*%\nD10*\nX0Y0D02*\nG02X10000Y0D01*\nG01*\n\
+             X20000Y0D02*\nD01*\nM02*\nX90000Y90000D03*\n",
+        );
+        assert_eq!(img.items.len(), 2);
+        assert!(matches!(img.items[0].shape, Shape::Line { .. }));
+        assert!(matches!(img.items[1].shape, Shape::Circle { .. }));
     }
 }

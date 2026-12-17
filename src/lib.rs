@@ -758,6 +758,81 @@ mod golden {
         }
     }
 
+    fn board(path: &str) -> ecad_model::Board {
+        let text = std::fs::read_to_string(format!("tests/fixtures/{path}")).unwrap();
+        let name = path.rsplit('/').next().unwrap();
+        crate::read_file(name, &text).board.unwrap()
+    }
+
+    /// The fixtures whose model changed for a reason (GB27): what is now right about each.
+    #[test]
+    fn fixtures_that_were_wrong() {
+        use ecad_model::Point;
+        use ecad_model::geometry::Shape;
+        // GB11: a single-quadrant zero-length arc is a dot of the aperture.
+        let b = board("arc-strokes/zero-length.gbr");
+        assert_eq!(
+            b.graphics[0].shape,
+            Shape::Circle {
+                center: Point::ZERO,
+                radius: 3_175_000
+            }
+        );
+        // GB10: routed lines become slots, routed arcs chains of slots.
+        assert_eq!(board("drill/linear-route.drl").holes.len(), 2);
+        let arcs = board("drill/arc-route.drl");
+        assert!(arcs.holes.len() > 4);
+        assert!(arcs.holes.iter().all(|h| h.drill.slot_length.is_some()));
+        // GB7: the macro is flashed clear over a dark square. Its exposure-off circle at
+        // (0, 0.35 in) cuts both bars, so the square shows through there, and the macro adds
+        // no dark item.
+        let b = board("macros/clear-with-multiple-exposures.gbr");
+        assert!(!b.graphics[0].clear);
+        assert!(b.graphics[1..].iter().all(|g| g.clear));
+        let state = |at: Point| {
+            let inside = |c: &ecad_model::geometry::Contour| {
+                let pts = c.flatten(100.0);
+                let (x, y) = (at.x as f64, at.y as f64);
+                let mut hit = false;
+                for (k, a) in pts.iter().enumerate() {
+                    let b = pts[(k + 1) % pts.len()];
+                    let (ax, ay, bx, by) = (a.x as f64, a.y as f64, b.x as f64, b.y as f64);
+                    if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax {
+                        hit = !hit;
+                    }
+                }
+                hit
+            };
+            let mut dark = false;
+            for g in &b.graphics {
+                let hit = match &g.shape {
+                    Shape::Polygon(p) => inside(&p.outline) && !p.holes.iter().any(inside),
+                    Shape::Circle { center, radius } => center.distance(at) <= *radius as f64,
+                    _ => false,
+                };
+                if hit {
+                    dark = !g.clear;
+                }
+            }
+            dark
+        };
+        assert!(state(Point::new(0, 8_890_000)));
+        assert!(!state(Point::new(0, 6_000_000)));
+        assert!(!state(Point::new(3_000_000, 8_890_000)));
+        assert!(state(Point::new(13_000_000, 0)));
+        // GB20: a rectangular hole of 0.25 x 0.15 in.
+        let b = board("pads/circle-with-rect-hole.gbr");
+        let Shape::Polygon(p) = &b.graphics[0].shape else {
+            panic!()
+        };
+        let hole = p.holes[0].bbox();
+        assert_eq!((hole.width(), hole.height()), (6_350_000, 3_810_000));
+        // GB19: a zero-length draw with a rectangle leaves the rectangle.
+        let b = board("strokes/rect-tool-zero-length.gbr");
+        let bb = b.graphics[0].shape.bbox();
+        assert_eq!((bb.width(), bb.height()), (12_700_000, 6_350_000));
+    }
+
     #[test]
     fn fixture_models_are_unchanged() {
         let mut paths = Vec::new();
@@ -774,7 +849,7 @@ mod golden {
             each.push(format!("{name} {:#018x}", fnv(0xcbf2_9ce4_8422_2325, &one)));
         }
         assert_eq!(
-            all, 0x8417_75e1_0322_4259,
+            all, 0xc1a2_d963_0977_acd8,
             "models changed, hash is now {all:#018x}: {each:#?}"
         );
     }

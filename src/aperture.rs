@@ -38,15 +38,44 @@ pub enum Piece {
 /// A piece and whether it adds (dark) or removes (clear) material.
 pub type Exposed = (Piece, bool);
 
+/// The hole of a standard aperture: a diameter, or (legacy) a rectangle's width and height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hole {
+    /// A round hole of this diameter.
+    Round(Coord),
+    /// A rectangular hole of this width and height.
+    Rect(Coord, Coord),
+}
+
+impl Hole {
+    /// The hole of an aperture from its optional parameters: one value is a round hole, two
+    /// a rectangle.
+    pub fn from_params(x: Option<Coord>, y: Option<Coord>) -> Option<Hole> {
+        match (x, y) {
+            (Some(w), Some(h)) => Some(Hole::Rect(w, h)),
+            (Some(d), None) => Some(Hole::Round(d)),
+            _ => None,
+        }
+    }
+
+    fn contour(self) -> Option<Contour> {
+        match self {
+            Hole::Round(d) => (d > 0).then(|| Contour::circle(Point::ZERO, d / 2)),
+            Hole::Rect(w, h) => (w > 0 && h > 0)
+                .then(|| Contour::rect(Point::new(-w / 2, -h / 2), Point::new(w / 2, h / 2))),
+        }
+    }
+}
+
 /// A defined aperture.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Aperture {
-    /// Circle of `diameter`, with an optional round hole.
+    /// Circle of `diameter`, with an optional hole.
     Circle {
         /// Diameter.
         diameter: Coord,
-        /// Hole diameter.
-        hole: Option<Coord>,
+        /// Hole.
+        hole: Option<Hole>,
     },
     /// Rectangle.
     Rect {
@@ -54,8 +83,8 @@ pub enum Aperture {
         w: Coord,
         /// Height.
         h: Coord,
-        /// Hole diameter.
-        hole: Option<Coord>,
+        /// Hole.
+        hole: Option<Hole>,
     },
     /// Obround (stadium).
     Obround {
@@ -63,8 +92,8 @@ pub enum Aperture {
         w: Coord,
         /// Height.
         h: Coord,
-        /// Hole diameter.
-        hole: Option<Coord>,
+        /// Hole.
+        hole: Option<Hole>,
     },
     /// Regular polygon.
     Polygon {
@@ -74,8 +103,8 @@ pub enum Aperture {
         vertices: u32,
         /// Rotation in degrees.
         rotation: f64,
-        /// Hole diameter.
-        hole: Option<Coord>,
+        /// Hole.
+        hole: Option<Hole>,
     },
     /// An instantiated macro: its pieces are computed at definition time.
     Macro(Vec<Exposed>),
@@ -97,14 +126,9 @@ impl Aperture {
 
     /// The flashed geometry.
     pub fn pieces(&self) -> Vec<Exposed> {
-        let hole_of = |h: Option<Coord>| {
-            h.filter(|&d| d > 0)
-                .map(|d| Contour::circle(Point::ZERO, d / 2))
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
+        let hole_of = |h: Option<Hole>| h.and_then(Hole::contour).into_iter().collect::<Vec<_>>();
         match self {
-            Aperture::Circle { diameter, hole } => match hole.filter(|&d| d > 0) {
+            Aperture::Circle { diameter, hole } => match hole.and_then(Hole::contour) {
                 None => vec![(
                     Piece::Circle {
                         center: Point::ZERO,
@@ -423,6 +447,69 @@ impl Macro {
         }
         out
     }
+}
+
+/// Resolves exposure off inside one aperture: each clear piece removes only what the same
+/// aperture drew before it (Gerber specification, macro exposure parameter). The result holds
+/// dark pieces only. Pieces of an aperture without clear primitives are returned unchanged.
+pub fn resolve_exposure(pieces: Vec<Exposed>) -> Vec<Exposed> {
+    use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
+    use i_overlay::float::single::SingleFloatOverlay;
+
+    if pieces.iter().all(|(_, dark)| *dark) {
+        return pieces;
+    }
+    // Arcs are flattened to 1 um.
+    let ring = |c: &Contour, outer: bool| {
+        let mut points: Vec<[f64; 2]> = c
+            .flatten(1_000.0)
+            .into_iter()
+            .map(|p| [p.x as f64, p.y as f64])
+            .collect();
+        if (c.signed_area() > 0.0) != outer {
+            points.reverse();
+        }
+        points
+    };
+    let shape = |piece: &Piece| -> Vec<Vec<[f64; 2]>> {
+        match piece {
+            Piece::Circle { center, radius } => {
+                vec![ring(&Contour::circle(*center, *radius), true)]
+            }
+            Piece::Outline { outline, holes } => std::iter::once(ring(outline, true))
+                .chain(holes.iter().map(|h| ring(h, false)))
+                .collect(),
+        }
+    };
+    let mut acc: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    for (piece, dark) in &pieces {
+        let s = shape(piece);
+        if s.first().is_none_or(|r| r.len() < 3) {
+            continue;
+        }
+        acc = if *dark {
+            acc.overlay(&s, OverlayRule::Union, FillRule::NonZero)
+        } else if acc.is_empty() {
+            continue;
+        } else {
+            acc.overlay(&s, OverlayRule::Difference, FillRule::NonZero)
+        };
+    }
+    let contour = |r: &Vec<[f64; 2]>| {
+        Contour::from_points(&r.iter().map(|&[x, y]| point(x, y)).collect::<Vec<_>>())
+    };
+    acc.iter()
+        .filter_map(|shape| {
+            let (outer, holes) = shape.split_first()?;
+            Some((
+                Piece::Outline {
+                    outline: contour(outer),
+                    holes: holes.iter().map(contour).collect(),
+                },
+                true,
+            ))
+        })
+        .collect()
 }
 
 #[allow(clippy::needless_pass_by_value)]

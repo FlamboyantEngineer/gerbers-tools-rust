@@ -5,15 +5,26 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
 
 - Gerber RS-274X and X2: format and unit commands, standard and macro apertures (with
   variables and expressions), block apertures, step and repeat, regions, arcs in single and
-  multi quadrant mode, polarity (clear shapes stay as clear graphics), mirroring, rotation and
-  scaling of apertures, X2 file and object attributes (layer function, net names).
-- Excellon drill files: units and zero suppression, tool tables, plated and non-plated files,
-  slots (`G85`) and routed slots.
+  multi quadrant mode, polarity (clear shapes stay as clear graphics; exposure off inside a
+  macro is resolved within the aperture), mirroring, rotation and scaling of apertures, X2 file
+  and object attributes (layer function, net names, file polarity), also written as
+  `G04 #@!` comments.
+- Input is read as bytes: a byte order mark is skipped and nothing outside ASCII can make the
+  reader fail. Expansion is bounded (step and repeat, nested blocks, macro expressions), with a
+  diagnostic when a limit is hit. Diagnostics use `gerber.<gerber|drill|layers|group>.<name>`
+  codes, one per kind with a count.
+- Excellon drill files: units and zero suppression (with the generator's default and a note
+  when undeclared), tool tables, plating per tool, repeat codes, slots (`G85`), routed lines and
+  arcs, and the layer pair of blind and buried drill files. Gerber X2 drill files also become
+  holes.
 - Layer identification from X2 `FileFunction`, then KiCad, Protel/Altium and Eagle file names.
 - Gerber job files (`.gbrjob`) with ordered layer functions and companion drills.
   Call `group_files` to discover sets from workspace-relative paths, then `read_group`
   with the documents in one group to load its artwork and drills.
-- The outline layer is assembled into board outlines and cut-outs.
+- The outline layer is assembled into board outlines and cut-outs; its drawings stay on the
+  board outline layer too. An outline that does not close is reported.
+- Each copper file gets its own layer; negative planes (`FilePolarity`, `.GP<n>`) are listed
+  in `Board::negative_planes`.
 
 ```rust
 let files = vec![gerber_tools::SourceFile { name: "board-F_Cu.gbr", text: &top }, /* ... */];

@@ -721,6 +721,38 @@ mod set_tests {
         assert!(!b.bbox().is_empty());
     }
 
+    /// CX23: every diagnostic code is `gerber.<gerber|drill|layers|group>.<kebab-name>`.
+    #[test]
+    fn diagnostic_codes_follow_the_grammar() {
+        let d = set(&[
+            (
+                "a.gbr",
+                "%FSLAX24Y24*%%MOMM*%%XX*%D10*X0Y0D03*%MIA1B0*%X1Y1*M02*",
+            ),
+            ("b.drl", "M48\nMETRIC\nT1C1.0\n%\nT2\nX1Y1\nM30\n"),
+            ("c.drl", "M48\nMETRIC\nT1C1.0\n%\nT1\nX1Y1\nM30\n"),
+            ("b.GP1", FLASH),
+            ("b.GP1", FLASH),
+            ("gap-Edge_Cuts.gbr", GAP),
+            ("readme.txt", "hello"),
+        ]);
+        assert!(d.diagnostics.len() >= 8, "{:?}", d.diagnostics);
+        for diag in &d.diagnostics {
+            let parts: Vec<&str> = diag.code.split('.').collect();
+            assert_eq!(parts.len(), 3, "{}", diag.code);
+            assert_eq!(parts[0], "gerber");
+            assert!(["gerber", "drill", "layers", "group"].contains(&parts[1]));
+            assert!(
+                !parts[2].is_empty()
+                    && parts[2]
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "{}",
+                diag.code
+            );
+        }
+    }
+
     #[test]
     fn nets_are_interned_once() {
         let mut t = String::from("%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*");

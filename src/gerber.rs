@@ -5,7 +5,14 @@ use std::rc::Rc;
 
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, Shape};
 
-use crate::aperture::{Aperture, Exposed, Macro, Piece};
+use crate::aperture::{self, Aperture, Exposed, Hole, Macro, Piece};
+use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
+
+/// Most objects one image may hold, counting step-and-repeat copies and aperture block
+/// flashes. More is reported once and dropped.
+pub const MAX_ITEMS: usize = 2_000_000;
+/// Deepest nesting of aperture blocks (`%AB`).
+pub const MAX_BLOCK_DEPTH: usize = 32;
 
 /// A plotted object, in nanometres, Y-up.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,8 +25,8 @@ pub struct Item {
     pub filled: bool,
     /// Clear polarity.
     pub clear: bool,
-    /// Net name from an `.N` object attribute.
-    pub net: Option<String>,
+    /// Net name from an `.N` object attribute. Items of one net share the string.
+    pub net: Option<Rc<str>>,
 }
 
 /// The result of reading one Gerber file.
@@ -27,10 +34,13 @@ pub struct Item {
 pub struct Image {
     /// Plotted objects in order.
     pub items: Vec<Item>,
-    /// File attributes (`%TF.<name>,<values>*%`), by name without the dot.
+    /// File attributes (`%TF.<name>,<values>*%`, also written as `G04 #@! TF…` comments), by
+    /// name without the dot.
     pub file_attributes: HashMap<String, Vec<String>>,
-    /// Problems found while reading.
-    pub warnings: Vec<String>,
+    /// Whether the file sets a negative image polarity (`%IPNEG*%`).
+    pub image_negative: bool,
+    /// Problems found while reading, one entry per kind.
+    pub warnings: Vec<Warning>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +48,18 @@ enum Interp {
     Linear,
     Cw,
     Ccw,
+}
+
+/// An open `%SR` block: repeats, steps, the output buffer it belongs to and where its content
+/// starts in that buffer.
+#[derive(Debug, Clone, Copy)]
+struct StepRepeat {
+    nx: u32,
+    ny: u32,
+    di: Coord,
+    dj: Coord,
+    depth: usize,
+    start: usize,
 }
 
 struct Plotter {
@@ -62,18 +84,43 @@ struct Plotter {
     scale: f64,
     region: Option<Vec<Contour>>,
     contour: Option<Contour>,
-    net: Option<String>,
+    net: Option<Rc<str>>,
+    nets: HashMap<String, Rc<str>>,
     /// Output buffers: the image, then one per open aperture block.
     stack: Vec<(Option<i32>, Vec<Item>)>,
+    /// Aperture blocks opened beyond [`MAX_BLOCK_DEPTH`], whose content goes to the enclosing
+    /// buffer.
+    ignored_blocks: usize,
     blocks: Vec<Vec<Item>>,
-    step_repeat: Option<(u32, u32, Coord, Coord, usize)>,
+    step_repeat: Option<StepRepeat>,
+    /// Objects produced so far, in all buffers, and the most allowed.
+    emitted: usize,
+    max_items: usize,
     image_negative: bool,
+    /// The last operation code (1, 2 or 3), repeated by blocks with coordinates only.
+    last_op: i32,
+    /// Deprecated `%SF` scale factors (A, B) and `%OF` offset.
+    image_scale: (f64, f64),
+    image_offset: Point,
+    warnings: Warnings,
     out: Image,
 }
 
 /// Parses and plots a Gerber file.
 pub fn read(text: &str) -> Image {
+    read_bytes(text.as_bytes())
+}
+
+/// Parses and plots a Gerber file given as bytes. The format is ASCII; a UTF-8 byte order mark
+/// is skipped, attribute values are decoded as UTF-8 (invalid sequences replaced), and other
+/// bytes outside ASCII are ignored with a warning.
+pub fn read_bytes(bytes: &[u8]) -> Image {
+    read_limited(bytes, MAX_ITEMS)
+}
+
+fn read_limited(bytes: &[u8], max_items: usize) -> Image {
     let mut p = Plotter {
+        max_items,
         to_nm: 25_400_000.0,
         int_digits: 2,
         dec_digits: 4,
@@ -94,42 +141,57 @@ pub fn read(text: &str) -> Image {
         region: None,
         contour: None,
         net: None,
+        nets: HashMap::new(),
         stack: vec![(None, Vec::new())],
+        ignored_blocks: 0,
         blocks: Vec::new(),
         step_repeat: None,
+        emitted: 0,
         image_negative: false,
+        last_op: 1,
+        image_scale: (1.0, 1.0),
+        image_offset: Point::ZERO,
+        warnings: Warnings::default(),
         out: Image::default(),
     };
-    p.run(text);
+    p.run(warning::strip_bom(bytes));
     p.finish_step_repeat();
+    if p.stack.len() > 1 {
+        p.warnings.warn(
+            "gerber.gerber.unclosed-block",
+            "aperture block not closed at the end of the file; its content is dropped",
+        );
+    }
     let (_, items) = p.stack.swap_remove(0);
     p.out.items = items;
-    if p.image_negative {
-        p.out
-            .warnings
-            .push("negative image polarity (IPNEG) is drawn as positive".to_owned());
-    }
+    p.out.image_negative = p.image_negative;
+    p.out.warnings = p.warnings.into_vec();
     p.out
 }
 
 impl Plotter {
-    fn run(&mut self, text: &str) {
-        let bytes = text.as_bytes();
+    fn run(&mut self, bytes: &[u8]) {
         let mut i = 0;
         while i < bytes.len() {
             match bytes[i] {
                 b'%' => {
-                    let end = text[i + 1..].find('%').map_or(bytes.len(), |e| i + 1 + e);
-                    let body = &text[i + 1..end];
-                    self.extended(body);
+                    let end = bytes[i + 1..]
+                        .iter()
+                        .position(|&b| b == b'%')
+                        .map_or(bytes.len(), |e| i + 1 + e);
+                    let body = String::from_utf8_lossy(&bytes[i + 1..end]);
+                    self.extended(&body);
                     i = end + 1;
                 }
                 b'\r' | b'\n' | b' ' | b'\t' => i += 1,
                 _ => {
-                    let end = text[i..].find('*').map_or(bytes.len(), |e| i + e);
-                    let word = text[i..end].trim();
-                    if !word.is_empty() {
-                        self.word(word);
+                    let end = bytes[i..]
+                        .iter()
+                        .position(|&b| b == b'*')
+                        .map_or(bytes.len(), |e| i + e);
+                    let word = bytes[i..end].trim_ascii();
+                    if !word.is_empty() && self.word(word) {
+                        return;
                     }
                     i = end + 1;
                 }
@@ -149,13 +211,28 @@ impl Plotter {
             return;
         }
         for cmd in body.split('*').map(str::trim).filter(|c| !c.is_empty()) {
-            let cmd = cmd.replace(['\r', '\n'], "");
-            self.command(&cmd);
+            if cmd.contains(['\r', '\n']) {
+                self.command(&cmd.replace(['\r', '\n'], ""));
+            } else {
+                self.command(cmd);
+            }
         }
     }
 
+    fn unsupported(&mut self, cmd: &str) {
+        let shown: String = cmd.chars().take(40).collect();
+        self.warnings.warn(
+            "gerber.gerber.unsupported-command",
+            format!("unsupported command %{shown}%"),
+        );
+    }
+
     fn command(&mut self, cmd: &str) {
-        let (code, rest) = cmd.split_at(cmd.len().min(2));
+        let Some(code) = cmd.get(..2) else {
+            self.unsupported(cmd);
+            return;
+        };
+        let rest = &cmd[2..];
         match code {
             "FS" => {
                 // FS[L|T][A|I]X<i><d>Y<i><d>
@@ -186,21 +263,10 @@ impl Plotter {
                 self.mirror_x = rest.contains('X');
                 self.mirror_y = rest.contains('Y');
             }
-            "LR" => self.rotation = rest.parse().unwrap_or(0.0),
-            "LS" => self.scale = rest.parse().unwrap_or(1.0),
+            "LR" => self.rotation = finite(rest).unwrap_or(0.0),
+            "LS" => self.scale = finite(rest).unwrap_or(1.0),
             "SR" => self.step_repeat(rest),
-            "AB" => {
-                if rest.is_empty() {
-                    if self.stack.len() > 1
-                        && let Some((Some(d), items)) = self.stack.pop()
-                    {
-                        self.blocks.push(items);
-                        self.define(d, Aperture::Block(self.blocks.len() - 1));
-                    }
-                } else if let Some(d) = rest.strip_prefix('D').and_then(|d| d.parse().ok()) {
-                    self.stack.push((Some(d), Vec::new()));
-                }
-            }
+            "AB" => self.aperture_block(rest),
             "TF" => {
                 let mut parts = rest.trim_start_matches('.').split(',');
                 if let Some(name) = parts.next() {
@@ -214,8 +280,8 @@ impl Plotter {
                 if parts.next() == Some(".N") {
                     self.net = parts
                         .next()
-                        .map(str::to_owned)
-                        .filter(|n| !n.is_empty() && n != "N/C");
+                        .filter(|n| !n.is_empty() && *n != "N/C")
+                        .map(|n| self.net_name(n));
                 }
             }
             "TD" => {
@@ -224,57 +290,124 @@ impl Plotter {
                 }
             }
             "IP" => self.image_negative = rest.starts_with("NEG"),
-            "TA" | "IN" | "LN" | "OF" | "SF" | "AS" | "IR" | "MI" => {}
-            _ => self
-                .out
-                .warnings
-                .push(format!("unsupported command %{cmd}%")),
+            "SF" => {
+                let (a, b) = ab(rest);
+                self.image_scale = (a.unwrap_or(1.0), b.unwrap_or(1.0));
+            }
+            "OF" => {
+                let (a, b) = ab(rest);
+                self.image_offset = Point::new(
+                    to_coord(a.unwrap_or(0.0) * self.to_nm),
+                    to_coord(b.unwrap_or(0.0) * self.to_nm),
+                );
+            }
+            "MI" | "IR" | "AS" => {
+                let identity = match code {
+                    "MI" => ab(rest) == (Some(0.0), Some(0.0)) || rest.is_empty(),
+                    "IR" => finite(rest).is_none_or(|r| r == 0.0),
+                    _ => rest == "AXBY" || rest.is_empty(),
+                };
+                if !identity {
+                    self.warnings.warn(
+                        "gerber.gerber.image-transform",
+                        format!("deprecated image transform %{code}{rest}% is ignored"),
+                    );
+                }
+            }
+            "TA" | "IN" | "LN" => {}
+            _ => self.unsupported(cmd),
+        }
+    }
+
+    /// One shared string per net name.
+    fn net_name(&mut self, name: &str) -> Rc<str> {
+        if let Some(n) = self.nets.get(name) {
+            return Rc::clone(n);
+        }
+        let n: Rc<str> = name.into();
+        self.nets.insert(name.to_owned(), Rc::clone(&n));
+        n
+    }
+
+    fn aperture_block(&mut self, rest: &str) {
+        if rest.is_empty() {
+            if self.ignored_blocks > 0 {
+                self.ignored_blocks -= 1;
+                return;
+            }
+            if self.stack.len() > 1 {
+                // A step and repeat opened inside this block ends with it.
+                if self
+                    .step_repeat
+                    .is_some_and(|sr| sr.depth == self.stack.len() - 1)
+                {
+                    self.finish_step_repeat();
+                }
+                if let Some((Some(d), items)) = self.stack.pop() {
+                    self.blocks.push(items);
+                    self.define(d, Aperture::Block(self.blocks.len() - 1));
+                }
+            }
+        } else if let Some(d) = rest.strip_prefix('D').and_then(|d| d.parse().ok()) {
+            if self.stack.len() > MAX_BLOCK_DEPTH {
+                self.ignored_blocks += 1;
+                self.warnings.warn(
+                    "gerber.gerber.limit",
+                    format!("aperture blocks nested deeper than {MAX_BLOCK_DEPTH}; inner blocks are flattened"),
+                );
+                return;
+            }
+            self.stack.push((Some(d), Vec::new()));
         }
     }
 
     fn define_aperture(&mut self, rest: &str) {
         // D<nn><template>[,<params>]
         let rest = rest.strip_prefix('D').unwrap_or(rest);
-        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
         let Ok(d) = rest[..digits].parse::<i32>() else {
             return;
         };
         let def = &rest[digits..];
         let (name, params) = def.split_once(',').unwrap_or((def, ""));
-        let vals: Vec<f64> = params
-            .split(['X', 'x'])
-            .filter_map(|v| v.trim().parse().ok())
-            .collect();
-        let nm = |i: usize| vals.get(i).map(|v| (v * self.to_nm).round() as Coord);
+        let vals: Vec<f64> = params.split(['X', 'x']).filter_map(finite).collect();
+        let nm = |i: usize| vals.get(i).map(|v| to_coord(v * self.to_nm));
         let ap = match name {
             "C" => Aperture::Circle {
                 diameter: nm(0).unwrap_or(0),
-                hole: nm(1),
+                hole: Hole::from_params(nm(1), nm(2)),
             },
             "R" => Aperture::Rect {
                 w: nm(0).unwrap_or(0),
                 h: nm(1).unwrap_or(0),
-                hole: nm(2),
+                hole: Hole::from_params(nm(2), nm(3)),
             },
             "O" => Aperture::Obround {
                 w: nm(0).unwrap_or(0),
                 h: nm(1).unwrap_or(0),
-                hole: nm(2),
+                hole: Hole::from_params(nm(2), nm(3)),
             },
             "P" => Aperture::Polygon {
                 diameter: nm(0).unwrap_or(0),
                 vertices: vals.get(1).copied().unwrap_or(3.0) as u32,
                 rotation: vals.get(2).copied().unwrap_or(0.0),
-                hole: nm(3),
+                hole: Hole::from_params(nm(3), nm(4)),
             },
             _ => {
                 let Some(m) = self.macros.get(name) else {
-                    self.out
-                        .warnings
-                        .push(format!("aperture D{d} uses unknown macro {name}"));
+                    self.warnings.warn(
+                        "gerber.gerber.unknown-macro",
+                        format!("aperture D{d} uses unknown macro {name}"),
+                    );
                     return;
                 };
-                Aperture::Macro(m.instantiate(&vals, self.to_nm))
+                let mut problems = Vec::new();
+                let pieces = m.instantiate(&vals, self.to_nm, &mut problems);
+                for p in problems {
+                    self.warnings
+                        .warn("gerber.gerber.macro", format!("macro {name}: {p}"));
+                }
+                Aperture::Macro(pieces)
             }
         };
         self.define(d, ap);
@@ -296,31 +429,67 @@ impl Plotter {
                 .chars()
                 .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
                 .collect();
-            s.parse().ok()
+            finite(&s)
         };
         let x = num('X').unwrap_or(1.0) as u32;
         let y = num('Y').unwrap_or(1.0) as u32;
-        let i = (num('I').unwrap_or(0.0) * self.to_nm).round() as Coord;
-        let j = (num('J').unwrap_or(0.0) * self.to_nm).round() as Coord;
+        let di = to_coord(num('I').unwrap_or(0.0) * self.to_nm);
+        let dj = to_coord(num('J').unwrap_or(0.0) * self.to_nm);
         let start = self.current().len();
-        self.step_repeat = Some((x.max(1), y.max(1), i, j, start));
+        self.step_repeat = Some(StepRepeat {
+            nx: x.max(1),
+            ny: y.max(1),
+            di,
+            dj,
+            depth: self.stack.len() - 1,
+            start,
+        });
     }
 
     fn finish_step_repeat(&mut self) {
-        let Some((nx, ny, di, dj, start)) = self.step_repeat.take() else {
+        let Some(sr) = self.step_repeat.take() else {
             return;
         };
-        let base: Vec<Item> = self.current()[start..].to_vec();
-        for ix in 0..nx {
-            for iy in 0..ny {
+        let Some(base) = self
+            .stack
+            .get(sr.depth)
+            .and_then(|(_, items)| items.get(sr.start..))
+            .map(<[Item]>::to_vec)
+        else {
+            self.warnings.warn(
+                "gerber.gerber.step-repeat",
+                "step and repeat block interleaved with an aperture block; not repeated",
+            );
+            return;
+        };
+        if base.is_empty() || sr.depth != self.stack.len() - 1 {
+            if !base.is_empty() {
+                self.warnings.warn(
+                    "gerber.gerber.step-repeat",
+                    "step and repeat block interleaved with an aperture block; not repeated",
+                );
+            }
+            return;
+        }
+        'copies: for ix in 0..sr.nx {
+            for iy in 0..sr.ny {
                 if ix == 0 && iy == 0 {
                     continue;
                 }
-                let d = Point::new(di * i64::from(ix), dj * i64::from(iy));
+                let d = Point::new(
+                    sr.di
+                        .saturating_mul(i64::from(ix))
+                        .clamp(-COORD_LIMIT, COORD_LIMIT),
+                    sr.dj
+                        .saturating_mul(i64::from(iy))
+                        .clamp(-COORD_LIMIT, COORD_LIMIT),
+                );
                 for it in &base {
                     let mut c = it.clone();
                     c.shape = c.shape.translated(d);
-                    self.current().push(c);
+                    if !self.push_item(c) {
+                        break 'copies;
+                    }
                 }
             }
         }
@@ -328,6 +497,20 @@ impl Plotter {
 
     fn current(&mut self) -> &mut Vec<Item> {
         &mut self.stack.last_mut().expect("image buffer").1
+    }
+
+    /// Adds an object to the current buffer, unless the image already holds [`MAX_ITEMS`].
+    fn push_item(&mut self, item: Item) -> bool {
+        if self.emitted >= self.max_items {
+            self.warnings.warn(
+                "gerber.gerber.limit",
+                format!("more than {} objects; the rest is dropped", self.max_items),
+            );
+            return false;
+        }
+        self.emitted += 1;
+        self.current().push(item);
+        true
     }
 
     fn push(&mut self, shape: Shape, width: Coord, filled: bool) {
@@ -338,43 +521,47 @@ impl Plotter {
             clear: self.clear,
             net: self.net.clone(),
         };
-        self.current().push(item);
+        self.push_item(item);
     }
 
-    /// One word block such as `G01X100Y200D01`.
-    fn word(&mut self, w: &str) {
+    /// One word block such as `G01X100Y200D01`. Returns true at the end of the program.
+    fn word(&mut self, w: &[u8]) -> bool {
         let mut w = w;
         // Deprecated prefixes and modes.
-        for prefix in ["G54", "G55"] {
+        for prefix in [b"G54", b"G55"] {
             if let Some(r) = w.strip_prefix(prefix) {
                 w = r;
             }
         }
-        if w.starts_with("G04") || w.starts_with("G4 ") || w == "G4" {
-            return;
+        if w.starts_with(b"G04") || w.starts_with(b"G4 ") || w == b"G4" {
+            // X2 attributes written as structured comments: `G04 #@! TO.N,GND*`.
+            let body = w[if w.starts_with(b"G04") { 3 } else { 2 }..].trim_ascii_start();
+            if let Some(attribute) = body.strip_prefix(b"#@!") {
+                let attribute = String::from_utf8_lossy(attribute.trim_ascii());
+                if ["TF", "TA", "TO", "TD"]
+                    .iter()
+                    .any(|c| attribute.starts_with(c))
+                {
+                    self.command(&attribute);
+                }
+            }
+            return false;
         }
-        if w == "M02" || w == "M00" || w == "M01" {
-            return;
+        if w == b"M02" || w == b"M00" {
+            // End of program: gerbview stops reading here too.
+            return true;
+        }
+        if w == b"M01" {
+            return false;
         }
         let mut x = None;
         let mut y = None;
         let mut i = None;
         let mut j = None;
         let mut d = None;
-        let b = w.as_bytes();
-        let mut k = 0;
-        while k < b.len() {
-            let c = b[k] as char;
-            k += 1;
-            let start = k;
-            while k < b.len()
-                && (b[k].is_ascii_digit() || b[k] == b'-' || b[k] == b'+' || b[k] == b'.')
-            {
-                k += 1;
-            }
-            let num = &w[start..k];
+        for (c, num) in warning::words(w) {
             match c {
-                'G' => match num.parse::<u32>().unwrap_or(999) {
+                b'G' => match warning::int::<u32>(num).unwrap_or(999) {
                     1 => self.interp = Interp::Linear,
                     2 => self.interp = Interp::Cw,
                     3 => self.interp = Interp::Ccw,
@@ -391,20 +578,51 @@ impl Plotter {
                     91 => self.incremental = true,
                     _ => {}
                 },
-                'X' => x = Some(self.coord(num)),
-                'Y' => y = Some(self.coord(num)),
-                'I' => i = Some(self.coord(num)),
-                'J' => j = Some(self.coord(num)),
-                'D' => d = num.parse::<i32>().ok(),
+                b'X' => x = Some(self.coord(num, self.image_scale.0)),
+                b'Y' => y = Some(self.coord(num, self.image_scale.1)),
+                b'I' => i = Some(self.coord(num, self.image_scale.0)),
+                b'J' => j = Some(self.coord(num, self.image_scale.1)),
+                b'D' => d = warning::int::<i32>(num),
+                0 => self.warnings.warn(
+                    "gerber.gerber.syntax",
+                    "bytes outside ASCII in a command are ignored",
+                ),
                 _ => {}
             }
         }
         let target = if self.incremental {
-            Point::new(self.pos.x + x.unwrap_or(0), self.pos.y + y.unwrap_or(0))
+            Point::new(
+                clamp(self.pos.x + x.unwrap_or(0)),
+                clamp(self.pos.y + y.unwrap_or(0)),
+            )
         } else {
-            Point::new(x.unwrap_or(self.pos.x), y.unwrap_or(self.pos.y))
+            Point::new(
+                x.map_or(self.pos.x, |x| clamp(x + self.image_offset.x)),
+                y.map_or(self.pos.y, |y| clamp(y + self.image_offset.y)),
+            )
         };
-        let offset = Point::new(i.unwrap_or(0), j.unwrap_or(0));
+        let offset =
+            (i.is_some() || j.is_some()).then(|| Point::new(i.unwrap_or(0), j.unwrap_or(0)));
+        let d = match d {
+            Some(op @ 1..=3) => {
+                self.last_op = op;
+                Some(op)
+            }
+            None if x.is_some() || y.is_some() => {
+                // Deprecated: coordinates without an operation repeat the last one.
+                if self.last_op != 1 {
+                    self.warnings.warn(
+                        "gerber.gerber.modal-operation",
+                        format!(
+                            "coordinates without an operation code repeat D0{} (deprecated)",
+                            self.last_op
+                        ),
+                    );
+                }
+                Some(self.last_op)
+            }
+            other => other,
+        };
         match d {
             Some(1) => self.interpolate(target, offset),
             Some(2) => {
@@ -421,46 +639,40 @@ impl Plotter {
                 self.flash(target);
             }
             Some(n) if n >= 10 => self.aperture = Some(n),
-            None if x.is_some() || y.is_some() => {
-                // Deprecated: coordinates without an operation repeat D01.
-                self.interpolate(target, offset);
-            }
             _ => {}
         }
+        false
     }
 
-    fn coord(&self, s: &str) -> Coord {
-        let v = if s.contains('.') {
-            s.parse::<f64>().unwrap_or(0.0)
-        } else {
-            let neg = s.starts_with('-');
-            // Read the digits as one integer, without building a string. Trailing-zero
-            // omission pads the digits on the right to the full width.
-            let mut count = 0usize;
-            let mut int = 0u64;
-            for d in s.bytes().filter(u8::is_ascii_digit) {
-                int = int.saturating_mul(10).saturating_add(u64::from(d - b'0'));
-                count += 1;
-            }
-            let total = self.int_digits + self.dec_digits;
-            if self.omit_trailing && count < total {
-                int = int.saturating_mul(10u64.saturating_pow((total - count) as u32));
-            }
-            let n = int as f64;
-            let v = n / 10f64.powi(self.dec_digits as i32);
-            if neg { -v } else { v }
-        };
-        (v * self.to_nm).round() as Coord
+    /// Decodes a coordinate and applies the deprecated `%SF` scale factor of its axis.
+    fn coord(&mut self, s: &[u8], scale: f64) -> Coord {
+        let v = warning::fixed_point(s, self.int_digits, self.dec_digits, self.omit_trailing);
+        let nm = v * self.to_nm * scale;
+        if nm.abs() > COORD_LIMIT as f64 {
+            self.warnings.warn(
+                "gerber.gerber.coordinate-range",
+                "coordinates beyond 100 m are clamped",
+            );
+        }
+        to_coord(nm)
     }
 
-    fn interpolate(&mut self, to: Point, offset: Point) {
+    /// A D01 draw to `to`. `offset` is the `(I, J)` of the block, `None` when it has neither:
+    /// an arc mode block without them is drawn straight.
+    fn interpolate(&mut self, to: Point, offset: Option<Point>) {
         let from = self.pos;
         self.pos = to;
-        let arc = match self.interp {
-            Interp::Linear => None,
-            Interp::Cw | Interp::Ccw => Some(self.arc_center(from, to, offset)),
+        let arc = match (self.interp, offset) {
+            (Interp::Linear, _) | (_, None) => None,
+            // In single-quadrant mode an arc is at most 90 degrees: equal ends are a
+            // zero-length draw, not a full circle.
+            (_, Some(_)) if !self.multi_quadrant && from == to => None,
+            (Interp::Cw | Interp::Ccw, Some(offset)) => Some(self.arc_center(from, to, offset)),
         };
         if self.region.is_some() {
+            if arc.is_none() && from == to {
+                return;
+            }
             let contour = self.contour.get_or_insert_with(|| Contour {
                 start: from,
                 segments: Vec::new(),
@@ -476,34 +688,38 @@ impl Plotter {
             }
             return;
         }
-        let Some(ap) = self.aperture.and_then(|a| self.apertures.get(&a)).cloned() else {
-            self.out
-                .warnings
-                .push("draw without a selected aperture".to_owned());
+        let Some(ap) = self.selected_aperture() else {
             return;
         };
-        let width = (ap.draw_width() as f64 * self.scale).round() as Coord;
+        let width = to_coord(ap.draw_width() as f64 * self.scale);
         match arc {
-            None if from == to => self.push(
-                Shape::Circle {
-                    center: to,
-                    radius: width / 2,
-                },
-                0,
-                true,
-            ),
+            None if from == to => {
+                if matches!(ap, Aperture::Circle { .. }) {
+                    self.push(
+                        Shape::Circle {
+                            center: to,
+                            radius: width / 2,
+                        },
+                        0,
+                        true,
+                    );
+                } else {
+                    // A zero-length draw leaves the aperture's own image.
+                    self.flash(to);
+                }
+            }
             None => match ap {
-                Aperture::Rect { w, h, .. } if w != h => {
-                    // A rectangle swept along a line: the hull of the rectangle at both ends.
+                Aperture::Rect { w, h, .. } => {
+                    // A rectangle swept along a line: the hull of the transformed rectangle at
+                    // both ends.
                     let (hw, hh) = (w / 2, h / 2);
-                    let corners = |p: Point| {
-                        [
-                            Point::new(p.x - hw, p.y - hh),
-                            Point::new(p.x + hw, p.y - hh),
-                            Point::new(p.x + hw, p.y + hh),
-                            Point::new(p.x - hw, p.y + hh),
-                        ]
-                    };
+                    let corner = [
+                        self.place_point(Point::new(-hw, -hh), Point::ZERO),
+                        self.place_point(Point::new(hw, -hh), Point::ZERO),
+                        self.place_point(Point::new(hw, hh), Point::ZERO),
+                        self.place_point(Point::new(-hw, hh), Point::ZERO),
+                    ];
+                    let corners = |p: Point| corner.map(|c| c + p);
                     let mut pts: Vec<Point> =
                         corners(from).into_iter().chain(corners(to)).collect();
                     let hull = convex_hull(&mut pts);
@@ -527,6 +743,30 @@ impl Plotter {
                 self.push(shape, width, false);
             }
         }
+    }
+
+    /// The selected aperture's draw width and rectangle size, with one warning per missing
+    /// D code.
+    fn selected_aperture(&mut self) -> Option<Aperture> {
+        let Some(d) = self.aperture else {
+            self.warnings.warn(
+                "gerber.gerber.no-aperture",
+                "draw or flash before any aperture is selected",
+            );
+            return None;
+        };
+        let ap = self.apertures.get(&d).map(|ap| match ap {
+            // Only the size matters for a draw: do not copy macro pieces.
+            Aperture::Macro(_) => Aperture::Macro(Vec::new()),
+            other => other.clone(),
+        });
+        if ap.is_none() {
+            self.warnings.warn(
+                "gerber.gerber.undefined-aperture",
+                format!("aperture D{d} is used but not defined"),
+            );
+        }
+        ap
     }
 
     /// The arc center for a draw from `from` to `to` with offset `(I, J)`.
@@ -567,24 +807,32 @@ impl Plotter {
     }
 
     fn flash(&mut self, at: Point) {
-        let Some((d, ap)) = self
-            .aperture
-            .and_then(|d| self.apertures.get(&d).map(|ap| (d, ap)))
-        else {
-            self.out
-                .warnings
-                .push("flash without a selected aperture".to_owned());
+        let Some(d) = self.aperture else {
+            self.warnings.warn(
+                "gerber.gerber.no-aperture",
+                "draw or flash before any aperture is selected",
+            );
+            return;
+        };
+        let Some(ap) = self.apertures.get(&d) else {
+            self.warnings.warn(
+                "gerber.gerber.undefined-aperture",
+                format!("aperture D{d} is used but not defined"),
+            );
             return;
         };
         if let Aperture::Block(b) = *ap {
             let items: Vec<Item> = self.blocks[b].clone();
             for mut it in items {
                 it.shape = self.place_shape(&it.shape, at);
+                it.width = to_coord(it.width as f64 * self.scale);
                 it.clear ^= self.clear;
                 if it.net.is_none() {
                     it.net.clone_from(&self.net);
                 }
-                self.current().push(it);
+                if !self.push_item(it) {
+                    break;
+                }
             }
             return;
         }
@@ -592,13 +840,13 @@ impl Plotter {
         let pieces = Rc::clone(
             self.flashes
                 .entry(d)
-                .or_insert_with(|| merge_holes(ap.pieces()).into()),
+                .or_insert_with(|| aperture::resolve_exposure(ap.pieces()).into()),
         );
         for (piece, dark) in pieces.iter() {
             let shape = match piece {
                 Piece::Circle { center, radius } => Shape::Circle {
                     center: self.place_point(*center, at),
-                    radius: (*radius as f64 * self.scale).round() as Coord,
+                    radius: to_coord(*radius as f64 * self.scale),
                 },
                 Piece::Outline { outline, holes } => Shape::Polygon(Polygon {
                     outline: self.place_contour(outline, at),
@@ -609,10 +857,13 @@ impl Plotter {
                 shape,
                 width: 0,
                 filled: true,
+                // Only dark pieces remain once exposure is resolved.
                 clear: self.clear ^ !dark,
                 net: self.net.clone(),
             };
-            self.current().push(item);
+            if !self.push_item(item) {
+                break;
+            }
         }
     }
 
@@ -630,7 +881,7 @@ impl Plotter {
         } else {
             q.rotated(Point::ZERO, self.rotation)
         };
-        Point::from_f64(q.x as f64 * self.scale, q.y as f64 * self.scale) + at
+        warning::point(q.x as f64 * self.scale, q.y as f64 * self.scale) + at
     }
 
     fn place_contour(&self, c: &Contour, at: Point) -> Contour {
@@ -645,7 +896,7 @@ impl Plotter {
             },
             Shape::Circle { center, radius } => Shape::Circle {
                 center: self.place_point(*center, at),
-                radius: (*radius as f64 * self.scale).round() as Coord,
+                radius: to_coord(*radius as f64 * self.scale),
             },
             Shape::Arc {
                 center,
@@ -663,7 +914,7 @@ impl Plotter {
                 }
                 Shape::Arc {
                     center: self.place_point(*center, at),
-                    radius: (*radius as f64 * self.scale).round() as Coord,
+                    radius: to_coord(*radius as f64 * self.scale),
                     start_angle: a + self.rotation,
                     sweep: if flip { -sweep } else { *sweep },
                 }
@@ -677,55 +928,27 @@ impl Plotter {
     }
 }
 
-/// Turns clear pieces that lie inside an earlier dark outline into holes of that outline, so a
-/// flash does not erase what lies under it.
-fn merge_holes(pieces: Vec<Exposed>) -> Vec<Exposed> {
-    let mut out: Vec<Exposed> = Vec::new();
-    for (piece, dark) in pieces {
-        if !dark {
-            let contour = match &piece {
-                Piece::Circle { center, radius } => Contour::circle(*center, *radius),
-                Piece::Outline { outline, .. } => outline.clone(),
-            };
-            let bb = contour.bbox();
-            let host = out.iter_mut().rev().find(|(p, d)| {
-                *d && match p {
-                    Piece::Outline { outline, .. } => {
-                        let hb = outline.bbox();
-                        hb.min.x <= bb.min.x
-                            && hb.min.y <= bb.min.y
-                            && hb.max.x >= bb.max.x
-                            && hb.max.y >= bb.max.y
-                    }
-                    Piece::Circle { center, radius } => {
-                        let corners = [
-                            bb.min,
-                            bb.max,
-                            Point::new(bb.min.x, bb.max.y),
-                            Point::new(bb.max.x, bb.min.y),
-                        ];
-                        corners
-                            .iter()
-                            .all(|c| c.distance(*center) <= *radius as f64)
-                    }
-                }
-            });
-            if let Some((host, _)) = host {
-                if let Piece::Circle { center, radius } = host {
-                    *host = Piece::Outline {
-                        outline: Contour::circle(*center, *radius),
-                        holes: Vec::new(),
-                    };
-                }
-                if let Piece::Outline { holes, .. } = host {
-                    holes.push(contour);
-                }
-                continue;
-            }
-        }
-        out.push((piece, dark));
-    }
-    out
+/// The `A` and `B` values of a deprecated image command such as `SFA1.5B0.5`.
+fn ab(rest: &str) -> (Option<f64>, Option<f64>) {
+    let value = |key: char| {
+        let i = rest.find(key)?;
+        let s: String = rest[i + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+            .collect();
+        finite(&s)
+    };
+    (value('A'), value('B'))
+}
+
+/// Parses a finite number.
+fn finite(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Clamps a coordinate to the accepted range.
+fn clamp(v: Coord) -> Coord {
+    v.clamp(-COORD_LIMIT, COORD_LIMIT)
 }
 
 fn sweep(from: Point, to: Point, center: Point, ccw: bool) -> f64 {
@@ -851,11 +1074,327 @@ mod guard_tests {
         assert_eq!(
             got,
             vec![
-                0x7039_13e0_a394_e7e1,
-                0x1e83_f68a_6d7d_b20b,
-                0xdc3f_0727_5644_caa2
+                0xd9b3_4181_8b92_872d,
+                0x4f0d_6b33_03f4_0ecf,
+                0x3f3f_ddb6_f418_b544
             ],
             "{got:#x?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    //! Malformed or hostile inputs (GB3, GB8, GB9, GB25, GB28): no panic, bounded output, one
+    //! warning per kind.
+    use super::*;
+    use std::fmt::Write as _;
+
+    fn codes(img: &Image) -> Vec<&'static str> {
+        img.warnings.iter().map(|w| w.code).collect()
+    }
+
+    #[test]
+    fn non_ascii_bytes_and_a_bom_do_not_panic() {
+        let img = read("\u{feff}%FSLAX24Y24*%\n%MOMM*%\n%ADD10C,1*%\nD10*\nX0Y0D03*\nM02*\n");
+        assert_eq!(img.items.len(), 1);
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
+        let img = read("%FSLAX24Y24*%\n%MOMM*%\n%L\u{e9}*%\nM02*\n");
+        assert_eq!(codes(&img), ["gerber.gerber.unsupported-command"]);
+        let img = read("%FSLAX24Y24*%\n%MOMM*%\n%ADD10C,1*%\nD10*\nX0Y0D03*\nR\u{e9}v B*\nM02*\n");
+        assert_eq!(img.items.len(), 1);
+        assert_eq!(codes(&img), ["gerber.gerber.syntax"]);
+        // Latin-1 bytes that are not UTF-8 at all.
+        let img =
+            read_bytes(b"%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*G04 caf\xe9*X1\xe9Y0D03*M02*");
+        assert_eq!(img.items.len(), 2);
+    }
+
+    #[test]
+    fn step_repeat_interleaved_with_blocks_does_not_panic() {
+        for text in [
+            "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*X10000Y0D03*%SRX2Y1I5J0*%X0Y0D03*%ABD12*%X0Y0D03*M02*",
+            "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*X10000Y0D03*%SRX2Y1I5J0*%%ABD12*%%SR*%",
+        ] {
+            let img = read(text);
+            assert!(
+                codes(&img).contains(&"gerber.gerber.unclosed-block"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn deep_expressions_and_huge_outlines_are_bounded() {
+        let deep = format!(
+            "%FSLAX24Y24*%%MOMM*%%AMX*1,1,{}1*%%ADD10X*%D10*X0Y0D03*M02*",
+            "(".repeat(300_000)
+        );
+        let img = read(&deep);
+        assert_eq!(codes(&img), ["gerber.gerber.macro"]);
+        let neg = format!(
+            "%FSLAX24Y24*%%MOMM*%%AMX*1,1,{}1*%%ADD10X*%D10*X0Y0D03*M02*",
+            "-".repeat(300_000)
+        );
+        assert_eq!(codes(&read(&neg)), ["gerber.gerber.macro"]);
+        let img = read("%FSLAX24Y24*%%MOMM*%%AMX*4,1,3000000000,0,0*%%ADD10X*%D10*X0Y0D03*M02*");
+        assert_eq!(codes(&img), ["gerber.gerber.macro"]);
+        assert!(img.items.is_empty(), "{:?}", img.items);
+    }
+
+    #[test]
+    fn step_repeat_expansion_is_capped() {
+        let img = read_limited(
+            b"%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*%SRX3000Y3000I1J1*%X0Y0D03*%SR*%M02*",
+            10_000,
+        );
+        assert_eq!(img.items.len(), 10_000);
+        assert_eq!(codes(&img), ["gerber.gerber.limit"]);
+        // Repeats of nothing cost nothing.
+        let img = read("%FSLAX24Y24*%%MOMM*%%SRX4000000000Y4000000000I1J1*%%SR*%M02*");
+        assert!(img.items.is_empty(), "{:?}", img.items);
+        // A legitimate panel still gives every copy.
+        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*%SRX10Y10I5J5*%X0Y0D03*%SR*%M02*");
+        assert_eq!(img.items.len(), 100);
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
+    }
+
+    #[test]
+    fn huge_coordinates_are_clamped() {
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*G75*X100Y100D02*G02X200Y200I99999999999999999999J0D01*M02*",
+        );
+        assert_eq!(codes(&img), ["gerber.gerber.coordinate-range"]);
+        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,1e300*%%LS1e300*%D10*X0Y0D03*M02*");
+        assert_eq!(img.items.len(), 1);
+        let img = read(
+            "%FSLIX24Y24*%%MOMM*%%ADD10C,1*%D10*X99999999999999D02*X99999999999999D01*X99999999999999D01*M02*",
+        );
+        assert_eq!(img.items.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_aperture_is_reported_once_with_a_count() {
+        let mut text = String::from("%FSLAX24Y24*%%MOMM*%D10*");
+        for k in 0..50 {
+            write!(text, "X{k}0000Y0D01*").unwrap();
+        }
+        let img = read(&text);
+        assert_eq!(img.warnings.len(), 1);
+        assert_eq!(img.warnings[0].count, 50);
+        assert!(img.warnings[0].message.contains("D10"));
+    }
+}
+
+#[cfg(test)]
+mod behaviour_tests {
+    //! Plotting semantics fixed after the review.
+    use super::*;
+
+    /// GB14: KiCad writes X2 attributes as `G04 #@!` comments when X2 output is off.
+    #[test]
+    fn structured_comments_carry_attributes() {
+        let img = read(
+            "G04 #@! TF.FileFunction,Copper,L1,Top*\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1*%\nD10*\n\
+             G04 #@! TO.N,GND*\nX0Y0D03*\nG04 #@! TD*\nX1000000Y0D03*\nG04 plain comment TO.N,X*\nM02*\n",
+        );
+        assert_eq!(img.file_attributes["FileFunction"], ["Copper", "L1", "Top"]);
+        assert_eq!(img.items[0].net.as_deref(), Some("GND"));
+        assert_eq!(img.items[1].net, None);
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
+    }
+
+    /// Whether `p` is inside the filled area of `img` (dark minus later clear items).
+    fn covered(img: &Image, p: Point) -> bool {
+        let inside = |pts: &[Point]| {
+            let (x, y) = (p.x as f64, p.y as f64);
+            let mut hit = false;
+            for (k, a) in pts.iter().enumerate() {
+                let b = pts[(k + 1) % pts.len()];
+                let (ax, ay, bx, by) = (a.x as f64, a.y as f64, b.x as f64, b.y as f64);
+                if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax {
+                    hit = !hit;
+                }
+            }
+            hit
+        };
+        let mut on = false;
+        for it in &img.items {
+            let hit = match &it.shape {
+                Shape::Circle { center, radius } => center.distance(p) <= *radius as f64,
+                Shape::Polygon(poly) => {
+                    inside(&poly.outline.flatten(100.0))
+                        && !poly.holes.iter().any(|h| inside(&h.flatten(100.0)))
+                }
+                _ => false,
+            };
+            if hit {
+                on = !it.clear;
+            }
+        }
+        on
+    }
+
+    /// GB7: exposure off only removes what the same macro drew before it.
+    #[test]
+    fn macro_exposure_stays_inside_the_macro() {
+        // A hole through a disc and a bar.
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%AMTGT*1,1,2,0,0*21,1,3,0.5,0,0,0*1,0,1,0,0*%%ADD10TGT*%D10*X0Y0D03*M02*",
+        );
+        assert!(!covered(&img, Point::ZERO));
+        assert!(covered(&img, Point::new(1_200_000, 0)));
+        assert!(covered(&img, Point::new(0, 800_000)));
+        assert!(img.items.iter().all(|i| !i.clear));
+        // The clear part does not erase the disc flashed before the macro.
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%AMNOTCH*21,1,2,1,0,0,0*21,0,1,1,1,0,0*%%ADD10C,5*%%ADD11NOTCH*%\
+             D10*X0Y0D03*D11*X0Y0D03*M02*",
+        );
+        assert!(img.items.iter().all(|i| !i.clear));
+        assert!(covered(&img, Point::new(1_000_000, 0)));
+        // Under clear polarity the flash only clears; it never adds copper.
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%AMNOTCH*21,1,2,1,0,0,0*21,0,1,1,1,0,0*%%ADD11NOTCH*%%LPC*%D11*X0Y0D03*M02*",
+        );
+        assert!(!img.items.is_empty(), "the image has no items");
+        assert!(img.items.iter().all(|i| i.clear));
+    }
+
+    /// GB6: a block with coordinates only repeats the last operation.
+    #[test]
+    fn coordinates_repeat_the_last_operation() {
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X10000Y10000D03*X20000Y10000*X30000Y10000*\
+             X0Y0D02*X50000Y50000*X60000Y50000D01*M02*",
+        );
+        let flashes = img.items.iter().filter(|i| i.filled).count();
+        assert_eq!(flashes, 3);
+        assert_eq!(img.items.len(), 4);
+        assert!(matches!(
+            img.items[3].shape,
+            Shape::Line {
+                start: Point {
+                    x: 5_000_000,
+                    y: 5_000_000
+                },
+                ..
+            }
+        ));
+        assert_eq!(img.warnings.len(), 2);
+        assert!(
+            img.warnings
+                .iter()
+                .all(|w| w.code == "gerber.gerber.modal-operation")
+        );
+    }
+
+    /// GB11: in single-quadrant mode equal ends are a dot, not a full circle.
+    #[test]
+    fn single_quadrant_zero_length_arc_is_a_dot() {
+        let img = read("%FSLAX34Y34*%%MOIN*%%ADD10C,0.25*%D10*G74*G02*X0Y0I5000D01*M02*");
+        assert_eq!(img.items.len(), 1);
+        assert_eq!(
+            img.items[0].shape,
+            Shape::Circle {
+                center: Point::ZERO,
+                radius: 3_175_000
+            }
+        );
+        // In a region it adds nothing; G75 keeps the full circle.
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%G74*G36*X0Y0D02*X10000Y0D01*X10000Y10000D01*G02*X10000Y10000I1J1D01*G01*X0Y0D01*G37*M02*",
+        );
+        let Shape::Polygon(p) = &img.items[0].shape else {
+            panic!()
+        };
+        assert_eq!(p.outline.segments.len(), 3);
+        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,0.1*%D10*G75*G03*X0Y0I10000J0D01*M02*");
+        assert!(
+            matches!(img.items[0].shape, Shape::Arc { sweep, .. } if (sweep - 360.0).abs() < 1e-9)
+        );
+    }
+
+    /// GB18: `%SF%` and `%OF%` move coordinates; other image transforms are reported.
+    #[test]
+    fn deprecated_image_transforms() {
+        // KiCad's qa/data/gerbview/fractional_scale.gbr.
+        let img = read(
+            "%FSLAX24Y24*%\n%MOMM*%\n%ADD10C,0.1*%\nD10*\n%SFA0.5B1.5*%\nX20000Y20000D03*\n\
+             %SFA1.5B0.5*%\nX20000Y20000D03*\nM02*\n",
+        );
+        let centers: Vec<_> = img
+            .items
+            .iter()
+            .map(|i| match i.shape {
+                Shape::Circle { center, .. } => center,
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(
+            centers,
+            [
+                Point::new(1_000_000, 3_000_000),
+                Point::new(3_000_000, 1_000_000)
+            ]
+        );
+        let img = read("%FSLAX24Y24*%%MOMM*%%OFA1B2*%%ADD10C,0.1*%D10*X0Y0D03*M02*");
+        assert!(
+            matches!(img.items[0].shape, Shape::Circle { center, .. } if center == Point::new(1_000_000, 2_000_000))
+        );
+        let img = read("%FSLAX24Y24*%%MOMM*%%MIA0B0*%%IR0*%%ASAXBY*%%SFA1B1*%M02*");
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
+        let img = read("%FSLAX24Y24*%%MOMM*%%MIA1B0*%%IR90*%M02*");
+        assert_eq!(img.warnings.len(), 2);
+        assert!(
+            img.warnings
+                .iter()
+                .all(|w| w.code == "gerber.gerber.image-transform")
+        );
+    }
+
+    /// GB19: aperture transforms apply to block widths and rectangle draws.
+    #[test]
+    fn aperture_transforms_apply_to_strokes() {
+        let img = read(
+            "%FSLAX24Y24*%\n%MOMM*%\n%ADD10C,0.2*%\n%ADD11R,1X0.5*%\n%ABD20*%\nD10*\nX0Y0D02*\n\
+             X10000Y0D01*\nD11*\nX20000Y0D02*\nX30000Y0D01*\n%AB*%\n%LS2*%\n%LR90*%\nD20*\n\
+             X0Y0D03*\nD11*\nX0Y0D02*\nX0Y50000D01*\nM02*\n",
+        );
+        assert_eq!(img.items[0].width, 400_000);
+        // The rectangle turned 90 degrees and scaled 2: 1 mm across X, 2 mm along Y.
+        let bb = img.items[2].shape.bbox();
+        assert_eq!((bb.min.x, bb.max.x), (-500_000, 500_000));
+        assert_eq!((bb.min.y, bb.max.y), (-1_000_000, 6_000_000));
+        // A zero-length rectangle draw leaves the rectangle (tracespace rect-tool-zero-length).
+        let img = read("%FSLAX34Y34*%%MOIN*%%ADD10R,0.5X0.25*%D10*G01*X0Y0D01*M02*");
+        let bb = img.items[0].shape.bbox();
+        assert_eq!((bb.width(), bb.height()), (12_700_000, 6_350_000));
+        // A square draws as a swept square, not a round-ended line.
+        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10R,1X1*%D10*X0Y0D02*X100000Y0D01*M02*");
+        assert!(matches!(img.items[0].shape, Shape::Polygon(_)));
+    }
+
+    /// GB20: two hole sizes make a rectangular hole.
+    #[test]
+    fn legacy_rectangular_holes() {
+        let img = read("%FSLAX34Y34*%%MOIN*%%ADD10C,0.5X0.25X0.15*%D10*X0Y0D03*M02*");
+        let Shape::Polygon(p) = &img.items[0].shape else {
+            panic!()
+        };
+        let bb = p.holes[0].bbox();
+        assert_eq!((bb.width(), bb.height()), (6_350_000, 3_810_000));
+    }
+
+    /// GB21: arc mode without I/J draws straight; nothing after M02.
+    #[test]
+    fn arc_without_offsets_and_end_of_program() {
+        let img = read(
+            "%FSLAX24Y24*%\n%MOMM*%\n%ADD10C,0.2*%\nD10*\nX0Y0D02*\nG02X10000Y0D01*\nG01*\n\
+             X20000Y0D02*\nD01*\nM02*\nX90000Y90000D03*\n",
+        );
+        assert_eq!(img.items.len(), 2);
+        assert!(matches!(img.items[0].shape, Shape::Line { .. }));
+        assert!(matches!(img.items[1].shape, Shape::Circle { .. }));
     }
 }

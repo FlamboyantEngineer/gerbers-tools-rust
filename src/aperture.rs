@@ -7,6 +7,15 @@ use std::collections::HashMap;
 
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point};
 
+use crate::warning::{point, to_coord};
+
+/// Deepest nesting of parentheses and signs in a macro expression.
+pub const MAX_EXPRESSION_DEPTH: usize = 64;
+
+fn too_deep() -> String {
+    format!("expression nested deeper than {MAX_EXPRESSION_DEPTH} levels is read as 0")
+}
+
 /// One filled piece of an aperture.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
@@ -29,15 +38,44 @@ pub enum Piece {
 /// A piece and whether it adds (dark) or removes (clear) material.
 pub type Exposed = (Piece, bool);
 
+/// The hole of a standard aperture: a diameter, or (legacy) a rectangle's width and height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hole {
+    /// A round hole of this diameter.
+    Round(Coord),
+    /// A rectangular hole of this width and height.
+    Rect(Coord, Coord),
+}
+
+impl Hole {
+    /// The hole of an aperture from its optional parameters: one value is a round hole, two
+    /// a rectangle.
+    pub fn from_params(x: Option<Coord>, y: Option<Coord>) -> Option<Hole> {
+        match (x, y) {
+            (Some(w), Some(h)) => Some(Hole::Rect(w, h)),
+            (Some(d), None) => Some(Hole::Round(d)),
+            _ => None,
+        }
+    }
+
+    fn contour(self) -> Option<Contour> {
+        match self {
+            Hole::Round(d) => (d > 0).then(|| Contour::circle(Point::ZERO, d / 2)),
+            Hole::Rect(w, h) => (w > 0 && h > 0)
+                .then(|| Contour::rect(Point::new(-w / 2, -h / 2), Point::new(w / 2, h / 2))),
+        }
+    }
+}
+
 /// A defined aperture.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Aperture {
-    /// Circle of `diameter`, with an optional round hole.
+    /// Circle of `diameter`, with an optional hole.
     Circle {
         /// Diameter.
         diameter: Coord,
-        /// Hole diameter.
-        hole: Option<Coord>,
+        /// Hole.
+        hole: Option<Hole>,
     },
     /// Rectangle.
     Rect {
@@ -45,8 +83,8 @@ pub enum Aperture {
         w: Coord,
         /// Height.
         h: Coord,
-        /// Hole diameter.
-        hole: Option<Coord>,
+        /// Hole.
+        hole: Option<Hole>,
     },
     /// Obround (stadium).
     Obround {
@@ -54,8 +92,8 @@ pub enum Aperture {
         w: Coord,
         /// Height.
         h: Coord,
-        /// Hole diameter.
-        hole: Option<Coord>,
+        /// Hole.
+        hole: Option<Hole>,
     },
     /// Regular polygon.
     Polygon {
@@ -65,8 +103,8 @@ pub enum Aperture {
         vertices: u32,
         /// Rotation in degrees.
         rotation: f64,
-        /// Hole diameter.
-        hole: Option<Coord>,
+        /// Hole.
+        hole: Option<Hole>,
     },
     /// An instantiated macro: its pieces are computed at definition time.
     Macro(Vec<Exposed>),
@@ -88,14 +126,9 @@ impl Aperture {
 
     /// The flashed geometry.
     pub fn pieces(&self) -> Vec<Exposed> {
-        let hole_of = |h: Option<Coord>| {
-            h.filter(|&d| d > 0)
-                .map(|d| Contour::circle(Point::ZERO, d / 2))
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
+        let hole_of = |h: Option<Hole>| h.and_then(Hole::contour).into_iter().collect::<Vec<_>>();
         match self {
-            Aperture::Circle { diameter, hole } => match hole.filter(|&d| d > 0) {
+            Aperture::Circle { diameter, hole } => match hole.and_then(Hole::contour) {
                 None => vec![(
                     Piece::Circle {
                         center: Point::ZERO,
@@ -138,7 +171,7 @@ impl Aperture {
                 let pts: Vec<Point> = (0..n)
                     .map(|i| {
                         let a = (rotation + 360.0 * f64::from(i) / f64::from(n)).to_radians();
-                        Point::from_f64(r * a.cos(), r * a.sin())
+                        point(r * a.cos(), r * a.sin())
                     })
                     .collect();
                 vec![(
@@ -219,8 +252,15 @@ pub struct Macro {
 }
 
 impl Macro {
-    /// Evaluates the macro with `params` ($1, $2, …). `to_nm` converts file units.
-    pub fn instantiate(&self, params: &[f64], to_nm: f64) -> Vec<Exposed> {
+    /// Evaluates the macro with `params` ($1, $2, …). `to_nm` converts file units. Problems
+    /// (expressions nested too deeply, outlines with fewer points than declared) are appended
+    /// to `problems`.
+    pub fn instantiate(
+        &self,
+        params: &[f64],
+        to_nm: f64,
+        problems: &mut Vec<String>,
+    ) -> Vec<Exposed> {
         let mut vars: HashMap<u32, f64> = params
             .iter()
             .enumerate()
@@ -239,16 +279,27 @@ impl Macro {
                 if let Some((var, expr)) = rest.split_once('=')
                     && let Ok(n) = var.trim().parse::<u32>()
                 {
-                    let v = eval(expr, &vars);
+                    let v = eval_checked(expr, &vars).unwrap_or_else(|| {
+                        problems.push(too_deep());
+                        0.0
+                    });
                     vars.insert(n, v);
                 }
                 continue;
             }
-            let args: Vec<f64> = st.split(',').map(|a| eval(a, &vars)).collect();
+            let args: Vec<f64> = st
+                .split(',')
+                .map(|a| {
+                    eval_checked(a, &vars).unwrap_or_else(|| {
+                        problems.push(too_deep());
+                        0.0
+                    })
+                })
+                .collect();
             let code = args.first().copied().unwrap_or(-1.0) as i32;
             let a = |i: usize| args.get(i).copied().unwrap_or(0.0);
-            let nm = |v: f64| (v * to_nm).round() as Coord;
-            let p = |x: f64, y: f64| Point::from_f64(x * to_nm, y * to_nm);
+            let nm = |v: f64| to_coord(v * to_nm);
+            let p = |x: f64, y: f64| point(x * to_nm, y * to_nm);
             let rot_pts = |pts: Vec<Point>, deg: f64| -> Vec<Point> {
                 if deg == 0.0 {
                     pts
@@ -279,10 +330,10 @@ impl Macro {
                     } else {
                         let (nx, ny) = (-dy / len * w / 2.0, dx / len * w / 2.0);
                         let pts = vec![
-                            Point::from_f64(s.x as f64 + nx, s.y as f64 + ny),
-                            Point::from_f64(e.x as f64 + nx, e.y as f64 + ny),
-                            Point::from_f64(e.x as f64 - nx, e.y as f64 - ny),
-                            Point::from_f64(s.x as f64 - nx, s.y as f64 - ny),
+                            point(s.x as f64 + nx, s.y as f64 + ny),
+                            point(e.x as f64 + nx, e.y as f64 + ny),
+                            point(e.x as f64 - nx, e.y as f64 - ny),
+                            point(s.x as f64 - nx, s.y as f64 - ny),
                         ];
                         Some((outline(rot_pts(pts, a(7))), a(1) != 0.0))
                     }
@@ -292,10 +343,10 @@ impl Macro {
                     let (w, h) = (a(2) * to_nm / 2.0, a(3) * to_nm / 2.0);
                     let (cx, cy) = (a(4) * to_nm, a(5) * to_nm);
                     let pts = vec![
-                        Point::from_f64(cx - w, cy - h),
-                        Point::from_f64(cx + w, cy - h),
-                        Point::from_f64(cx + w, cy + h),
-                        Point::from_f64(cx - w, cy + h),
+                        point(cx - w, cy - h),
+                        point(cx + w, cy - h),
+                        point(cx + w, cy + h),
+                        point(cx - w, cy + h),
                     ];
                     Some((outline(rot_pts(pts, a(6))), a(1) != 0.0))
                 }
@@ -304,18 +355,26 @@ impl Macro {
                     let (w, h) = (a(2) * to_nm, a(3) * to_nm);
                     let (x, y) = (a(4) * to_nm, a(5) * to_nm);
                     let pts = vec![
-                        Point::from_f64(x, y),
-                        Point::from_f64(x + w, y),
-                        Point::from_f64(x + w, y + h),
-                        Point::from_f64(x, y + h),
+                        point(x, y),
+                        point(x + w, y),
+                        point(x + w, y + h),
+                        point(x, y + h),
                     ];
                     Some((outline(rot_pts(pts, a(6))), a(1) != 0.0))
                 }
                 4 => {
-                    let n = a(2) as usize;
+                    // Code, exposure, n, n + 1 points and the rotation: never read more points
+                    // than the statement holds.
+                    let declared = a(2).max(0.0) as usize;
+                    let n = declared.min(args.len().saturating_sub(6) / 2);
+                    if n < declared {
+                        problems.push(format!(
+                            "outline declares {declared} vertices but gives {n}"
+                        ));
+                    }
                     let pts: Vec<Point> = (0..=n).map(|i| p(a(3 + 2 * i), a(4 + 2 * i))).collect();
                     let rot = a(5 + 2 * n);
-                    Some((outline(rot_pts(pts, rot)), a(1) != 0.0))
+                    (n >= 2).then(|| (outline(rot_pts(pts, rot)), a(1) != 0.0))
                 }
                 5 => {
                     let n = (a(2) as u32).clamp(3, 12);
@@ -323,7 +382,7 @@ impl Macro {
                     let pts: Vec<Point> = (0..n)
                         .map(|i| {
                             let t = (360.0 * f64::from(i) / f64::from(n)).to_radians();
-                            Point::from_f64(cx + r * t.cos(), cy + r * t.sin())
+                            point(cx + r * t.cos(), cy + r * t.sin())
                         })
                         .collect();
                     Some((outline(rot_pts(pts, rot)), a(1) != 0.0))
@@ -357,9 +416,9 @@ impl Macro {
                         let inner = (d - 2.0 * th).max(0.0);
                         out.push((
                             Piece::Outline {
-                                outline: Contour::circle(c, (d / 2.0) as Coord),
+                                outline: Contour::circle(c, to_coord(d / 2.0)),
                                 holes: if inner > 0.0 {
-                                    vec![Contour::circle(c, (inner / 2.0) as Coord)]
+                                    vec![Contour::circle(c, to_coord(inner / 2.0))]
                                 } else {
                                     vec![]
                                 },
@@ -371,10 +430,10 @@ impl Macro {
                     let (cw, cl) = (a(7) * to_nm / 2.0, a(8) * to_nm / 2.0);
                     for (w, h) in [(cl, cw), (cw, cl)] {
                         let pts = vec![
-                            Point::from_f64(c.x as f64 - w, c.y as f64 - h),
-                            Point::from_f64(c.x as f64 + w, c.y as f64 - h),
-                            Point::from_f64(c.x as f64 + w, c.y as f64 + h),
-                            Point::from_f64(c.x as f64 - w, c.y as f64 + h),
+                            point(c.x as f64 - w, c.y as f64 - h),
+                            point(c.x as f64 + w, c.y as f64 - h),
+                            point(c.x as f64 + w, c.y as f64 + h),
+                            point(c.x as f64 - w, c.y as f64 + h),
                         ];
                         out.push((outline(rot_pts(pts, a(9))), true));
                     }
@@ -388,6 +447,69 @@ impl Macro {
         }
         out
     }
+}
+
+/// Resolves exposure off inside one aperture: each clear piece removes only what the same
+/// aperture drew before it (Gerber specification, macro exposure parameter). The result holds
+/// dark pieces only. Pieces of an aperture without clear primitives are returned unchanged.
+pub fn resolve_exposure(pieces: Vec<Exposed>) -> Vec<Exposed> {
+    use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
+    use i_overlay::float::single::SingleFloatOverlay;
+
+    if pieces.iter().all(|(_, dark)| *dark) {
+        return pieces;
+    }
+    // Arcs are flattened to 1 um.
+    let ring = |c: &Contour, outer: bool| {
+        let mut points: Vec<[f64; 2]> = c
+            .flatten(1_000.0)
+            .into_iter()
+            .map(|p| [p.x as f64, p.y as f64])
+            .collect();
+        if (c.signed_area() > 0.0) != outer {
+            points.reverse();
+        }
+        points
+    };
+    let shape = |piece: &Piece| -> Vec<Vec<[f64; 2]>> {
+        match piece {
+            Piece::Circle { center, radius } => {
+                vec![ring(&Contour::circle(*center, *radius), true)]
+            }
+            Piece::Outline { outline, holes } => std::iter::once(ring(outline, true))
+                .chain(holes.iter().map(|h| ring(h, false)))
+                .collect(),
+        }
+    };
+    let mut acc: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    for (piece, dark) in &pieces {
+        let s = shape(piece);
+        if s.first().is_none_or(|r| r.len() < 3) {
+            continue;
+        }
+        acc = if *dark {
+            acc.overlay(&s, OverlayRule::Union, FillRule::NonZero)
+        } else if acc.is_empty() {
+            continue;
+        } else {
+            acc.overlay(&s, OverlayRule::Difference, FillRule::NonZero)
+        };
+    }
+    let contour = |r: &Vec<[f64; 2]>| {
+        Contour::from_points(&r.iter().map(|&[x, y]| point(x, y)).collect::<Vec<_>>())
+    };
+    acc.iter()
+        .filter_map(|shape| {
+            let (outer, holes) = shape.split_first()?;
+            Some((
+                Piece::Outline {
+                    outline: contour(outer),
+                    holes: holes.iter().map(contour).collect(),
+                },
+                true,
+            ))
+        })
+        .collect()
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -419,7 +541,7 @@ fn thermal(center: Point, ro: f64, ri: f64, gap: f64, rotation: f64) -> Vec<Piec
         }
         let at = |r: f64, deg: f64| {
             let t = deg.to_radians();
-            Point::from_f64(r * t.cos(), r * t.sin())
+            point(r * t.cos(), r * t.sin())
         };
         let mut pts = Vec::new();
         let steps = 16;
@@ -432,7 +554,7 @@ fn thermal(center: Point, ro: f64, ri: f64, gap: f64, rotation: f64) -> Vec<Piec
                 pts.push(at(ri, b0 + (b1 - b0) * f64::from(i) / f64::from(steps)));
             }
         } else {
-            pts.push(Point::from_f64(half, half).rotated(Point::ZERO, base));
+            pts.push(point(half, half).rotated(Point::ZERO, base));
         }
         let pts: Vec<Point> = pts
             .into_iter()
@@ -444,92 +566,127 @@ fn thermal(center: Point, ro: f64, ri: f64, gap: f64, rotation: f64) -> Vec<Piec
 }
 
 /// Evaluates a macro arithmetic expression: numbers, `$n`, `+ - x X /`, unary minus and
-/// parentheses.
+/// parentheses. An expression nested deeper than [`MAX_EXPRESSION_DEPTH`] gives 0.
 #[allow(clippy::implicit_hasher)]
 pub fn eval(expr: &str, vars: &HashMap<u32, f64>) -> f64 {
-    let tokens: Vec<char> = expr.chars().filter(|c| !c.is_whitespace()).collect();
-    let mut pos = 0;
-    let v = parse_sum(&tokens, &mut pos, vars);
-    if v.is_finite() { v } else { 0.0 }
+    eval_checked(expr, vars).unwrap_or(0.0)
 }
 
-fn parse_sum(t: &[char], pos: &mut usize, vars: &HashMap<u32, f64>) -> f64 {
-    let mut v = parse_product(t, pos, vars);
-    while let Some(&c) = t.get(*pos) {
-        match c {
-            '+' => {
-                *pos += 1;
-                v += parse_product(t, pos, vars);
-            }
-            '-' => {
-                *pos += 1;
-                v -= parse_product(t, pos, vars);
-            }
-            _ => break,
-        }
+/// Like [`eval`], but `None` when the expression is nested too deeply.
+#[allow(clippy::implicit_hasher)]
+pub fn eval_checked(expr: &str, vars: &HashMap<u32, f64>) -> Option<f64> {
+    let tokens: Vec<u8> = expr.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    let mut e = Eval {
+        t: &tokens,
+        pos: 0,
+        depth: 0,
+        too_deep: false,
+        vars,
+    };
+    let v = e.sum();
+    if e.too_deep {
+        None
+    } else {
+        Some(if v.is_finite() { v } else { 0.0 })
     }
-    v
 }
 
-fn parse_product(t: &[char], pos: &mut usize, vars: &HashMap<u32, f64>) -> f64 {
-    let mut v = parse_unary(t, pos, vars);
-    while let Some(&c) = t.get(*pos) {
-        match c {
-            'x' | 'X' => {
-                *pos += 1;
-                v *= parse_unary(t, pos, vars);
+struct Eval<'a> {
+    t: &'a [u8],
+    pos: usize,
+    depth: usize,
+    too_deep: bool,
+    vars: &'a HashMap<u32, f64>,
+}
+
+impl Eval<'_> {
+    fn sum(&mut self) -> f64 {
+        let mut v = self.product();
+        while let Some(&c) = self.t.get(self.pos) {
+            match c {
+                b'+' => {
+                    self.pos += 1;
+                    v += self.product();
+                }
+                b'-' => {
+                    self.pos += 1;
+                    v -= self.product();
+                }
+                _ => break,
             }
-            '/' => {
-                *pos += 1;
-                v /= parse_unary(t, pos, vars);
-            }
-            _ => break,
         }
+        v
     }
-    v
-}
 
-fn parse_unary(t: &[char], pos: &mut usize, vars: &HashMap<u32, f64>) -> f64 {
-    match t.get(*pos) {
-        Some('-') => {
-            *pos += 1;
-            -parse_unary(t, pos, vars)
-        }
-        Some('+') => {
-            *pos += 1;
-            parse_unary(t, pos, vars)
-        }
-        Some('(') => {
-            *pos += 1;
-            let v = parse_sum(t, pos, vars);
-            if t.get(*pos) == Some(&')') {
-                *pos += 1;
+    fn product(&mut self) -> f64 {
+        let mut v = self.unary();
+        while let Some(&c) = self.t.get(self.pos) {
+            match c {
+                b'x' | b'X' => {
+                    self.pos += 1;
+                    v *= self.unary();
+                }
+                b'/' => {
+                    self.pos += 1;
+                    v /= self.unary();
+                }
+                _ => break,
             }
-            v
         }
-        Some('$') => {
-            *pos += 1;
-            let start = *pos;
-            while t.get(*pos).is_some_and(char::is_ascii_digit) {
-                *pos += 1;
-            }
-            let n: u32 = t[start..*pos]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(0);
-            vars.get(&n).copied().unwrap_or(0.0)
+        v
+    }
+
+    fn unary(&mut self) -> f64 {
+        if self.depth >= MAX_EXPRESSION_DEPTH {
+            // Give up: skip the rest so the callers unwind at once.
+            self.too_deep = true;
+            self.pos = self.t.len();
+            return 0.0;
         }
-        _ => {
-            let start = *pos;
-            while t.get(*pos).is_some_and(|c| c.is_ascii_digit() || *c == '.') {
-                *pos += 1;
+        self.depth += 1;
+        let v = self.unary_inner();
+        self.depth -= 1;
+        v
+    }
+
+    fn unary_inner(&mut self) -> f64 {
+        match self.t.get(self.pos) {
+            Some(b'-') => {
+                self.pos += 1;
+                -self.unary()
             }
-            t[start..*pos]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(0.0)
+            Some(b'+') => {
+                self.pos += 1;
+                self.unary()
+            }
+            Some(b'(') => {
+                self.pos += 1;
+                let v = self.sum();
+                if self.t.get(self.pos) == Some(&b')') {
+                    self.pos += 1;
+                }
+                v
+            }
+            Some(b'$') => {
+                self.pos += 1;
+                let start = self.pos;
+                while self.t.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+                let n: u32 = crate::warning::int(&self.t[start..self.pos]).unwrap_or(0);
+                self.vars.get(&n).copied().unwrap_or(0.0)
+            }
+            _ => {
+                let start = self.pos;
+                while self
+                    .t
+                    .get(self.pos)
+                    .is_some_and(|c| c.is_ascii_digit() || *c == b'.')
+                {
+                    self.pos += 1;
+                }
+                crate::warning::int::<f64>(&self.t[start..self.pos]).unwrap_or(0.0)
+            }
         }
     }
 }
@@ -555,7 +712,7 @@ mod tests {
                 "21,0,$2,$2,0,0,45".into(),
             ],
         };
-        let pieces = m.instantiate(&[1.0, 0.5], 1e6);
+        let pieces = m.instantiate(&[1.0, 0.5], 1e6, &mut Vec::new());
         assert_eq!(pieces.len(), 2);
         assert!(matches!(
             pieces[0],
@@ -575,6 +732,6 @@ mod tests {
         let m = Macro {
             statements: vec!["7,0,0,1.0,0.6,0.2,0".into()],
         };
-        assert_eq!(m.instantiate(&[], 1e6).len(), 4);
+        assert_eq!(m.instantiate(&[], 1e6, &mut Vec::new()).len(), 4);
     }
 }

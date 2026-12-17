@@ -53,9 +53,11 @@ jobs:
       - name: Format
         working-directory: gerbers-tools-rust
         run: cargo fmt --all --check
-      - name: Clippy
+      - name: Check cleanup behavior on disposable workspaces
         working-directory: gerbers-tools-rust
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Test
+        run: python3 scripts/test_clean_build.py
+      - name: Lint and test the reader in one clean build
         working-directory: gerbers-tools-rust
-        run: cargo test
+        run: >-
+          python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings
+          ::: test --locked

@@ -1,2 +1,4 @@
 /target
 /out
+/.pcb-build.lock
+/.pcb-build.active

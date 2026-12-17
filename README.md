@@ -22,26 +22,54 @@ let design = gerber_tools::read_set(&files);
 
 ## Building
 
-The format-neutral model lives in
-[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) (`crates/ecad-model`).
-pcb-viewer-rust uses SHA-256 git objects, which Cargo cannot fetch as a git dependency, so
-the readers use the model from a sibling checkout:
+Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of
+[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) so Cargo can
+resolve `../pcb-viewer-rust/crates/ecad-model`. Run the following commands from
+`gerbers-tools-rust`. This repository includes its own build script.
 
-```text
-work/
-├── pcb-viewer-rust/      # ecad-model, ecad-project, ecad-svg, pcb-scene3d
-├── kicad-tools-rust/
-├── altium-tools-rust/
-└── gerbers-tools-rust/
+### PowerShell
+
+```powershell
+python scripts/clean-build.py --preview build --locked
+python scripts/clean-build.py build --locked
+python scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
+python scripts/clean-build.py test --locked --test input_integrity
+python scripts/test_clean_build.py
 ```
+
+### Linux and WSL
 
 ```sh
-cargo test
-cargo clippy --all-targets
+python3 scripts/clean-build.py --preview build --locked
+python3 scripts/clean-build.py build --locked
+python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
+python3 scripts/clean-build.py test --locked --test input_integrity
+python3 scripts/test_clean_build.py
 ```
 
-Once the crates are published to crates.io the path dependency can become a version
-dependency.
+Every top-level compilation starts with a clean local `target`. The script takes
+an exclusive lock before cleanup and keeps it through the last stage. Use
+`--preview` to inspect the planned cleanup without modifying files. A literal
+`:::` separates Cargo stages sharing one cleanup. The Clippy and test command
+above reuses its own intermediates. Separate invocations clean again, even for
+identical arguments. Finished outputs remain available until the next invocation.
+
+Use the same script for `check`, `run`, `bench`, examples, release builds
+(`build --locked --release`) and WebAssembly
+(`check --locked --target wasm32-unknown-unknown` with that Rust target installed).
+Plain Cargo and IDE tasks that launch Cargo directly bypass cleanup. Configure
+compiling tasks to use this script. Formatting alone can use
+`cargo fmt --all --check`.
+
+Inherited Cargo output directory settings are ignored. Only the private local
+`target` is cleaned. Keep project files and anything you need to retain outside
+it. If cleanup is blocked, wait for other builds to finish and inspect the
+reported paths before retrying. Compiling this reader as a dependency never
+starts cleanup. A standalone build leaves sibling targets alone.
+
+Keep fabrication archives, Gerber files, drills, layer stack definitions, reference plots and expected hashes in `tests/fixtures` read-only. Generate job manifests in memory and discard temporary data after failures as well as successful reads. The
+`input_integrity` integration test checks the Gerber and Excellon input hashes after
+successful and failed operations.
 
 ## License
 

@@ -81,6 +81,7 @@ fn read_layers<'a>(
                             ..Drill::default()
                         },
                         rotation: dy.atan2(dx).to_degrees(),
+                        span: None,
                     });
                 }
                 board.layers.push(LayerInfo {
@@ -200,7 +201,7 @@ mod golden {
             each.push(format!("{name} {:#018x}", fnv(0xcbf2_9ce4_8422_2325, &one)));
         }
         assert_eq!(
-            all, 0x6689_5391_db78_cfd1,
+            all, 0x8190_2b8f_d57d_abc1,
             "models changed, hash is now {all:#018x}: {each:#?}"
         );
     }

@@ -14,12 +14,18 @@ pub const MAX_ITEMS: usize = 2_000_000;
 /// Deepest nesting of aperture blocks (`%AB`).
 pub const MAX_BLOCK_DEPTH: usize = 32;
 
+/// [`Item::width`] of a draw that carries no image: a draw with a zero-size aperture. It maps
+/// to a not-stroked `Stroke` (negative width) in the model, never to a hairline.
+pub const NOT_STROKED: Coord = -1;
+
 /// A plotted object, in nanometres, Y-up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     /// Geometry.
     pub shape: Shape,
-    /// Stroke width for draws; zero for filled shapes.
+    /// Stroke width for draws; zero for filled shapes; [`NOT_STROKED`] for a draw with a
+    /// zero-size aperture, which carries no image (the path is kept for its attributes and for
+    /// the board profile).
     pub width: Coord,
     /// Whether the shape is filled (flashes and regions).
     pub filled: bool,
@@ -691,6 +697,25 @@ impl Plotter {
         let Some(ap) = self.selected_aperture() else {
             return;
         };
+        if ap.draw_width() == 0 && !matches!(ap, Aperture::Macro(_) | Aperture::Block(_)) {
+            // A zero-size aperture draws nothing: keep the path, not stroked.
+            self.warnings.info(
+                "gerber.gerber.zero-size-draw",
+                "draws with a zero-size aperture carry no image; kept as paths that are not stroked",
+            );
+            let shape = match arc {
+                None if from == to => return,
+                None => Shape::Line {
+                    start: from,
+                    end: to,
+                },
+                Some(center) => {
+                    Shape::arc_from_points(center, from, to, self.interp == Interp::Ccw)
+                }
+            };
+            self.push(shape, NOT_STROKED, false);
+            return;
+        }
         let width = to_coord(ap.draw_width() as f64 * self.scale);
         match arc {
             None if from == to => {
@@ -825,7 +850,9 @@ impl Plotter {
             let items: Vec<Item> = self.blocks[b].clone();
             for mut it in items {
                 it.shape = self.place_shape(&it.shape, at);
-                it.width = to_coord(it.width as f64 * self.scale);
+                if it.width > 0 {
+                    it.width = to_coord(it.width as f64 * self.scale);
+                }
                 it.clear ^= self.clear;
                 if it.net.is_none() {
                     it.net.clone_from(&self.net);
@@ -1396,5 +1423,26 @@ mod behaviour_tests {
         assert_eq!(img.items.len(), 2);
         assert!(matches!(img.items[0].shape, Shape::Line { .. }));
         assert!(matches!(img.items[1].shape, Shape::Circle { .. }));
+    }
+
+    /// DR18 (R10): a draw with a zero-size aperture carries no image. It is kept as a path that
+    /// is not stroked, never as a zero-width (hairline) stroke, with one counted note.
+    #[test]
+    fn zero_size_draws_are_not_stroked() {
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%ADD10C,0*%%ADD11R,0X0*%D10*X0Y0D02*X10000Y0D01*\
+             G75*G03X0Y0I-5000J0D01*D11*X0Y10000D01*X0Y10000D01*M02*",
+        );
+        assert_eq!(img.items.len(), 3, "{:?}", img.items);
+        assert!(
+            img.items
+                .iter()
+                .all(|i| i.width == NOT_STROKED && !i.filled)
+        );
+        assert!(matches!(img.items[1].shape, Shape::Arc { .. }));
+        assert_eq!(img.warnings.len(), 1, "{:?}", img.warnings);
+        assert_eq!(img.warnings[0].code, "gerber.gerber.zero-size-draw");
+        assert_eq!(img.warnings[0].count, 4);
+        assert_eq!(img.warnings[0].severity, ecad_model::Severity::Info);
     }
 }

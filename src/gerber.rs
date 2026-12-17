@@ -17,6 +17,9 @@ pub const MAX_BLOCK_DEPTH: usize = 32;
 /// Most aperture edges one image may sweep along draws with macro or block apertures. Past it,
 /// such a draw only shows the aperture at its vertices, with a warning.
 pub const MAX_SWEEP_EDGES: usize = 2_000_000;
+/// Largest aperture scale (`%LS`) accepted; larger factors are clamped, so that scaled
+/// apertures stay far inside the coordinate range.
+const MAX_APERTURE_SCALE: f64 = 1_000.0;
 /// Chord error, in nanometres, of the curves of a draw with a macro or block aperture.
 const SWEEP_TOLERANCE: f64 = 1_000.0;
 
@@ -276,7 +279,16 @@ impl Plotter {
                 self.mirror_y = rest.contains('Y');
             }
             "LR" => self.rotation = finite(rest).unwrap_or(0.0),
-            "LS" => self.scale = finite(rest).unwrap_or(1.0),
+            "LS" => {
+                let scale = finite(rest).unwrap_or(1.0);
+                if scale.abs() > MAX_APERTURE_SCALE {
+                    self.warnings.warn(
+                        "gerber.gerber.coordinate-range",
+                        format!("aperture scale beyond {MAX_APERTURE_SCALE} is clamped"),
+                    );
+                }
+                self.scale = scale.clamp(-MAX_APERTURE_SCALE, MAX_APERTURE_SCALE);
+            }
             "SR" => self.step_repeat(rest),
             "AB" => self.aperture_block(rest),
             "TF" => {
@@ -858,7 +870,7 @@ impl Plotter {
         for (piece, _) in pieces.iter() {
             // Rings of the transformed piece at the origin: the outline counter-clockwise,
             // holes clockwise, so that each copy winds exactly once over its own area.
-            let shape = self.place_shape(&piece_shape(piece), Point::ZERO);
+            let shape = self.place(&piece_shape(piece), Point::ZERO);
             if let Shape::Circle { center, radius } = shape {
                 if radius > 0 {
                     let item = Item {
@@ -1061,7 +1073,7 @@ impl Plotter {
         if let Aperture::Block(b) = *ap {
             let items: Vec<Item> = self.blocks[b].clone();
             for mut it in items {
-                it.shape = self.place_shape(&it.shape, at);
+                it.shape = self.place(&it.shape, at);
                 if it.width > 0 {
                     it.width = to_coord(it.width as f64 * self.scale);
                 }
@@ -1082,16 +1094,7 @@ impl Plotter {
                 .or_insert_with(|| aperture::resolve_exposure(ap.pieces()).into()),
         );
         for (piece, dark) in pieces.iter() {
-            let shape = match piece {
-                Piece::Circle { center, radius } => Shape::Circle {
-                    center: self.place_point(*center, at),
-                    radius: to_coord(*radius as f64 * self.scale),
-                },
-                Piece::Outline { outline, holes } => Shape::Polygon(Polygon {
-                    outline: self.place_contour(outline, at),
-                    holes: holes.iter().map(|h| self.place_contour(h, at)).collect(),
-                }),
-            };
+            let shape = self.place(&piece_shape(piece), at);
             let item = Item {
                 shape,
                 width: 0,
@@ -1106,64 +1109,35 @@ impl Plotter {
         }
     }
 
-    /// Applies the aperture transformations (mirror, rotate, scale) and moves to `at`.
+    /// The aperture transformation's factors along X and Y: the `%LS` scale, negated on a
+    /// mirrored axis.
+    fn mirror_scale(&self) -> (f64, f64) {
+        let sign = |mirrored: bool| if mirrored { -self.scale } else { self.scale };
+        (sign(self.mirror_x), sign(self.mirror_y))
+    }
+
+    /// Applies the aperture transformations to a point (mirror and scale, then rotate) and
+    /// moves it to `at`.
     fn place_point(&self, p: Point, at: Point) -> Point {
-        let mut q = p;
-        if self.mirror_x {
-            q.x = -q.x;
-        }
-        if self.mirror_y {
-            q.y = -q.y;
-        }
-        let q = if self.rotation == 0.0 {
-            q
-        } else {
-            q.rotated(Point::ZERO, self.rotation)
-        };
-        warning::point(q.x as f64 * self.scale, q.y as f64 * self.scale) + at
+        let (sx, sy) = self.mirror_scale();
+        let q =
+            warning::point(p.x as f64 * sx, p.y as f64 * sy).rotated(Point::ZERO, self.rotation);
+        Point::new(clamp(q.x + at.x), clamp(q.y + at.y))
     }
 
-    fn place_contour(&self, c: &Contour, at: Point) -> Contour {
-        c.mapped(|p| self.place_point(p, at), self.mirror_x ^ self.mirror_y)
-    }
-
-    fn place_shape(&self, s: &Shape, at: Point) -> Shape {
-        match s {
-            Shape::Line { start, end } => Shape::Line {
-                start: self.place_point(*start, at),
-                end: self.place_point(*end, at),
+    /// Applies the aperture transformations to a shape (the model's `Shape::scaled` for mirror
+    /// and scale, then `Shape::mapped` for the rotation) and moves it to `at`.
+    fn place(&self, s: &Shape, at: Point) -> Shape {
+        let (sx, sy) = self.mirror_scale();
+        let rotation = self.rotation;
+        s.scaled(sx, sy, outline::DEFAULT_TOLERANCE as f64).mapped(
+            |p| {
+                let q = p.rotated(Point::ZERO, rotation);
+                Point::new(clamp(q.x + at.x), clamp(q.y + at.y))
             },
-            Shape::Circle { center, radius } => Shape::Circle {
-                center: self.place_point(*center, at),
-                radius: to_coord(*radius as f64 * self.scale),
-            },
-            Shape::Arc {
-                center,
-                radius,
-                start_angle,
-                sweep,
-            } => {
-                let flip = self.mirror_x ^ self.mirror_y;
-                let mut a = *start_angle;
-                if self.mirror_x {
-                    a = 180.0 - a;
-                }
-                if self.mirror_y {
-                    a = -a;
-                }
-                Shape::Arc {
-                    center: self.place_point(*center, at),
-                    radius: to_coord(*radius as f64 * self.scale),
-                    start_angle: a + self.rotation,
-                    sweep: if flip { -sweep } else { *sweep },
-                }
-            }
-            Shape::Polygon(p) => Shape::Polygon(Polygon {
-                outline: self.place_contour(&p.outline, at),
-                holes: p.holes.iter().map(|h| self.place_contour(h, at)).collect(),
-            }),
-            other => other.translated(at),
-        }
+            rotation,
+            false,
+        )
     }
 }
 
@@ -1444,7 +1418,7 @@ mod guard_tests {
         assert_eq!(
             got,
             vec![
-                0xd9b3_4181_8b92_872d,
+                0x5a20_855f_3c31_b819,
                 0x4f0d_6b33_03f4_0ecf,
                 0x3f3f_ddb6_f418_b544
             ],
@@ -1537,6 +1511,12 @@ mod robustness_tests {
         assert_eq!(codes(&img), ["gerber.gerber.coordinate-range"]);
         let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,1e300*%%LS1e300*%D10*X0Y0D03*M02*");
         assert_eq!(img.items.len(), 1);
+        // GB26: the aperture scale is clamped before the model's scaling helper sees it.
+        assert_eq!(codes(&img), ["gerber.gerber.coordinate-range"]);
+        let Shape::Circle { radius, .. } = img.items[0].shape else {
+            panic!("{:?}", img.items[0].shape)
+        };
+        assert!(radius > 0 && radius < i64::MAX / 4, "{radius}");
         let img = read(
             "%FSLIX24Y24*%%MOMM*%%ADD10C,1*%D10*X99999999999999D02*X99999999999999D01*X99999999999999D01*M02*",
         );

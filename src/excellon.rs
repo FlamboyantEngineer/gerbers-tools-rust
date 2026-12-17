@@ -203,10 +203,7 @@ impl Reader {
         let c = comment.to_ascii_uppercase();
         let attribute = c.strip_prefix("#@!").map(str::trim_start);
         if let Some(a) = attribute {
-            if let Some(f) = comment
-                .trim_start_matches(['#', '@', '!', ' '])
-                .strip_prefix("TF.FileFunction,")
-            {
+            if let Some(f) = layers::file_function_in(comment) {
                 self.file_function = Some(f.trim().to_owned());
             } else if let Some(f) = a.strip_prefix("TA.APERFUNCTION,") {
                 self.current_type = layers::plating_from_function(f);

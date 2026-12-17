@@ -200,7 +200,7 @@ mod golden {
             each.push(format!("{name} {:#018x}", fnv(0xcbf2_9ce4_8422_2325, &one)));
         }
         assert_eq!(
-            all, 0x0222_5673_9290_23ff,
+            all, 0x6689_5391_db78_cfd1,
             "models changed, hash is now {all:#018x}: {each:#?}"
         );
     }

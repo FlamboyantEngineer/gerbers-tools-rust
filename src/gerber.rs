@@ -93,8 +93,9 @@ struct Plotter {
     ignored_blocks: usize,
     blocks: Vec<Vec<Item>>,
     step_repeat: Option<StepRepeat>,
-    /// Objects produced so far, in all buffers.
+    /// Objects produced so far, in all buffers, and the most allowed.
     emitted: usize,
+    max_items: usize,
     image_negative: bool,
     warnings: Warnings,
     out: Image,
@@ -109,7 +110,12 @@ pub fn read(text: &str) -> Image {
 /// is skipped, attribute values are decoded as UTF-8 (invalid sequences replaced), and other
 /// bytes outside ASCII are ignored with a warning.
 pub fn read_bytes(bytes: &[u8]) -> Image {
+    read_limited(bytes, MAX_ITEMS)
+}
+
+fn read_limited(bytes: &[u8], max_items: usize) -> Image {
     let mut p = Plotter {
+        max_items,
         to_nm: 25_400_000.0,
         int_digits: 2,
         dec_digits: 4,
@@ -463,10 +469,10 @@ impl Plotter {
 
     /// Adds an object to the current buffer, unless the image already holds [`MAX_ITEMS`].
     fn push_item(&mut self, item: Item) -> bool {
-        if self.emitted >= MAX_ITEMS {
+        if self.emitted >= self.max_items {
             self.warnings.warn(
                 "gerber.gerber.limit",
-                format!("more than {MAX_ITEMS} objects; the rest is dropped"),
+                format!("more than {} objects; the rest is dropped", self.max_items),
             );
             return false;
         }
@@ -496,6 +502,17 @@ impl Plotter {
             }
         }
         if w.starts_with(b"G04") || w.starts_with(b"G4 ") || w == b"G4" {
+            // X2 attributes written as structured comments: `G04 #@! TO.N,GND*`.
+            let body = w[if w.starts_with(b"G04") { 3 } else { 2 }..].trim_ascii_start();
+            if let Some(attribute) = body.strip_prefix(b"#@!") {
+                let attribute = String::from_utf8_lossy(attribute.trim_ascii());
+                if ["TF", "TA", "TO", "TD"]
+                    .iter()
+                    .any(|c| attribute.starts_with(c))
+                {
+                    self.command(&attribute);
+                }
+            }
             return false;
         }
         if w == b"M02" || w == b"M00" || w == b"M01" {
@@ -1091,8 +1108,11 @@ mod robustness_tests {
 
     #[test]
     fn step_repeat_expansion_is_capped() {
-        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*%SRX3000Y3000I1J1*%X0Y0D03*%SR*%M02*");
-        assert_eq!(img.items.len(), MAX_ITEMS);
+        let img = read_limited(
+            b"%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*%SRX3000Y3000I1J1*%X0Y0D03*%SR*%M02*",
+            10_000,
+        );
+        assert_eq!(img.items.len(), 10_000);
         assert_eq!(codes(&img), ["gerber.gerber.limit"]);
         // Repeats of nothing cost nothing.
         let img = read("%FSLAX24Y24*%%MOMM*%%SRX4000000000Y4000000000I1J1*%%SR*%M02*");
@@ -1127,5 +1147,24 @@ mod robustness_tests {
         assert_eq!(img.warnings.len(), 1);
         assert_eq!(img.warnings[0].count, 50);
         assert!(img.warnings[0].message.contains("D10"));
+    }
+}
+
+#[cfg(test)]
+mod behaviour_tests {
+    //! Plotting semantics fixed after the review.
+    use super::*;
+
+    /// GB14: KiCad writes X2 attributes as `G04 #@!` comments when X2 output is off.
+    #[test]
+    fn structured_comments_carry_attributes() {
+        let img = read(
+            "G04 #@! TF.FileFunction,Copper,L1,Top*\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1*%\nD10*\n\
+             G04 #@! TO.N,GND*\nX0Y0D03*\nG04 #@! TD*\nX1000000Y0D03*\nG04 plain comment TO.N,X*\nM02*\n",
+        );
+        assert_eq!(img.file_attributes["FileFunction"], ["Copper", "L1", "Top"]);
+        assert_eq!(img.items[0].net.as_deref(), Some("GND"));
+        assert_eq!(img.items[1].net, None);
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
     }
 }

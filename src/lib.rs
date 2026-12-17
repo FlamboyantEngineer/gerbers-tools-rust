@@ -18,9 +18,10 @@ mod groups;
 pub mod layers;
 pub mod warning;
 
-use ecad_model::board::{Board, Drill, Graphic, Hole};
-use ecad_model::geometry::{Shape, Stroke};
-use ecad_model::layer::{Layer, LayerInfo};
+use ecad_model::board::{Board, Drill, Graphic, Hole, NetInterner};
+use ecad_model::geometry::{BBox, Contour, Coord, Shape, Stroke};
+use ecad_model::layer::{Layer, LayerInfo, LayerSpan};
+use ecad_model::outline;
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
 pub use warning::Warning;
@@ -37,96 +38,126 @@ pub struct SourceFile<'a> {
     pub text: &'a str,
 }
 
+/// What a Gerber job file (`.gbrjob`) says about one of its files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct JobEntry {
+    /// `FileFunction`, comma-separated.
+    pub(crate) function: Option<String>,
+    /// `FilePolarity`.
+    pub(crate) polarity: Option<String>,
+}
+
+/// What a Gerber job file says about the whole board.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct JobSpecs {
+    pub(crate) layer_count: Option<u8>,
+    pub(crate) thickness: Option<Coord>,
+    pub(crate) finish: Option<String>,
+}
+
 /// Reads a set of Gerber and drill files as one board.
 ///
 /// Files that are neither Gerber nor Excellon are skipped with a diagnostic. Unidentified
 /// Gerber layers are kept as user layers, named after their file.
 pub fn read_set(files: &[SourceFile<'_>]) -> Design {
     let name = files.first().map_or("gerbers", |f| f.name);
-    read_layers(name, files.iter().copied().map(|f| (f, None)))
+    read_layers(
+        name,
+        files.iter().copied().map(|f| (f, None)),
+        &JobSpecs::default(),
+    )
+}
+
+/// The first user layer number given to unidentified artwork; lower ones are KiCad's
+/// `Dwgs`, `Cmts`, `Eco1` and `Eco2` layers.
+const FIRST_FREE_USER_LAYER: u8 = 4;
+
+/// One Gerber file after plotting.
+struct Artwork<'a> {
+    order: usize,
+    name: &'a str,
+    layer: Layer,
+    /// Where an inner copper index came from, for renumbering: a Protel plane (`.GP<n>`).
+    plane: bool,
+    negative: bool,
+    function: Option<String>,
+    image: gerber::Image,
+}
+
+/// One drill file, Excellon or Gerber.
+struct Drills {
+    holes: Vec<excellon::Drilled>,
+    layers: Option<(u8, u8)>,
+    /// From a Gerber drill file: dropped where an Excellon file has the same hole.
+    from_gerber: bool,
 }
 
 fn read_layers<'a>(
     name: &str,
-    files: impl IntoIterator<Item = (SourceFile<'a>, Option<&'a str>)>,
+    files: impl IntoIterator<Item = (SourceFile<'a>, Option<&'a JobEntry>)>,
+    specs: &JobSpecs,
 ) -> Design {
     let mut design = Design::new(SourceFormat::Gerber, name);
-    let mut board = Board::default();
-    let mut user = 0u8;
-    let mut inner: Vec<(u8, Layer)> = Vec::new();
-    let mut outline_shapes: Vec<Shape> = Vec::new();
-    let mut outline_layer_graphics: Vec<Graphic> = Vec::new();
-    for (f, function) in files {
-        let kind = layers::identify_with(f.name, f.text, function);
-        match kind {
-            FileKind::Drill { plated } => {
-                let d = excellon::read_named(f.name, f.text.as_bytes(), function);
+    let mut board = Board {
+        thickness: specs
+            .thickness
+            .unwrap_or(ecad_model::layer::DEFAULT_BOARD_THICKNESS),
+        finish: specs.finish.clone(),
+        ..Board::default()
+    };
+    let mut user = FIRST_FREE_USER_LAYER;
+    let mut artwork: Vec<Artwork<'a>> = Vec::new();
+    let mut drills: Vec<Drills> = Vec::new();
+    let mut drill_files: Vec<(usize, &str)> = Vec::new();
+    for (order, (f, job)) in files.into_iter().enumerate() {
+        let job_function = job.and_then(|j| j.function.as_deref());
+        match layers::identify_with(f.name, f.text, job_function) {
+            FileKind::Drill { .. } => {
+                let d = excellon::read_named(f.name, f.text.as_bytes(), job_function);
                 report(&mut design, f.name, &d.warnings);
-                for h in d.holes {
-                    let plated = h.plated.or(plated).unwrap_or(true);
-                    let (dx, dy) = ((h.end.x - h.start.x) as f64, (h.end.y - h.start.y) as f64);
-                    let length = dx.hypot(dy);
-                    let center = ecad_model::Point::new(
-                        i64::midpoint(h.start.x, h.end.x),
-                        i64::midpoint(h.start.y, h.end.y),
-                    );
-                    board.holes.push(Hole {
-                        position: center,
-                        drill: Drill {
-                            diameter: h.diameter,
-                            slot_length: (length > 0.0).then(|| length.round() as i64 + h.diameter),
-                            plated,
-                            ..Drill::default()
-                        },
-                        rotation: dy.atan2(dx).to_degrees(),
-                        span: None,
-                    });
-                }
-                board.layers.push(LayerInfo {
-                    layer: Layer::Drill,
-                    name: f.name.to_owned(),
-                    color: None,
+                drill_files.push((order, f.name));
+                drills.push(Drills {
+                    holes: d.holes,
+                    layers: d.layers,
+                    from_gerber: false,
                 });
             }
-            FileKind::Gerber(layer) => {
-                let img = gerber::read(f.text);
-                report(&mut design, f.name, &img.warnings);
-                let layer = layer.unwrap_or_else(|| {
-                    user = user.saturating_add(1);
-                    Layer::User(user)
-                });
-                if let Layer::Copper(n) = layer
-                    && n != 0
-                    && n != 255
-                {
-                    inner.push((n, layer));
-                }
-                board.layers.push(LayerInfo {
+            FileKind::Gerber(_) => {
+                let image = gerber::read(f.text);
+                report(&mut design, f.name, &image.warnings);
+                // The file's own attribute (also as a G04 #@! comment) wins over the job.
+                let function = image
+                    .file_attributes
+                    .get("FileFunction")
+                    .map(|v| v.join(","))
+                    .or_else(|| job_function.map(str::to_owned));
+                let polarity = image
+                    .file_attributes
+                    .get("FilePolarity")
+                    .and_then(|v| v.first().cloned())
+                    .or_else(|| job.and_then(|j| j.polarity.clone()));
+                let layer = function
+                    .as_deref()
+                    .and_then(layers::from_file_function)
+                    .or_else(|| layers::from_name(f.name))
+                    .unwrap_or_else(|| {
+                        let l = Layer::User(user);
+                        user = user.saturating_add(1);
+                        l
+                    });
+                let plane = layers::is_plane_name(f.name);
+                let negative = image.image_negative
+                    || plane
+                    || polarity.is_some_and(|p| p.eq_ignore_ascii_case("negative"));
+                artwork.push(Artwork {
+                    order,
+                    name: f.name,
                     layer,
-                    name: f.name.to_owned(),
-                    color: None,
+                    plane,
+                    negative,
+                    function,
+                    image,
                 });
-                for it in img.items {
-                    let net = it.net.as_deref().map(|n| board.intern_net(n));
-                    let g = Graphic {
-                        layer,
-                        shape: it.shape,
-                        stroke: Stroke {
-                            width: it.width,
-                            ..Stroke::default()
-                        },
-                        filled: it.filled,
-                        component: None,
-                        net,
-                        clear: it.clear,
-                    };
-                    if layer == Layer::BoardOutline {
-                        outline_shapes.push(g.shape.clone());
-                        outline_layer_graphics.push(g);
-                    } else {
-                        board.graphics.push(g);
-                    }
-                }
             }
             FileKind::Unknown => design.diagnostics.push(Diagnostic::info(
                 "gerber.layers.unknown-file",
@@ -134,21 +165,318 @@ fn read_layers<'a>(
             )),
         }
     }
-    let has_bottom = board.layers.iter().any(|l| l.layer == Layer::Copper(255));
-    let max_inner = inner.iter().map(|(n, _)| *n).max().unwrap_or(0);
-    let has_top = board.layers.iter().any(|l| l.layer == Layer::Copper(0));
-    board.copper_layer_count = u8::from(has_top) + max_inner + u8::from(has_bottom);
-    if !outline_shapes.is_empty() {
-        let assembled = ecad_model::outline::assemble(&outline_shapes, 10_000);
-        if assembled.outlines.is_empty() {
-            board.graphics.extend(outline_layer_graphics);
+    number_inner_layers(&mut artwork, &mut design);
+    let mut listed: Vec<(usize, Layer, &str)> = artwork
+        .iter()
+        .map(|a| (a.order, a.layer, a.name))
+        .chain(drill_files.iter().map(|&(o, n)| (o, Layer::Drill, n)))
+        .collect();
+    listed.sort_by_key(|l| l.0);
+    for (_, layer, name) in listed {
+        push_layer(&mut board, layer, name);
+    }
+
+    let mut interner = NetInterner::new(&board);
+    let mut claimed: Vec<(Layer, &str)> = Vec::new();
+    for art in &mut artwork {
+        let layer = art.layer;
+        if layer != Layer::Drill
+            && let Some((_, first)) = claimed.iter().find(|(l, _)| *l == layer)
+        {
+            design.diagnostics.push(Diagnostic::warning(
+                "gerber.layers.duplicate-layer",
+                format!("{} and {first} both draw layer {layer:?}", art.name),
+            ));
         } else {
-            board.outlines = assembled.outlines;
-            board.cutouts = assembled.cutouts;
+            claimed.push((layer, art.name));
+        }
+        if art.negative {
+            if layer.is_copper() {
+                if !board.negative_planes.contains(&layer) {
+                    board.negative_planes.push(layer);
+                }
+            } else {
+                design.diagnostics.push(Diagnostic::warning(
+                    "gerber.layers.negative-image",
+                    format!(
+                        "{}: negative image of a non-copper layer is drawn as positive",
+                        art.name
+                    ),
+                ));
+            }
+        }
+        let items = std::mem::take(&mut art.image.items);
+        let items = if layer == Layer::Drill
+            && let Some(plated) = art
+                .function
+                .as_deref()
+                .and_then(layers::plating_from_function)
+        {
+            let (holes, rest) = gerber_holes(items, plated);
+            drills.push(Drills {
+                holes,
+                layers: art
+                    .function
+                    .as_deref()
+                    .and_then(layers::layer_pair_from_function),
+                from_gerber: true,
+            });
+            rest
+        } else {
+            items
+        };
+        for it in items {
+            let net = it
+                .net
+                .as_deref()
+                .and_then(|n| interner.intern(&mut board, n));
+            board.graphics.push(Graphic {
+                layer,
+                shape: it.shape,
+                stroke: Stroke {
+                    width: it.width,
+                    ..Stroke::default()
+                },
+                filled: it.filled,
+                component: None,
+                net,
+                clear: it.clear,
+            });
         }
     }
+
+    let max_inner = artwork
+        .iter()
+        .filter_map(|a| match a.layer {
+            Layer::Copper(n) if n != 0 && n != u8::MAX => Some(n),
+            _ => None,
+        })
+        .max();
+    let has = |l: Layer| artwork.iter().any(|a| a.layer == l);
+    let artwork_count = match max_inner {
+        Some(n) => n.saturating_add(2),
+        None => u8::from(has(Layer::TOP_COPPER)) + u8::from(has(Layer::BOTTOM_COPPER)),
+    };
+    let drill_count = drills
+        .iter()
+        .filter_map(|d| d.layers.map(|(_, b)| b))
+        .max()
+        .unwrap_or(0);
+    board.copper_layer_count = artwork_count
+        .max(specs.layer_count.unwrap_or(0))
+        .max(drill_count);
+    add_holes(&mut board, &drills);
+    assemble_outline(&mut board, &mut design);
     design.board = Some(board);
     design
+}
+
+/// Lists a layer once, under the name of the first file that draws it.
+fn push_layer(board: &mut Board, layer: Layer, name: &str) {
+    if !board.layers.iter().any(|l| l.layer == layer) {
+        board.layers.push(LayerInfo {
+            layer,
+            name: name.to_owned(),
+            color: None,
+        });
+    }
+}
+
+/// Gives every inner copper file its own index. X2 levels and KiCad names are kept when they
+/// do not collide; otherwise (Protel `.G<n>` signals and `.GP<n>` planes share numbers) the
+/// inner files are numbered in order: signals by number, then planes by number. The order of
+/// signals and planes is not in the files, so that case is reported.
+fn number_inner_layers(artwork: &mut [Artwork<'_>], design: &mut Design) {
+    let inner: Vec<usize> = (0..artwork.len())
+        .filter(|&i| matches!(artwork[i].layer, Layer::Copper(n) if n != 0 && n != u8::MAX))
+        .collect();
+    let index = |a: &Artwork<'_>| match a.layer {
+        Layer::Copper(n) => n,
+        _ => 0,
+    };
+    let mut seen = std::collections::HashSet::new();
+    if inner.iter().all(|&i| seen.insert(index(&artwork[i]))) {
+        return;
+    }
+    let mut order = inner.clone();
+    order.sort_by_key(|&i| (artwork[i].plane, index(&artwork[i]), i));
+    for (k, &i) in order.iter().enumerate() {
+        artwork[i].layer = Layer::Copper(u8::try_from(k + 1).unwrap_or(254).min(254));
+    }
+    let names: Vec<&str> = order.iter().map(|&i| artwork[i].name).collect();
+    design.diagnostics.push(Diagnostic::warning(
+        "gerber.layers.layer-order",
+        format!(
+            "inner copper files share layer numbers; the stack order is guessed as {}",
+            names.join(", ")
+        ),
+    ));
+}
+
+/// Converts the flashes and draws of a Gerber drill file into holes; anything else stays
+/// artwork.
+fn gerber_holes(
+    items: Vec<gerber::Item>,
+    plated: bool,
+) -> (Vec<excellon::Drilled>, Vec<gerber::Item>) {
+    let mut holes = Vec::new();
+    let mut rest = Vec::new();
+    for it in items {
+        match it.shape {
+            Shape::Circle { center, radius } if it.filled && !it.clear => {
+                holes.push(excellon::Drilled {
+                    start: center,
+                    end: center,
+                    diameter: radius * 2,
+                    plated: Some(plated),
+                });
+            }
+            Shape::Line { start, end } if !it.filled && !it.clear && it.width > 0 => {
+                holes.push(excellon::Drilled {
+                    start,
+                    end,
+                    diameter: it.width,
+                    plated: Some(plated),
+                });
+            }
+            _ => rest.push(it),
+        }
+    }
+    (holes, rest)
+}
+
+/// The copper layer of a 1-based layer number on a board with `count` copper layers.
+fn copper_number(n: u8, count: u8) -> Layer {
+    if n <= 1 {
+        Layer::TOP_COPPER
+    } else if n >= count {
+        Layer::BOTTOM_COPPER
+    } else {
+        Layer::Copper(n - 1)
+    }
+}
+
+/// Adds the holes of all drill files. A Gerber drill file's hole is dropped when an Excellon
+/// file has the same hole (both are usually exported).
+fn add_holes(board: &mut Board, drills: &[Drills]) {
+    let key = |h: &excellon::Drilled| {
+        let r = |v: Coord| (v as f64 / 1000.0).round() as i64;
+        (
+            r(h.start.x),
+            r(h.start.y),
+            r(h.end.x),
+            r(h.end.y),
+            r(h.diameter),
+        )
+    };
+    let excellon: std::collections::HashSet<_> = drills
+        .iter()
+        .filter(|d| !d.from_gerber)
+        .flat_map(|d| d.holes.iter().map(key))
+        .collect();
+    let count = board.copper_layer_count;
+    for d in drills {
+        let span = d.layers.and_then(|(a, b)| {
+            (a > 1 || b < count).then(|| LayerSpan {
+                from: copper_number(a, count),
+                to: copper_number(b, count),
+            })
+        });
+        for h in &d.holes {
+            if d.from_gerber && excellon.contains(&key(h)) {
+                continue;
+            }
+            let (dx, dy) = ((h.end.x - h.start.x) as f64, (h.end.y - h.start.y) as f64);
+            let length = dx.hypot(dy);
+            let center = ecad_model::Point::new(
+                i64::midpoint(h.start.x, h.end.x),
+                i64::midpoint(h.start.y, h.end.y),
+            );
+            board.holes.push(Hole {
+                position: center,
+                drill: Drill {
+                    diameter: h.diameter,
+                    slot_length: (length > 0.0).then(|| length.round() as i64 + h.diameter),
+                    plated: h.plated.unwrap_or(true),
+                    ..Drill::default()
+                },
+                rotation: dy.atan2(dx).to_degrees(),
+                span,
+            });
+        }
+    }
+}
+
+/// Assembles the board outline from the profile layer (or, without one, from mechanical layer
+/// 1). Profile drawings stay in `graphics` as well, as the KiCad reader keeps `Edge.Cuts`.
+/// Only stroked, dark drawings take part: flashes, regions and zero-length draws do not.
+/// When the profile does not close, its bounding box becomes the outline, closed contours
+/// become cut-outs, and one warning says so.
+fn assemble_outline(board: &mut Board, design: &mut Design) {
+    let strokes = |layer: Layer| -> Vec<Shape> {
+        board
+            .graphics
+            .iter()
+            .filter(|g| g.layer == layer && !g.clear && !g.filled)
+            .map(|g| g.shape.clone())
+            .collect()
+    };
+    let has_profile = board.layers.iter().any(|l| l.layer == Layer::BoardOutline);
+    if !has_profile {
+        let shapes = strokes(Layer::Mechanical(1));
+        if shapes.is_empty() {
+            return;
+        }
+        let o = outline::assemble(&shapes, outline::DEFAULT_TOLERANCE);
+        if !o.outlines.is_empty() {
+            design.diagnostics.push(Diagnostic::info(
+                "gerber.layers.outline-from-mechanical",
+                "no profile layer; the board outline is taken from mechanical layer 1",
+            ));
+            board.outlines = o.outlines;
+            board.cutouts = o.cutouts;
+        }
+        return;
+    }
+    let shapes = strokes(Layer::BoardOutline);
+    if shapes.is_empty() {
+        return;
+    }
+    let o = outline::assemble(&shapes, outline::DEFAULT_TOLERANCE);
+    if o.open_segments == 0 {
+        board.outlines = o.outlines;
+        board.cutouts = o.cutouts;
+        return;
+    }
+    let mut all = BBox::EMPTY;
+    for s in &shapes {
+        all.union(&s.bbox());
+    }
+    let covered = o.outlines.iter().any(|c| {
+        let b = c.bbox();
+        let t = outline::DEFAULT_TOLERANCE;
+        b.min.x - t <= all.min.x
+            && b.min.y - t <= all.min.y
+            && b.max.x + t >= all.max.x
+            && b.max.y + t >= all.max.y
+    });
+    let mut message = format!(
+        "board outline does not close: {} drawing(s) in {} open chain(s)",
+        o.open_segments, o.open_chains
+    );
+    if covered || all.is_empty() {
+        board.outlines = o.outlines;
+        board.cutouts = o.cutouts;
+    } else {
+        message.push_str("; the outline is the bounding box of the profile drawings");
+        board.outlines = std::iter::once(Contour::rect(all.min, all.max))
+            .chain(o.cutouts)
+            .collect();
+        board.cutouts = o.outlines;
+    }
+    design
+        .diagnostics
+        .push(Diagnostic::warning("gerber.layers.open-outline", message));
 }
 
 /// Turns one file's warnings into diagnostics, one per kind, naming the file.
@@ -165,6 +493,247 @@ fn report(design: &mut Design, file: &str, warnings: &[Warning]) {
 /// Reads a single Gerber or drill file as a board with one layer.
 pub fn read_file(name: &str, text: &str) -> Design {
     read_set(&[SourceFile { name, text }])
+}
+
+#[cfg(test)]
+mod set_tests {
+    //! Whole sets: layer numbering, polarity, outline, holes (GB4, GB5, GB15, GB16, GB22,
+    //! GB23, GB29, CX12).
+    use super::*;
+    use ecad_model::Point;
+    use ecad_model::layer::Side;
+    use std::fmt::Write as _;
+
+    const FLASH: &str = "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
+
+    fn set(files: &[(&str, &str)]) -> Design {
+        let files: Vec<SourceFile<'_>> = files
+            .iter()
+            .map(|&(name, text)| SourceFile { name, text })
+            .collect();
+        read_set(&files)
+    }
+
+    fn codes(d: &Design) -> Vec<&str> {
+        d.diagnostics.iter().map(|d| d.code.as_str()).collect()
+    }
+
+    #[test]
+    fn protel_signal_and_plane_layers_get_their_own_copper_index() {
+        let d = set(&[
+            ("board.GTL", FLASH),
+            ("board.G1", FLASH),
+            ("board.GP1", FLASH),
+            ("board.G2", FLASH),
+            ("board.GP2", FLASH),
+            ("board.GBL", FLASH),
+        ]);
+        let b = d.board.as_ref().unwrap();
+        let mut copper: Vec<_> = b.layers.iter().map(|l| l.layer).collect();
+        copper.sort();
+        copper.dedup();
+        assert_eq!(copper.len(), 6);
+        assert_eq!(b.copper_layer_count, 6);
+        assert_eq!(b.copper_layers().len(), 6);
+        assert_eq!(b.negative_planes, [Layer::Copper(3), Layer::Copper(4)]);
+        assert_eq!(codes(&d), ["gerber.layers.layer-order"]);
+        let name = |l: Layer| &b.layers.iter().find(|i| i.layer == l).unwrap().name;
+        assert_eq!(name(Layer::Copper(2)), "board.G2");
+        assert_eq!(name(Layer::Copper(3)), "board.GP1");
+    }
+
+    #[test]
+    fn negative_copper_files_are_listed_as_planes() {
+        let plane = "%TF.FileFunction,Copper,L2,Inr,Plane*%\n%TF.FilePolarity,Negative*%\n\
+            %FSLAX24Y24*%\n%MOMM*%\n%ADD10C,1.5*%\nD10*\nX100000Y100000D03*\nM02*\n";
+        let d = set(&[("plane-In1_Cu.gbr", plane)]);
+        let b = d.board.unwrap();
+        assert_eq!(b.negative_planes, [Layer::Copper(1)]);
+        // An inner layer alone still counts as one of three layers (GB23).
+        assert_eq!(b.copper_layer_count, 3);
+        assert!(b.copper_layers().contains(&Layer::Copper(1)));
+        // The same as a structured comment, and IPNEG.
+        let comment =
+            "G04 #@! TF.FilePolarity,Negative*\n%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
+        let ipneg = "%FSLAX24Y24*%%MOMM*%%IPNEG*%%ADD10C,1*%D10*X0Y0D03*M02*";
+        for text in [comment, ipneg] {
+            let b = set(&[("b-In2_Cu.gbr", text)]).board.unwrap();
+            assert_eq!(b.negative_planes, [Layer::Copper(2)], "{text}");
+        }
+        let d = set(&[("b-F_Mask.gbr", ipneg)]);
+        assert_eq!(codes(&d), ["gerber.layers.negative-image"]);
+    }
+
+    /// The review's `gap-Edge_Cuts.gbr`: a rectangle 50 um short of closing and a circle.
+    const GAP: &str = "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Profile,NP*%\n%ADD10C,0.1*%\nD10*\nG75*\n\
+        X0Y0D02*\nX50000000Y0D01*\nX50000000Y30000000D01*\nX0Y30000000D01*\nX0Y50000D01*\n\
+        X12000000Y10000000D02*\nG03X12000000Y10000000I-2000000J0D01*\nM02*\n";
+
+    #[test]
+    fn an_open_outline_is_not_replaced_by_another_closed_shape() {
+        let d = set(&[("gap-Edge_Cuts.gbr", GAP)]);
+        assert_eq!(codes(&d), ["gerber.layers.open-outline"]);
+        let b = d.board.as_ref().unwrap();
+        assert_eq!(
+            b.graphics
+                .iter()
+                .filter(|g| g.layer == Layer::BoardOutline)
+                .count(),
+            5
+        );
+        let bb = b.bbox();
+        assert_eq!(bb.min, Point::new(0, 0));
+        assert_eq!(bb.max, Point::new(50_000_000, 30_000_000));
+        assert_eq!(b.outlines.len(), 1);
+        assert_eq!(b.cutouts.len(), 1);
+        // Closed: no warning, graphics still kept, the circle is a cut-out.
+        let closed = GAP.replace("X0Y50000D01*", "X0Y0D01*");
+        let d = set(&[("ok-Edge_Cuts.gbr", &closed)]);
+        assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+        let b = d.board.unwrap();
+        assert_eq!(
+            (b.outlines.len(), b.cutouts.len(), b.graphics.len()),
+            (1, 1, 5)
+        );
+        // A flash on the profile layer is no outline.
+        let d = set(&[(
+            "f-Edge_Cuts.gbr",
+            "%FSLAX24Y24*%%MOMM*%%ADD10C,4*%D10*X0Y0D03*M02*",
+        )]);
+        assert!(d.board.unwrap().outlines.is_empty());
+    }
+
+    #[test]
+    fn a_finely_tessellated_outline_closes() {
+        // GB29: 80 000 strokes of about 3.9 um each.
+        let n = 80_000;
+        let mut t = String::from("%FSLAX46Y46*%%MOMM*%%ADD10C,0.1*%D10*");
+        for i in 0..=n {
+            let a = std::f64::consts::TAU * f64::from(i % n) / f64::from(n);
+            let (x, y) = ((50e6 * a.cos()).round(), (50e6 * a.sin()).round());
+            write!(t, "X{x}Y{y}D0{}*", if i == 0 { 2 } else { 1 }).unwrap();
+        }
+        let b = set(&[("c-Edge_Cuts.gbr", &t)]).board.unwrap();
+        assert_eq!(b.outlines.len(), 1);
+    }
+
+    #[test]
+    fn mechanical_one_is_the_outline_without_a_profile_layer() {
+        let rect = "%FSLAX46Y46*%%MOMM*%%ADD10C,0.1*%D10*X0Y0D02*X10000000Y0D01*\
+            X10000000Y5000000D01*X0Y5000000D01*X0Y0D01*M02*";
+        let d = set(&[("b.GTL", FLASH), ("b.GM1", rect)]);
+        assert_eq!(codes(&d), ["gerber.layers.outline-from-mechanical"]);
+        assert_eq!(d.board.unwrap().outlines.len(), 1);
+    }
+
+    #[test]
+    fn blind_drill_files_carry_their_span() {
+        let blind =
+            "M48\n; #@! TF.FileFunction,Plated,1,2,Blind\nMETRIC\nT1C0.2\n%\nT1\nX1.0Y1.0\nM30\n";
+        let through =
+            "M48\n; #@! TF.FileFunction,Plated,1,4,PTH\nMETRIC\nT1C0.3\n%\nT1\nX2.0Y1.0\nM30\n";
+        let buried = "M48\nMETRIC\nT1C0.2\n%\nT1\nX3.0Y1.0\nM30\n";
+        let d = set(&[
+            ("b-F_Cu.gbr", FLASH),
+            ("b-In1_Cu.gbr", FLASH),
+            ("b-In2_Cu.gbr", FLASH),
+            ("b-B_Cu.gbr", FLASH),
+            ("b-front-in1.drl", blind),
+            ("b-PTH.drl", through),
+            ("b-2-3.drl", buried),
+        ]);
+        let b = d.board.unwrap();
+        assert_eq!(
+            b.holes[0].span,
+            Some(LayerSpan {
+                from: Layer::TOP_COPPER,
+                to: Layer::Copper(1)
+            })
+        );
+        assert_eq!(b.holes[1].span, None);
+        assert_eq!(
+            b.holes[2].span,
+            Some(LayerSpan {
+                from: Layer::Copper(1),
+                to: Layer::Copper(2)
+            })
+        );
+        // Each layer is listed once (GB23).
+        assert_eq!(
+            b.layers.iter().filter(|l| l.layer == Layer::Drill).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn gerber_drill_files_become_holes() {
+        // KiCad's qa/data/cli/basic_test/basic_test-PTH-drl.gbr, shortened.
+        let pth = "%TF.FileFunction,Plated,1,2,PTH,Drill*%\n%FSLAX46Y46*%\n%MOMM*%\n\
+            %ADD10C,0.400000*%\n%ADD11C,1.000000*%\nD10*\nX1000000Y1000000D03*\nX2000000Y1000000D03*\n\
+            D11*\nX5000000Y5000000D02*\nX7000000Y5000000D01*\nM02*\n";
+        let b = set(&[("basic_test-PTH-drl.gbr", pth)]).board.unwrap();
+        assert_eq!(b.holes.len(), 3);
+        assert!(b.holes.iter().all(|h| h.drill.plated));
+        assert_eq!(b.holes[0].drill.diameter, 400_000);
+        assert_eq!(b.holes[2].drill.slot_length, Some(3_000_000));
+        assert!(b.graphics.is_empty());
+        // With the Excellon file of the same holes, they count once.
+        let drl = "M48\nMETRIC\nT1C0.4\n%\nT1\nX1.0Y1.0\nX2.0Y1.0\nM30\n";
+        let b = set(&[("b-PTH-drl.gbr", pth), ("b-PTH.drl", drl)])
+            .board
+            .unwrap();
+        assert_eq!(b.holes.len(), 3);
+        // A drill map stays artwork.
+        let map = pth.replace("Plated,1,2,PTH,Drill", "Drillmap");
+        let b = set(&[("b-drl_map.gbr", &map)]).board.unwrap();
+        assert!(b.holes.is_empty());
+        assert_eq!(b.graphics.len(), 3);
+    }
+
+    #[test]
+    fn layer_names_match_the_kicad_reader() {
+        for (name, layer) in [
+            ("b-Dwgs_User.gbr", Layer::User(0)),
+            ("b-User_Drawings.gbr", Layer::User(0)),
+            ("b-Cmts_User.gbr", Layer::User(1)),
+            ("b-Eco2_User.gbr", Layer::User(3)),
+            ("b-User_2.gbr", Layer::Mechanical(2)),
+            ("b-Margin.gbr", Layer::Mechanical(0)),
+            ("b.GD1", Layer::Drill),
+            ("b.GG1", Layer::Drill),
+            ("b.GM1", Layer::Mechanical(1)),
+            ("b.dim", Layer::BoardOutline),
+            ("b.bot", Layer::BOTTOM_COPPER),
+            ("b-F_Fab.gbr", Layer::Fabrication(Side::Top)),
+            ("unknown.gbr", Layer::User(FIRST_FREE_USER_LAYER)),
+        ] {
+            let b = set(&[(name, FLASH)]).board.unwrap();
+            assert_eq!(b.layers[0].layer, layer, "{name}");
+        }
+    }
+
+    #[test]
+    fn boards_get_the_default_thickness() {
+        let b = set(&[("b.drl", "M48\nMETRIC\nT1C1.0\n%\nT1\nX1.0Y1.0\nM30\n")])
+            .board
+            .unwrap();
+        assert_eq!(b.thickness, ecad_model::layer::DEFAULT_BOARD_THICKNESS);
+        assert!(!b.bbox().is_empty());
+    }
+
+    #[test]
+    fn nets_are_interned_once() {
+        let mut t = String::from("%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*");
+        for k in 0..200 {
+            write!(t, "%TO.N,N{}*%X{k}0000Y0D03*", k % 7).unwrap();
+        }
+        t.push_str("%TO.N,*%X0Y0D03*M02*");
+        let b = set(&[("b-F_Cu.gbr", &t)]).board.unwrap();
+        assert_eq!(b.nets.len(), 7);
+        assert!(b.nets.iter().all(|n| !n.name.is_empty()));
+        assert_eq!(b.graphics[8].net, b.graphics[1].net);
+        assert_eq!(b.graphics[200].net, None);
+    }
 }
 
 #[cfg(test)]
@@ -205,7 +774,7 @@ mod golden {
             each.push(format!("{name} {:#018x}", fnv(0xcbf2_9ce4_8422_2325, &one)));
         }
         assert_eq!(
-            all, 0x8328_1393_493c_1252,
+            all, 0x8417_75e1_0322_4259,
             "models changed, hash is now {all:#018x}: {each:#?}"
         );
     }

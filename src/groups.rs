@@ -29,13 +29,13 @@ fn ext(path: &str) -> &str {
 fn is_job(path: &str) -> bool {
     ext(path).eq_ignore_ascii_case("gbrjob")
 }
-fn is_source(path: &str) -> bool {
-    let e = ext(path);
-    is_gerber_extension(e)
-        || matches!(
-            e.to_ascii_lowercase().as_str(),
-            "drl" | "xln" | "exc" | "drd" | "txt_drl" | "nc" | "tap"
-        )
+/// Drill extensions, as gerbview lists them. `.txt` (Altium NC drill) only counts beside
+/// artwork of the same board, since the extension is generic.
+fn is_drill_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "drl" | "xln" | "exc" | "drd" | "txt" | "txt_drl" | "nc" | "tap" | "xnc"
+    )
 }
 fn valid_path(path: &str) -> bool {
     !path.contains([':', '\\', '\0'])
@@ -60,7 +60,17 @@ fn board_name(path: &str) -> &str {
     }
     if matches!(
         last.as_str(),
-        "margin" | "pth" | "npth" | "drill" | "outline" | "top" | "bottom"
+        "margin"
+            | "pth"
+            | "npth"
+            | "drill"
+            | "outline"
+            | "top"
+            | "bottom"
+            | "roundholes"
+            | "slotholes"
+            | "plated"
+            | "nonplated"
     ) {
         return head;
     }
@@ -97,8 +107,20 @@ struct Sources<'a> {
     folded: BTreeMap<String, Option<&'a str>>,
 }
 impl<'a> Sources<'a> {
-    fn new(paths: impl Iterator<Item = &'a str>) -> Self {
+    fn new(paths: impl Iterator<Item = &'a str> + Clone) -> Self {
         let mut sources = Self::default();
+        let artwork: BTreeSet<(&str, String)> = paths
+            .clone()
+            .filter(|p| valid_path(p) && is_gerber_extension(ext(p)))
+            .map(|p| (folder(p), board_name(p).to_lowercase()))
+            .collect();
+        let is_source = |p: &str| {
+            let e = ext(p);
+            is_gerber_extension(e)
+                || is_drill_extension(e)
+                    && (!e.eq_ignore_ascii_case("txt")
+                        || artwork.contains(&(folder(p), board_name(p).to_lowercase())))
+        };
         for path in paths.filter(|p| valid_path(p) && is_source(p)) {
             if sources.paths.insert(path) {
                 sources
@@ -134,7 +156,8 @@ impl<'a> Sources<'a> {
 
 struct Manifest<'a> {
     paths: Vec<&'a str>,
-    functions: BTreeMap<&'a str, Option<String>>,
+    functions: BTreeMap<&'a str, crate::JobEntry>,
+    specs: crate::JobSpecs,
 }
 
 fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manifest<'a>, String> {
@@ -155,6 +178,10 @@ fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manife
         else {
             continue;
         };
+        let polarity = item
+            .get("FilePolarity")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let function = match item.get("FileFunction") {
             Some(Value::String(v)) => Some(v.clone()),
             Some(Value::Array(v)) => v
@@ -164,14 +191,38 @@ fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manife
                 .map(|tokens| tokens.join(",")),
             _ => None,
         };
-        if functions.insert(path, function).is_none() {
+        if functions
+            .insert(path, crate::JobEntry { function, polarity })
+            .is_none()
+        {
             paths.push(path);
         }
     }
     if paths.is_empty() {
         return Err(format!("{job} has no available fabrication layers"));
     }
-    Ok(Manifest { paths, functions })
+    let general = value.get("GeneralSpecs");
+    let specs = crate::JobSpecs {
+        layer_count: general
+            .and_then(|g| g.get("LayerNumber"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u8::try_from(n).ok()),
+        thickness: general
+            .and_then(|g| g.get("BoardThickness"))
+            .and_then(Value::as_f64)
+            .filter(|t| t.is_finite() && *t > 0.0 && *t < 1000.0)
+            .map(|t| (t * 1_000_000.0).round() as i64),
+        finish: general
+            .and_then(|g| g.get("Finish"))
+            .and_then(Value::as_str)
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned),
+    };
+    Ok(Manifest {
+        paths,
+        functions,
+        specs,
+    })
 }
 
 // KiCad commonly leaves drills out of FilesAttributes. Only add matching
@@ -188,7 +239,7 @@ fn matching_drills<'a>(
     candidates
         .filter(|p| {
             folder(p) == folder(job)
-                && (ext(p).eq_ignore_ascii_case("drl") || ext(p).eq_ignore_ascii_case("xln"))
+                && is_drill_extension(ext(p))
                 && names.contains(&board_name(p).to_lowercase())
         })
         .collect()
@@ -304,7 +355,11 @@ pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, String> {
                 None,
             )
         });
-        return Ok(crate::read_layers(name, layers));
+        return Ok(crate::read_layers(
+            name,
+            layers,
+            &crate::JobSpecs::default(),
+        ));
     }
     let sources = Sources::new(files.iter().map(|f| f.name));
     let mut job = manifest(first.name, first.text.as_bytes(), &sources)?;
@@ -325,7 +380,7 @@ pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, String> {
             name: path.strip_prefix(base).unwrap_or(path),
             text: texts[path],
         };
-        (layer, job.functions.get(path).and_then(Option::as_deref))
+        (layer, job.functions.get(path))
     });
-    Ok(crate::read_layers(name, layers))
+    Ok(crate::read_layers(name, layers, &job.specs))
 }

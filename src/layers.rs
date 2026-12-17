@@ -50,8 +50,9 @@ pub fn is_gerber_extension(extension: &str) -> bool {
             | "gml"
             | "gmb"
             | "gm"
-            | "gd1"
-            | "gg1"
+            | "dim"
+            | "top"
+            | "bot"
             | "cmp"
             | "sol"
             | "stc"
@@ -64,6 +65,8 @@ pub fn is_gerber_extension(extension: &str) -> bool {
             | "gpb"
             | "gbx"
     ) || numbered("gm", true)
+        || numbered("gd", false)
+        || numbered("gg", false)
         || numbered("gp", false)
         || numbered("g", false)
 }
@@ -179,7 +182,18 @@ pub(crate) fn layer_pair_from_name(name: &str) -> Option<(u8, u8)> {
     pair(a, b)
 }
 
-fn from_file_function(rest: &str) -> Option<Layer> {
+/// Whether a file name is a Protel/Altium internal plane (`.GP<n>`), a negative image.
+pub(crate) fn is_plane_name(name: &str) -> bool {
+    let ext = name
+        .rsplit_once('.')
+        .map_or("", |(_, e)| e)
+        .to_ascii_lowercase();
+    ext.strip_prefix("gp")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The layer named by a `FileFunction` value such as `Copper,L2,Inr`.
+pub(crate) fn from_file_function(rest: &str) -> Option<Layer> {
     let body = rest.split(['*', '\r', '\n']).next()?;
     let mut tokens = body.split(',').map(str::trim);
     let kind = tokens.next()?.to_ascii_lowercase();
@@ -227,7 +241,10 @@ fn inner_number(number: &str) -> Option<u8> {
     number.parse().ok().filter(|n| (1..=253).contains(n))
 }
 
-fn from_name(name: &str) -> Option<Layer> {
+/// The layer a file name stands for, from KiCad, Protel/Altium and Eagle naming.
+pub(crate) fn from_name(name: &str) -> Option<Layer> {
+    let name = name.to_ascii_lowercase();
+    let name = name.as_str();
     let file = name.rsplit(['/', '\\']).next()?;
     let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
     // Both modern and canonical KiCad names use the final two tokens.
@@ -269,6 +286,18 @@ fn from_name(name: &str) -> Option<Layer> {
     if prefix == "drl" && kind == "map" {
         return Some(Layer::Drill);
     }
+    // KiCad's non-copper user layers, as the KiCad reader numbers them.
+    match (prefix, kind) {
+        (_, "margin") => return Some(Layer::Mechanical(0)),
+        ("dwgs", "user") | ("user", "drawings") => return Some(Layer::User(0)),
+        ("cmts", "user") | ("user", "comments") => return Some(Layer::User(1)),
+        ("eco1", "user") | ("user", "eco1") => return Some(Layer::User(2)),
+        ("eco2", "user") | ("user", "eco2") => return Some(Layer::User(3)),
+        ("user", n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+            return n.parse().ok().map(Layer::Mechanical);
+        }
+        _ => {}
+    }
     // Protel / Altium extensions.
     let layer = match ext {
         "gtl" | "cmp" | "top" => Layer::Copper(0),
@@ -283,8 +312,18 @@ fn from_name(name: &str) -> Option<Layer> {
         "gbp" | "crs" => Layer::SolderPaste(Side::Bottom),
         "gko" | "gml" | "dim" | "gm" => Layer::BoardOutline,
         _ => {
-            if let Some(n) = ext.strip_prefix("gm").and_then(|d| d.parse::<u8>().ok()) {
+            let numbered = |prefix: &str| {
+                ext.strip_prefix(prefix).and_then(|d| {
+                    (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| d.parse::<u8>().ok())
+                        .flatten()
+                })
+            };
+            if let Some(n) = numbered("gm") {
                 Layer::Mechanical(n)
+            } else if numbered("gd").is_some() || numbered("gg").is_some() {
+                // Altium drill drawing and drill guide.
+                Layer::Drill
             } else {
                 let number = ext.strip_prefix("gp").or_else(|| ext.strip_prefix('g'))?;
                 Layer::Copper(inner_number(number)?)
@@ -417,14 +456,14 @@ mod tests {
         ])
         .board
         .unwrap();
-        assert_eq!(board.graphics.len(), 1);
-        assert_eq!(board.graphics[0].layer, Layer::Drill);
+        // The Gerber drill file is read as holes (GB16); its hole duplicates the Excellon one
+        // and counts once.
+        assert!(board.graphics.is_empty());
+        assert_eq!(board.layers.len(), 1);
+        assert_eq!(board.layers[0].layer, Layer::Drill);
         assert_eq!(board.holes.len(), 1);
         assert!(!board.holes[0].drill.plated);
         assert_eq!(board.holes[0].position, Point::new(20_000_000, 10_000_000));
-        assert_eq!(
-            board.graphics[0].shape.bbox().center(),
-            board.holes[0].position
-        );
+        assert_eq!(board.holes[0].drill.diameter, 1_600_000);
     }
 }

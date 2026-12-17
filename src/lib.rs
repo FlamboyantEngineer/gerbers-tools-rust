@@ -16,11 +16,14 @@ pub mod excellon;
 pub mod gerber;
 mod groups;
 pub mod layers;
+pub mod warning;
 
 use ecad_model::board::{Board, Drill, Graphic, Hole};
 use ecad_model::geometry::{Shape, Stroke};
 use ecad_model::layer::{Layer, LayerInfo};
 use ecad_model::{Design, Diagnostic, SourceFormat};
+
+pub use warning::Warning;
 
 pub use groups::{GerberGroup, group_files, read_group};
 pub use layers::{FileKind, identify};
@@ -57,13 +60,8 @@ fn read_layers<'a>(
         let kind = layers::identify_with(f.name, f.text, function);
         match kind {
             FileKind::Drill { plated } => {
-                let d = excellon::read(f.text);
-                for w in d.warnings {
-                    design.diagnostics.push(Diagnostic::warning(
-                        "gerber.drill",
-                        format!("{}: {w}", f.name),
-                    ));
-                }
+                let d = excellon::read_named(f.name, f.text.as_bytes(), function);
+                report(&mut design, f.name, &d.warnings);
                 for h in d.holes {
                     let plated = h.plated.or(plated).unwrap_or(true);
                     let (dx, dy) = ((h.end.x - h.start.x) as f64, (h.end.y - h.start.y) as f64);
@@ -92,12 +90,7 @@ fn read_layers<'a>(
             }
             FileKind::Gerber(layer) => {
                 let img = gerber::read(f.text);
-                for w in img.warnings {
-                    design.diagnostics.push(Diagnostic::warning(
-                        "gerber.syntax",
-                        format!("{}: {w}", f.name),
-                    ));
-                }
+                report(&mut design, f.name, &img.warnings);
                 let layer = layer.unwrap_or_else(|| {
                     user = user.saturating_add(1);
                     Layer::User(user)
@@ -136,7 +129,7 @@ fn read_layers<'a>(
                 }
             }
             FileKind::Unknown => design.diagnostics.push(Diagnostic::info(
-                "gerber.skipped",
+                "gerber.layers.unknown-file",
                 format!("{} is not a Gerber or drill file", f.name),
             )),
         }
@@ -156,6 +149,17 @@ fn read_layers<'a>(
     }
     design.board = Some(board);
     design
+}
+
+/// Turns one file's warnings into diagnostics, one per kind, naming the file.
+fn report(design: &mut Design, file: &str, warnings: &[Warning]) {
+    for w in warnings {
+        design.diagnostics.push(Diagnostic {
+            severity: w.severity,
+            code: w.code.to_owned(),
+            message: format!("{file}: {}", w.text()),
+        });
+    }
 }
 
 /// Reads a single Gerber or drill file as a board with one layer.
@@ -201,7 +205,7 @@ mod golden {
             each.push(format!("{name} {:#018x}", fnv(0xcbf2_9ce4_8422_2325, &one)));
         }
         assert_eq!(
-            all, 0x8190_2b8f_d57d_abc1,
+            all, 0x8328_1393_493c_1252,
             "models changed, hash is now {all:#018x}: {each:#?}"
         );
     }

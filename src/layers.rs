@@ -74,6 +74,7 @@ pub fn identify(name: &str, text: &str) -> FileKind {
 }
 
 pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) -> FileKind {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let head: String = text.chars().take(4096).collect();
     let lower_name = name.to_ascii_lowercase();
     let is_gerber =
@@ -89,14 +90,13 @@ pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) 
                         && l[1..].starts_with(|c: char| c.is_ascii_digit()))
             }));
     if is_drill {
-        let mut plated = None;
-        let up = head.to_ascii_uppercase();
-        if up.contains("NONPLATED") || up.contains("NON_PLATED") || lower_name.contains("npth") {
-            plated = Some(false);
-        } else if up.contains(",PLATED") || up.contains("TYPE=PLATED") || lower_name.contains("pth")
-        {
-            plated = Some(true);
-        }
+        let function = text
+            .split_once("TF.FileFunction,")
+            .map(|(_, rest)| rest.split(['*', '\r', '\n']).next().unwrap_or(""))
+            .or(job_function);
+        let plated = function
+            .and_then(plating_from_function)
+            .or_else(|| plating_from_name(name));
         return FileKind::Drill { plated };
     }
     if !is_gerber {
@@ -112,6 +112,71 @@ pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) 
         return FileKind::Gerber(Some(layer));
     }
     FileKind::Gerber(from_name(&lower_name))
+}
+
+/// Plating from a `FileFunction` (or `AperFunction`) value such as `Plated,1,2,PTH`:
+/// `Plated` or `NonPlated` as its first field; `None` for anything else (`MixedPlating`).
+pub(crate) fn plating_from_function(function: &str) -> Option<bool> {
+    let first = function.split([',', '*']).next()?.trim();
+    if first.eq_ignore_ascii_case("plated") {
+        Some(true)
+    } else if first.eq_ignore_ascii_case("nonplated") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The copper layer pair of a drill `FileFunction` such as `Plated,1,4,PTH`.
+pub(crate) fn layer_pair_from_function(function: &str) -> Option<(u8, u8)> {
+    let mut tokens = function.split([',', '*']).map(str::trim);
+    let kind = tokens.next()?.to_ascii_lowercase();
+    if !matches!(kind.as_str(), "plated" | "nonplated" | "mixedplating") {
+        return None;
+    }
+    pair(tokens.next()?, tokens.next()?)
+}
+
+fn pair(a: &str, b: &str) -> Option<(u8, u8)> {
+    let (a, b): (u8, u8) = (a.parse().ok()?, b.parse().ok()?);
+    (a >= 1 && a < b && b <= 64).then_some((a, b))
+}
+
+/// The file name without folders and extension, lower case.
+fn stem(name: &str) -> String {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    file.rsplit_once('.')
+        .map_or(file, |(s, _)| s)
+        .to_ascii_lowercase()
+}
+
+/// Plating from a name token such as `board-NPTH.drl` or `board_PTH.drl`.
+pub(crate) fn plating_from_name(name: &str) -> Option<bool> {
+    let stem = stem(name);
+    let tokens: Vec<&str> = stem.split(['-', '_', '.', ' ']).collect();
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "npth" | "nonplated" | "unplated"))
+        || stem.contains("non-plated")
+        || stem.contains("non_plated")
+    {
+        Some(false)
+    } else if tokens.iter().any(|t| matches!(*t, "pth" | "plated")) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// A layer pair from a name ending in `-<from>-<to>`, as Allegro names blind and buried drill
+/// files (`board-1-2.drl`).
+pub(crate) fn layer_pair_from_name(name: &str) -> Option<(u8, u8)> {
+    let stem = stem(name);
+    let mut tokens = stem.rsplit('-');
+    let b = tokens.next()?;
+    let a = tokens.next()?;
+    tokens.next()?;
+    pair(a, b)
 }
 
 fn from_file_function(rest: &str) -> Option<Layer> {

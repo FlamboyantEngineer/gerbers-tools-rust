@@ -147,6 +147,13 @@ struct Reader {
     forced: Option<Format>,
     /// The format used because the file declares none.
     assumed: Option<Format>,
+    /// `G93` zero set: added to absolute coordinates.
+    zero: Point,
+    /// The holes of the pattern opened by `M25`: where it starts and, once `M01` closes it,
+    /// where it ends.
+    pattern: Option<(usize, Option<usize>)>,
+    /// Where `M02X#Y#` placed the last copy of the pattern, from the original.
+    pattern_offset: Point,
 }
 
 impl Reader {
@@ -157,20 +164,14 @@ impl Reader {
             let l = l.trim_start();
             !l.starts_with(';')
                 && warning::words(l.as_bytes()).any(|(c, n)| {
+                    let digits = n
+                        .strip_prefix(b"-")
+                        .or_else(|| n.strip_prefix(b"+"))
+                        .unwrap_or(n);
                     matches!(c, b'X' | b'Y')
                         && !n.contains(&b'.')
-                        && n.strip_prefix(b"-")
-                            .unwrap_or(n)
-                            .strip_prefix(b"+")
-                            .unwrap_or(n)
-                            .len()
-                            > 1
-                        && n.strip_prefix(b"-")
-                            .unwrap_or(n)
-                            .strip_prefix(b"+")
-                            .unwrap_or(n)
-                            .first()
-                            == Some(&b'0')
+                        && digits.len() > 1
+                        && digits[0] == b'0'
                 })
         });
         Self {
@@ -197,6 +198,9 @@ impl Reader {
             motion: 0,
             forced: None,
             assumed: None,
+            zero: Point::ZERO,
+            pattern: None,
+            pattern_offset: Point::ZERO,
         }
     }
 
@@ -237,17 +241,94 @@ impl Reader {
                 self.motion = 0;
             }
             "M15" | "M16" | "M17" => {}
+            "M25" => {
+                self.pattern = Some((self.out.holes.len(), None));
+                self.pattern_offset = Point::ZERO;
+            }
+            "M01" => {
+                if let Some((start, None)) = self.pattern {
+                    self.pattern = Some((start, Some(self.out.holes.len())));
+                }
+            }
+            "M08" => self.pattern = None,
             _ if upper.starts_with("ICI") => {
                 self.incremental = upper.contains("ON");
             }
             _ if upper.starts_with('T') => self.tool_line(&upper[1..]),
             _ if upper.starts_with('R') => self.repeat(&upper[1..]),
+            _ if upper.starts_with("M02") => self.repeat_pattern(&upper[3..]),
+            _ if upper.starts_with("G93") => {
+                // Zero set: later absolute coordinates are relative to this point.
+                let incremental = std::mem::replace(&mut self.incremental, true);
+                self.zero = self.read_xy(&upper[3..], Point::ZERO);
+                self.incremental = incremental;
+            }
             _ if upper.starts_with(['X', 'Y']) || upper.starts_with("G0") => {
                 self.coordinates(upper);
+            }
+            // Operator messages (`M45`, `M47`) and canned text (`M97`, `M98`) carry text, not
+            // geometry.
+            _ if !self.in_header
+                && !["M4", "M97", "M98"].iter().any(|m| upper.starts_with(m))
+                && upper.contains(['X', 'Y']) =>
+            {
+                self.unsupported();
             }
             _ => {}
         }
         true
+    }
+
+    /// One counted warning per kind of dropped program line that carries coordinates.
+    fn unsupported(&mut self) {
+        self.warnings.warn(
+            "gerber.drill.unsupported",
+            "program lines with coordinates in unsupported codes are not drawn",
+        );
+    }
+
+    /// `M02X#Y#`: the pattern between `M25` and `M01` repeated, each offset from the last
+    /// copy. Mirrored or swapped repeats (`M70`, `M80`, `M90`) are not drawn.
+    fn repeat_pattern(&mut self, rest: &str) {
+        let Some((start, Some(end))) = self.pattern else {
+            if rest.contains(['X', 'Y']) {
+                self.unsupported();
+            }
+            return;
+        };
+        if rest.contains('M') {
+            self.unsupported();
+            return;
+        }
+        let step = {
+            let incremental = std::mem::replace(&mut self.incremental, true);
+            let s = self.read_xy(rest, Point::ZERO);
+            self.incremental = incremental;
+            s
+        };
+        let shift = |p: Point, d: Point| {
+            Point::new(
+                (p.x + d.x).clamp(-COORD_LIMIT, COORD_LIMIT),
+                (p.y + d.y).clamp(-COORD_LIMIT, COORD_LIMIT),
+            )
+        };
+        self.pattern_offset = shift(self.pattern_offset, step);
+        for k in start..end {
+            if self.out.holes.len() >= MAX_HOLES {
+                self.warnings.warn(
+                    "gerber.drill.limit",
+                    format!("more than {MAX_HOLES} holes; the rest is dropped"),
+                );
+                return;
+            }
+            let h = &self.out.holes[k];
+            let copy = Drilled {
+                start: shift(h.start, self.pattern_offset),
+                end: shift(h.end, self.pattern_offset),
+                ..h.clone()
+            };
+            self.out.holes.push(copy);
+        }
     }
 
     fn comment(&mut self, comment: &str) {
@@ -435,7 +516,9 @@ impl Reader {
             if !self.in_header {
                 self.tool = n;
             }
-        } else if !self.in_header {
+        } else {
+            // A header holds no bare tool selection: one ends a header not closed by `%`.
+            self.in_header = false;
             self.tool = n;
         }
     }
@@ -451,11 +534,9 @@ impl Reader {
             let v = self.number(v);
             let axis = if c == b'X' { &mut p.x } else { &mut p.y };
             let base = if c == b'X' { from.x } else { from.y };
-            *axis = if self.incremental {
-                (base + v).clamp(-COORD_LIMIT, COORD_LIMIT)
-            } else {
-                v
-            };
+            let zero = if c == b'X' { self.zero.x } else { self.zero.y };
+            *axis =
+                if self.incremental { base + v } else { v + zero }.clamp(-COORD_LIMIT, COORD_LIMIT);
         }
         p
     }
@@ -524,6 +605,8 @@ impl Reader {
     }
 
     fn coordinates(&mut self, upper: &str) {
+        // A header holds no coordinates: they end a header not closed by `%`.
+        self.in_header = false;
         let mut cmd = upper;
         let mut motion = None;
         for (code, m) in [("G00", 0), ("G01", 1), ("G02", 2), ("G03", 3)] {
@@ -539,7 +622,10 @@ impl Reader {
                 self.rout = true;
             }
         } else if cmd.starts_with('G') {
-            // Other G codes (zero set, canned cycles) are not drawn.
+            // Other G codes (canned cycles) are not drawn.
+            if cmd.contains(['X', 'Y']) {
+                self.unsupported();
+            }
             return;
         }
         if let Some((a, b)) = cmd.split_once("G85") {
@@ -707,6 +793,43 @@ mod review_tests {
         let d = read("M48\nMETRIC,TZ\nT01C0.5\n%\nT01\nX0Y0\nR4000000000X1\nM30\n");
         assert_eq!(d.holes.len(), MAX_HOLES);
         assert_eq!(codes(&d), ["gerber.drill.limit"]);
+    }
+
+    /// G4-9: numbers written with a sign still show their leading zeros.
+    #[test]
+    fn leading_zeros_of_negative_numbers() {
+        let d = read("M48\nINCH\nT1C0.03\n%\nT1\nX-0125Y-005\nM30\n");
+        assert_eq!(d.holes[0].start, Point::new(-31_750_000, -12_700_000));
+        let d = read("M48\nINCH\nT1C0.03\n%\nT1\nX+0125Y+005\nM30\n");
+        assert_eq!(d.holes[0].start, Point::new(31_750_000, 12_700_000));
+    }
+
+    /// G4-10: `G93` zero set moves absolute coordinates; `M02X#Y#` repeats the pattern
+    /// between `M25` and `M01`; other dropped lines with coordinates are reported.
+    #[test]
+    fn zero_set_and_pattern_repeats() {
+        let d = read("M48\nMETRIC\nT1C0.6\n%\nG93X100.0Y100.0\nT1\nX10.0Y10.0\nM30\n");
+        assert_eq!(d.holes[0].start, Point::from_mm(110.0, 110.0));
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+        let d = read(
+            "M48\nMETRIC\nT1C0.6\n%\nT1\nM25\nX10.0Y10.0\nX12.0Y10.0\nM01\n\
+             M02X50.0Y0.0\nM02X50.0Y0.0\nM08\nX0.0Y0.0\nM30\n",
+        );
+        let xs: Vec<f64> = d.holes.iter().map(|h| h.start.x as f64 / 1e6).collect();
+        assert_eq!(xs, [10.0, 12.0, 60.0, 62.0, 110.0, 112.0, 0.0]);
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+        let d = read("M48\nMETRIC\nT1C0.6\n%\nT1\nX1.0Y1.0\nM02X5.0Y0M70\nG81X2.0Y2.0\nM30\n");
+        assert_eq!(d.holes.len(), 1);
+        assert_eq!(codes(&d), ["gerber.drill.unsupported"]);
+    }
+
+    /// G4-11: a header not closed by `%` ends at the first tool selection or coordinate.
+    #[test]
+    fn a_header_without_its_end() {
+        let d = read("M48\nMETRIC\nT1C0.6\nT2C1.0\nT1\nX10.0Y10.0\nT2\nX20.0Y20.0\nM30\n");
+        assert_eq!(d.holes.len(), 2);
+        assert_eq!(d.holes[1].diameter, 1_000_000);
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
     }
 
     /// GB2: plating is per tool, sticky for `;TYPE=`, from `TA.AperFunction` and from Allegro

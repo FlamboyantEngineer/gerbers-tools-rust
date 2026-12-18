@@ -40,6 +40,8 @@ pub struct Item {
     pub width: Coord,
     /// Whether the shape is filled (flashes and regions).
     pub filled: bool,
+    /// Whether the item is a region (`G36`/`G37`), not a flash or a draw.
+    pub region: bool,
     /// Clear polarity.
     pub clear: bool,
     /// Net name from an `.N` object attribute. Items of one net share the string.
@@ -93,6 +95,9 @@ struct Plotter {
     /// The flashed pieces of each aperture, worked out at its first flash. Redefining an
     /// aperture drops its entry.
     flashes: HashMap<i32, Rc<[Exposed]>>,
+    /// The pieces of each macro or block aperture that a draw sweeps, worked out at its first
+    /// draw: not merged, so that a disc stays a stroke.
+    swept: HashMap<i32, Rc<[Exposed]>>,
     macros: HashMap<String, Macro>,
     clear: bool,
     mirror_x: bool,
@@ -151,6 +156,7 @@ fn read_limited(bytes: &[u8], max_items: usize) -> Image {
         aperture: None,
         apertures: HashMap::new(),
         flashes: HashMap::new(),
+        swept: HashMap::new(),
         macros: HashMap::new(),
         clear: false,
         mirror_x: false,
@@ -444,6 +450,7 @@ impl Plotter {
 
     fn define(&mut self, d: i32, ap: Aperture) {
         self.flashes.remove(&d);
+        self.swept.remove(&d);
         self.apertures.insert(d, ap);
     }
 
@@ -547,6 +554,7 @@ impl Plotter {
             shape,
             width,
             filled,
+            region: false,
             clear: self.clear,
             net: self.net.clone(),
         };
@@ -696,7 +704,7 @@ impl Plotter {
             // In single-quadrant mode an arc is at most 90 degrees: equal ends are a
             // zero-length draw, not a full circle.
             (_, Some(_)) if !self.multi_quadrant && from == to => None,
-            (Interp::Cw | Interp::Ccw, Some(offset)) => Some(self.arc_center(from, to, offset)),
+            (Interp::Cw | Interp::Ccw, Some(offset)) => self.arc_center(from, to, offset),
         };
         if self.region.is_some() {
             if arc.is_none() && from == to {
@@ -832,7 +840,7 @@ impl Plotter {
     /// The dark pieces of aperture `d` once its exposure is resolved, worked out at first use.
     /// A block's pieces are the areas of its objects, each dark or clear as the block drew it.
     fn resolved_pieces(&mut self, d: i32) -> Option<Rc<[Exposed]>> {
-        if let Some(p) = self.flashes.get(&d) {
+        if let Some(p) = self.swept.get(&d) {
             return Some(Rc::clone(p));
         }
         let pieces = match self.apertures.get(&d)? {
@@ -843,7 +851,7 @@ impl Plotter {
             ap => ap.pieces(),
         };
         let pieces: Rc<[Exposed]> = aperture::resolve_exposure(pieces).into();
-        self.flashes.insert(d, Rc::clone(&pieces));
+        self.swept.insert(d, Rc::clone(&pieces));
         Some(pieces)
     }
 
@@ -881,6 +889,7 @@ impl Plotter {
                         shape: drawn.translated(center),
                         width: radius.saturating_mul(2),
                         filled: false,
+                        region: false,
                         clear: self.clear,
                         net: self.net.clone(),
                     };
@@ -990,6 +999,7 @@ impl Plotter {
                 shape: Shape::Polygon(polygon),
                 width: 0,
                 filled: true,
+                region: false,
                 clear: self.clear,
                 net: self.net.clone(),
             }) {
@@ -1031,27 +1041,31 @@ impl Plotter {
         ap
     }
 
-    /// The arc center for a draw from `from` to `to` with offset `(I, J)`.
-    fn arc_center(&self, from: Point, to: Point, offset: Point) -> Point {
+    /// The arc center for a draw from `from` to `to` with offset `(I, J)`; `None` when no
+    /// single-quadrant centre fits.
+    fn arc_center(&self, from: Point, to: Point, offset: Point) -> Option<Point> {
         if self.multi_quadrant {
-            return from + offset;
+            return Some(from + offset);
         }
-        // Single quadrant: offsets are unsigned; pick the center that gives an arc of at most
-        // 90 degrees in the right direction with matching radii.
+        // Single quadrant: offsets are unsigned; pick the center with the best matching radii
+        // among those that give an arc in the right direction. A quarter arc written with
+        // rounded coordinates sweeps a little over 90 degrees, so only arcs over half a turn
+        // are ruled out: the mirror centres then either sweep 270 degrees or more or have
+        // radii far apart. Without any candidate the draw is straight.
         let ccw = self.interp == Interp::Ccw;
-        let mut best = (f64::MAX, from + offset);
+        let mut best: Option<(f64, Point)> = None;
         for (sx, sy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
             let c = Point::new(from.x + sx * offset.x.abs(), from.y + sy * offset.y.abs());
             let s = sweep(from, to, c, ccw).abs();
-            if s > 90.0 + 1e-6 {
+            if s > 180.0 {
                 continue;
             }
             let err = (from.distance(c) - to.distance(c)).abs();
-            if err < best.0 {
-                best = (err, c);
+            if best.is_none_or(|(e, _)| err < e) {
+                best = Some((err, c));
             }
         }
-        best.1
+        best.map(|b| b.1)
     }
 
     fn end_region(&mut self) {
@@ -1064,7 +1078,17 @@ impl Plotter {
             contours.push(c);
         }
         for c in contours {
-            self.push(Shape::Polygon(Polygon::simple(c)), 0, true);
+            let item = Item {
+                shape: Shape::Polygon(Polygon::simple(c)),
+                width: 0,
+                filled: true,
+                region: true,
+                clear: self.clear,
+                net: self.net.clone(),
+            };
+            if !self.push_item(item) {
+                break;
+            }
         }
     }
 
@@ -1104,7 +1128,7 @@ impl Plotter {
         let pieces = Rc::clone(
             self.flashes
                 .entry(d)
-                .or_insert_with(|| aperture::resolve_exposure(ap.pieces()).into()),
+                .or_insert_with(|| aperture::merge_pieces(ap.pieces()).into()),
         );
         for (piece, dark) in pieces.iter() {
             let shape = self.place(&piece_shape(piece), at);
@@ -1112,6 +1136,7 @@ impl Plotter {
                 shape,
                 width: 0,
                 filled: true,
+                region: false,
                 // Only dark pieces remain once exposure is resolved.
                 clear: self.clear ^ !dark,
                 net: self.net.clone(),
@@ -1431,9 +1456,9 @@ mod guard_tests {
         assert_eq!(
             got,
             vec![
-                0x5a20_855f_3c31_b819,
-                0x4f0d_6b33_03f4_0ecf,
-                0x3f3f_ddb6_f418_b544
+                0xd08b_f5d5_b840_596e,
+                0x663c_ce6a_d880_d3e6,
+                0x2df9_2cac_b255_c1b0
             ],
             "{got:#x?}"
         );
@@ -1636,6 +1661,55 @@ mod behaviour_tests {
         assert!(img.items.iter().all(|i| i.clear));
     }
 
+    /// G4-13: a flash of a multi-primitive macro (KiCad's `RoundRect`) is one graphic.
+    #[test]
+    fn a_round_rect_flash_is_one_graphic() {
+        let img = read(
+            "%FSLAX46Y46*%%MOMM*%%AMRoundRect*4,1,4,$2,$3,$4,$5,$6,$7,$8,$9,$2,$3,0*\
+             1,1,$1+$1,$2,$3*1,1,$1+$1,$4,$5*1,1,$1+$1,$6,$7*1,1,$1+$1,$8,$9*\
+             20,1,$1+$1,$2,$3,$4,$5,0*20,1,$1+$1,$4,$5,$6,$7,0*20,1,$1+$1,$6,$7,$8,$9,0*\
+             20,1,$1+$1,$8,$9,$2,$3,0*%\
+             %ADD10RoundRect,0.25X-0.45X0.2625X-0.45X-0.2625X0.45X-0.2625X0.45X0.2625X0*%\
+             D10*X0Y0D03*X5000000Y0D03*M02*",
+        );
+        assert_eq!(img.items.len(), 2, "{:?}", img.items);
+        let Shape::Polygon(p) = &img.items[0].shape else {
+            panic!("{:?}", img.items[0])
+        };
+        assert!(p.holes.is_empty(), "{:?}", p.holes);
+        let b = p.outline.bbox();
+        // 0.9 + 2 x 0.25 by 0.525 + 2 x 0.25 mm.
+        assert!((b.width() - 1_400_000).abs() < 2_000, "{b:?}");
+        assert!((b.height() - 1_025_000).abs() < 2_000, "{b:?}");
+        assert!(covered(&img, Point::ZERO));
+        assert!(covered(&img, Point::new(5_690_000, 0)));
+        assert!(!covered(&img, Point::new(700_000, 512_000)));
+    }
+
+    /// G4-14: exposure of a macro with many primitives is resolved in time linear in their
+    /// number (it was quadratic: 8 000 primitives took seconds).
+    #[test]
+    fn many_macro_primitives_resolve_quickly() {
+        use std::fmt::Write as _;
+        let mut t = String::from("%FSLAX46Y46*%%MOMM*%%AMBIG*");
+        for k in 0..4000 {
+            write!(
+                t,
+                "1,1,1,{:.3},{:.3}*",
+                f64::from(k % 200) * 0.7,
+                f64::from(k / 200) * 0.7
+            )
+            .unwrap();
+        }
+        t.push_str("1,0,0.2,0,0*%%ADD10BIG*%D10*X0Y0D03*M02*");
+        let start = std::time::Instant::now();
+        let img = read(&t);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        assert!(!covered(&img, Point::ZERO));
+        assert!(covered(&img, Point::new(300_000, 0)));
+        assert!(covered(&img, Point::new(700_000 * 199, 700_000 * 19)));
+    }
+
     /// GB6: a block with coordinates only repeats the last operation.
     #[test]
     fn coordinates_repeat_the_last_operation() {
@@ -1688,6 +1762,27 @@ mod behaviour_tests {
         assert!(
             matches!(img.items[0].shape, Shape::Arc { sweep, .. } if (sweep - 360.0).abs() < 1e-9)
         );
+    }
+
+    /// G4-2: a single-quadrant arc whose rounded coordinates sweep a little over 90 degrees
+    /// keeps its centre.
+    #[test]
+    fn single_quadrant_arcs_with_rounded_coordinates() {
+        let img = read(
+            "%FSLAX24Y24*%%MOIN*%%ADD10C,0.005*%G74*D10*X5057Y1969D02*G03X4860Y2165I196J0D01*M02*",
+        );
+        let Shape::Arc { center, sweep, .. } = img.items[0].shape else {
+            panic!("{:?}", img.items)
+        };
+        assert_eq!(center, Point::new(12_346_940, 5_001_260));
+        assert!((sweep - 90.29).abs() < 0.01, "{sweep}");
+        // 2.3 format, a quarter arc from (0.021, 0) to (0.010, 0.010) with I10.
+        let img =
+            read("%FSLAX23Y23*%%MOIN*%%ADD10C,0.005*%G74*D10*X21Y0D02*G03X10Y10I10J0D01*M02*");
+        let Shape::Arc { sweep, .. } = img.items[0].shape else {
+            panic!("{:?}", img.items)
+        };
+        assert!(sweep.abs() < 100.0, "{sweep}");
     }
 
     /// GB18: `%SF%` and `%OF%` move coordinates; other image transforms are reported.

@@ -277,7 +277,10 @@ fn read_layers<'a>(
     let has = |l: Layer| artwork.iter().any(|a| a.layer == l);
     let artwork_count = match max_inner {
         Some(n) => n.saturating_add(2),
-        None => u8::from(has(Layer::TOP_COPPER)) + u8::from(has(Layer::BOTTOM_COPPER)),
+        // `copper_layers()` of a one-layer board is the top only, so a bottom copper file
+        // needs two.
+        None if has(Layer::BOTTOM_COPPER) => 2,
+        None => u8::from(has(Layer::TOP_COPPER)),
     };
     let drill_count = drills
         .iter()
@@ -1004,6 +1007,23 @@ mod set_tests {
         assert!(b.nets.iter().all(|n| !n.name.is_empty()));
         assert_eq!(b.graphics[8].net, b.graphics[1].net);
         assert_eq!(b.graphics[200].net, None);
+    }
+
+    /// G4-1: a set whose only outer copper is the bottom still has the bottom in its stack.
+    #[test]
+    fn bottom_copper_alone_is_in_the_stack() {
+        for files in [
+            &[("b.GBL", FLASH)][..],
+            &[("b.GBL", FLASH), ("b.GTO", FLASH), ("b.GBS", FLASH)][..],
+        ] {
+            let b = set(files).board.unwrap();
+            assert_eq!(b.copper_layer_count, 2);
+            assert!(b.copper_layers().contains(&Layer::BOTTOM_COPPER));
+        }
+        assert_eq!(
+            set(&[("b.GTL", FLASH)]).board.unwrap().copper_layer_count,
+            1
+        );
     }
 }
 

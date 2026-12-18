@@ -40,6 +40,8 @@ pub struct Item {
     pub width: Coord,
     /// Whether the shape is filled (flashes and regions).
     pub filled: bool,
+    /// Whether the item is a region (`G36`/`G37`), not a flash or a draw.
+    pub region: bool,
     /// Clear polarity.
     pub clear: bool,
     /// Net name from an `.N` object attribute. Items of one net share the string.
@@ -547,6 +549,7 @@ impl Plotter {
             shape,
             width,
             filled,
+            region: false,
             clear: self.clear,
             net: self.net.clone(),
         };
@@ -881,6 +884,7 @@ impl Plotter {
                         shape: drawn.translated(center),
                         width: radius.saturating_mul(2),
                         filled: false,
+                        region: false,
                         clear: self.clear,
                         net: self.net.clone(),
                     };
@@ -990,6 +994,7 @@ impl Plotter {
                 shape: Shape::Polygon(polygon),
                 width: 0,
                 filled: true,
+                region: false,
                 clear: self.clear,
                 net: self.net.clone(),
             }) {
@@ -1068,7 +1073,17 @@ impl Plotter {
             contours.push(c);
         }
         for c in contours {
-            self.push(Shape::Polygon(Polygon::simple(c)), 0, true);
+            let item = Item {
+                shape: Shape::Polygon(Polygon::simple(c)),
+                width: 0,
+                filled: true,
+                region: true,
+                clear: self.clear,
+                net: self.net.clone(),
+            };
+            if !self.push_item(item) {
+                break;
+            }
         }
     }
 
@@ -1116,6 +1131,7 @@ impl Plotter {
                 shape,
                 width: 0,
                 filled: true,
+                region: false,
                 // Only dark pieces remain once exposure is resolved.
                 clear: self.clear ^ !dark,
                 net: self.net.clone(),
@@ -1435,9 +1451,9 @@ mod guard_tests {
         assert_eq!(
             got,
             vec![
-                0x5a20_855f_3c31_b819,
-                0x4f0d_6b33_03f4_0ecf,
-                0x3f3f_ddb6_f418_b544
+                0xbe3f_2fc9_336f_ee74,
+                0x663c_ce6a_d880_d3e6,
+                0x2df9_2cac_b255_c1b0
             ],
             "{got:#x?}"
         );

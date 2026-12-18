@@ -1877,11 +1877,12 @@ mod behaviour_tests {
     /// budget the draws show the aperture at their ends, with one limit warning.
     #[test]
     fn the_sweep_budget_bounds_the_whole_image() {
+        use std::fmt::Write;
         let mut star = String::from("%FSLAX46Y46*%%MOMM*%%AMSTAR*4,1,400");
         for k in 0..=400 {
             let a = std::f64::consts::TAU * f64::from(k % 400) / 400.0;
             let r = if k % 2 == 0 { 1.0 } else { 0.6 };
-            star.push_str(&format!(",{:.4},{:.4}", r * a.cos(), r * a.sin()));
+            write!(star, ",{:.4},{:.4}", r * a.cos(), r * a.sin()).unwrap();
         }
         star.push_str(",0*%%ADD10STAR*%D10*G75*");
         for _ in 0..10 {
@@ -1898,7 +1899,7 @@ mod behaviour_tests {
             .collect();
         assert_eq!(limit.len(), 1, "{:?}", img.warnings);
         assert_eq!(limit[0].count, 10);
-        assert!(!img.items.is_empty());
+        assert!(!img.items.is_empty(), "{:?}", img.warnings);
         // The star at the start (and end) point of the circles.
         assert!(covered(&img, Point::from_mm(50.9, 0.0)));
         assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");

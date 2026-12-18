@@ -234,3 +234,54 @@ fn altium_drills_and_legacy_extensions_join_the_board() {
     assert!(!docs.iter().any(|d| d.ends_with("notes.txt")));
     assert_eq!(docs.len(), 8);
 }
+
+/// GB2 (round 3): KiCad's blind and buried drill files (`-front-in1`, `-in1-in2`,
+/// `-in2-back`) and their maps belong to the board of the job that lists only the Gerbers.
+#[test]
+fn job_attaches_layer_pair_drill_files() {
+    let paths = names(&[
+        "out/board-job.gbrjob",
+        "out/board-F_Cu.gbr",
+        "out/board-B_Cu.gbr",
+        "out/board-In1_Cu.gbr",
+        "out/board-In2_Cu.gbr",
+        "out/board-Edge_Cuts.gbr",
+        "out/board-PTH.drl",
+        "out/board-NPTH.drl",
+        "out/board-front-in1.drl",
+        "out/board-in1-in2.drl",
+        "out/board-in2-back.drl",
+        "out/board-front-in1-drl_map.gbr",
+        "out/other-1-2.drl",
+    ]);
+    let job = br#"{"FilesAttributes":[
+      {"Path":"board-F_Cu.gbr","FileFunction":"Copper,L1,Top"},
+      {"Path":"board-In1_Cu.gbr","FileFunction":"Copper,L2,Inr"},
+      {"Path":"board-In2_Cu.gbr","FileFunction":"Copper,L3,Inr"},
+      {"Path":"board-B_Cu.gbr","FileFunction":"Copper,L4,Bot"},
+      {"Path":"board-Edge_Cuts.gbr","FileFunction":"Profile,NP"}]}"#;
+    let sets = group_files(&paths, |_| Some(Arc::new(job.to_vec())));
+    let board = sets.iter().find(|g| g.name == "board").unwrap();
+    for drill in [
+        "out/board-PTH.drl",
+        "out/board-NPTH.drl",
+        "out/board-front-in1.drl",
+        "out/board-in1-in2.drl",
+        "out/board-in2-back.drl",
+    ] {
+        assert!(
+            board.documents.iter().any(|d| d == drill),
+            "{drill}: {sets:?}"
+        );
+    }
+    assert!(
+        !board.documents.iter().any(|d| d == "out/other-1-2.drl"),
+        "{sets:?}"
+    );
+    let rest: Vec<_> = sets.iter().filter(|g| g.name != "board").collect();
+    assert_eq!(rest.len(), 1, "{sets:?}");
+    assert_eq!(
+        rest[0].documents,
+        ["out/board-front-in1-drl_map.gbr", "out/other-1-2.drl"]
+    );
+}

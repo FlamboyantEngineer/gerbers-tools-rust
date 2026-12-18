@@ -63,18 +63,59 @@ fn strip_layer_pair(name: &str) -> &str {
         .map_or(name, |(base, _)| base)
 }
 
+/// Whether `path` is a drill file or a drill map: an Excellon extension, or Gerber artwork
+/// named like KiCad's Gerber drill files (`-drl.gbr`) and drill maps (`-drl_map.gbr`).
+fn is_drill_like(path: &str) -> bool {
+    if is_drill_extension(ext(path)) {
+        return true;
+    }
+    let file = file_name(path).to_ascii_lowercase();
+    let stem = file.rsplit_once('.').map_or(file.as_str(), |(s, _)| s);
+    is_gerber_extension(ext(path))
+        && (file.contains("drl_map")
+            || file.contains("drl-map")
+            || stem.rsplit_once(SEP).is_some_and(|(_, last)| last == "drl"))
+}
+
+/// Whether `path` is a drill file: an Excellon extension, or a KiCad Gerber drill file
+/// (`<board>-PTH-drl.gbr`).
+fn is_drill_file(path: &str) -> bool {
+    is_drill_extension(ext(path))
+        || is_drill_like(path) && {
+            let file = file_name(path).to_ascii_lowercase();
+            !(file.contains("drl_map") || file.contains("drl-map"))
+        }
+}
+
+/// The board name of a file, with the layer pair of a blind or buried drill file stripped.
+/// Digits also end ordinary board names (`amp_1_2`), so [`group_name`] keeps the unstripped
+/// name where artwork has it.
 // KiCad exports both canonical layer names and newer display names.
 fn board_name(path: &str) -> &str {
     let name = board_name_of_layer(path);
-    let file = file_name(path);
-    let drill_map = is_gerber_extension(ext(path)) && {
-        let file = file.to_ascii_lowercase();
-        file.contains("drl_map") || file.contains("drl-map")
-    };
-    if is_drill_extension(ext(path)) || drill_map {
+    if is_drill_like(path) {
         strip_layer_pair(name)
     } else {
         name
+    }
+}
+
+/// The board names of artwork (not drill files or maps) by folder, lowercase.
+fn artwork_names<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<(&'a str, String)> {
+    paths
+        .filter(|p| valid_path(p) && is_gerber_extension(ext(p)) && !is_drill_like(p))
+        .map(|p| (folder(p), board_name(p).to_lowercase()))
+        .collect()
+}
+
+/// The board a file belongs to: the unstripped name of a drill file when artwork in its
+/// folder has that name, else [`board_name`].
+fn group_name<'a>(path: &'a str, artwork: &BTreeSet<(&str, String)>) -> &'a str {
+    let whole = board_name_of_layer(path);
+    if is_drill_like(path) && artwork.contains(&(folder(path), whole.to_lowercase())) {
+        whole
+    } else {
+        board_name(path)
     }
 }
 
@@ -87,6 +128,15 @@ fn board_name_of_layer(path: &str) -> &str {
     let last = last.to_ascii_lowercase();
     if is_job(path) {
         return if last == "job" { head } else { stem };
+    }
+    if last == "drl" {
+        // KiCad's Gerber drill files: `<board>-PTH-drl`, `<board>-NPTH-drl`, or a layer pair.
+        return head
+            .rsplit_once(SEP)
+            .filter(|(s, k)| {
+                !s.is_empty() && (k.eq_ignore_ascii_case("pth") || k.eq_ignore_ascii_case("npth"))
+            })
+            .map_or(head, |(s, _)| s);
     }
     if matches!(
         last.as_str(),
@@ -139,17 +189,13 @@ struct Sources<'a> {
 impl<'a> Sources<'a> {
     fn new(paths: impl Iterator<Item = &'a str> + Clone) -> Self {
         let mut sources = Self::default();
-        let artwork: BTreeSet<(&str, String)> = paths
-            .clone()
-            .filter(|p| valid_path(p) && is_gerber_extension(ext(p)))
-            .map(|p| (folder(p), board_name(p).to_lowercase()))
-            .collect();
+        let artwork = artwork_names(paths.clone());
         let is_source = |p: &str| {
             let e = ext(p);
             is_gerber_extension(e)
                 || is_drill_extension(e)
                     && (!e.eq_ignore_ascii_case("txt")
-                        || artwork.contains(&(folder(p), board_name(p).to_lowercase())))
+                        || artwork.contains(&(folder(p), group_name(p, &artwork).to_lowercase())))
         };
         for path in paths.filter(|p| valid_path(p) && is_source(p)) {
             if sources.paths.insert(path) {
@@ -266,11 +312,13 @@ fn matching_drills<'a>(
         .chain(layers.iter().copied())
         .map(|path| board_name(path).to_lowercase())
         .collect();
+    // The unstripped name first: digits also end ordinary board names (`amp_1_2-PTH.drl`).
     candidates
         .filter(|p| {
             folder(p) == folder(job)
-                && is_drill_extension(ext(p))
-                && names.contains(&board_name(p).to_lowercase())
+                && is_drill_file(p)
+                && (names.contains(&board_name_of_layer(p).to_lowercase())
+                    || names.contains(&board_name(p).to_lowercase()))
         })
         .collect()
 }
@@ -283,6 +331,7 @@ pub fn group_files(
     mut read_job: impl FnMut(&str) -> Option<Arc<Vec<u8>>>,
 ) -> Vec<GerberGroup> {
     let sources = Sources::new(paths.iter().map(String::as_str));
+    let artwork = artwork_names(sources.paths.iter().copied());
     let mut groups = Vec::new();
     let mut claimed = BTreeSet::new();
     let mut jobs = Vec::new();
@@ -327,7 +376,7 @@ pub fn group_files(
         let mut stems: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for &path in &loose {
             stems
-                .entry(board_name(path).to_lowercase())
+                .entry(group_name(path, &artwork).to_lowercase())
                 .or_default()
                 .push(path);
         }
@@ -348,7 +397,7 @@ pub fn group_files(
                     file_name(dir)
                 }
             } else {
-                board_name(files[0])
+                group_name(files[0], &artwork)
             };
             groups.push(GerberGroup {
                 path: files[0].to_owned(),

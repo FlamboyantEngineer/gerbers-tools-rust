@@ -285,3 +285,87 @@ fn job_attaches_layer_pair_drill_files() {
         ["out/board-front-in1-drl_map.gbr", "out/other-1-2.drl"]
     );
 }
+
+/// G4-3: a board name that ends in two numbers (`amp_1_2`) is not a layer pair: its drill
+/// files join the job, and without a job the folder stays one board.
+#[test]
+fn board_names_ending_in_numbers_keep_their_drills() {
+    let mut paths = names(&[
+        "out/amp_1_2-job.gbrjob",
+        "out/amp_1_2-F_Cu.gbr",
+        "out/amp_1_2-B_Cu.gbr",
+        "out/amp_1_2-F_Mask.gbr",
+        "out/amp_1_2-Edge_Cuts.gbr",
+        "out/amp_1_2-PTH.drl",
+        "out/amp_1_2-NPTH.drl",
+        "out/amp_1_2-in1-in2.drl",
+    ]);
+    let job = br#"{"FilesAttributes":[
+      {"Path":"amp_1_2-F_Cu.gbr","FileFunction":"Copper,L1,Top"},
+      {"Path":"amp_1_2-B_Cu.gbr","FileFunction":"Copper,L2,Bot"},
+      {"Path":"amp_1_2-F_Mask.gbr","FileFunction":"SolderMask,Top"},
+      {"Path":"amp_1_2-Edge_Cuts.gbr","FileFunction":"Profile"}]}"#;
+    let sets = group_files(&paths, |_| Some(Arc::new(job.to_vec())));
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    assert_eq!(sets[0].name, "amp_1_2");
+    assert_eq!(sets[0].documents.len(), 8, "{sets:?}");
+    // Without the job.
+    paths.retain(|p| !p.ends_with(".gbrjob"));
+    let sets = group_files(&paths, |_| None);
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    assert_eq!(sets[0].name, "amp_1_2");
+    assert_eq!(sets[0].documents.len(), 7, "{sets:?}");
+}
+
+/// G4-7: KiCad's Gerber X2 drill files (`<board>-PTH-drl.gbr`) join the job, and the board
+/// opened from the job has their holes.
+#[test]
+fn job_attaches_gerber_drill_files() {
+    let paths = names(&[
+        "out/board-job.gbrjob",
+        "out/board-F_Cu.gbr",
+        "out/board-Edge_Cuts.gbr",
+        "out/board-PTH-drl.gbr",
+        "out/board-NPTH-drl.gbr",
+        "out/board-PTH-drl_map.gbr",
+    ]);
+    let job = r#"{"FilesAttributes":[
+      {"Path":"board-F_Cu.gbr","FileFunction":"Copper,L1,Top"},
+      {"Path":"board-Edge_Cuts.gbr","FileFunction":"Profile,NP"}]}"#;
+    let sets = group_files(&paths, |_| Some(Arc::new(job.as_bytes().to_vec())));
+    let group = sets
+        .iter()
+        .find(|g| g.path == "out/board-job.gbrjob")
+        .unwrap();
+    assert_eq!(
+        group.documents,
+        [
+            "out/board-job.gbrjob",
+            "out/board-F_Cu.gbr",
+            "out/board-Edge_Cuts.gbr",
+            "out/board-NPTH-drl.gbr",
+            "out/board-PTH-drl.gbr",
+        ],
+        "{sets:?}"
+    );
+    let plot = "%FSLAX46Y46*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
+    let pth = "%TF.FileFunction,Plated,1,2,PTH,Drill*%%FSLAX46Y46*%%MOMM*%%ADD10C,0.8*%D10*\
+        X1000000Y1000000D03*M02*";
+    let npth = "%TF.FileFunction,NonPlated,1,2,NPTH,Drill*%%FSLAX46Y46*%%MOMM*%%ADD10C,3*%D10*\
+        X5000000Y1000000D03*M02*";
+    let sources: Vec<_> = group
+        .documents
+        .iter()
+        .map(|path| SourceFile {
+            name: path,
+            text: match path.as_str() {
+                "out/board-job.gbrjob" => job,
+                "out/board-PTH-drl.gbr" => pth,
+                "out/board-NPTH-drl.gbr" => npth,
+                _ => plot,
+            },
+        })
+        .collect();
+    let board = read_group(&sources).unwrap().board.unwrap();
+    assert_eq!(board.holes.len(), 2);
+}

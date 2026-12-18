@@ -93,10 +93,7 @@ pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) 
                         && l[1..].starts_with(|c: char| c.is_ascii_digit()))
             }));
     if is_drill {
-        let function = text
-            .split_once("TF.FileFunction,")
-            .map(|(_, rest)| rest.split(['*', '\r', '\n']).next().unwrap_or(""))
-            .or(job_function);
+        let function = file_function_in(text).or(job_function);
         let plated = function
             .and_then(plating_from_function)
             .or_else(|| plating_from_name(name));
@@ -107,14 +104,19 @@ pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) 
     }
     // A layer's own X2 attribute, including one saved as a G04 comment,
     // supersedes any file function provided by the job.
-    let function = text
-        .split_once("TF.FileFunction,")
-        .map(|(_, rest)| rest)
-        .or(job_function);
+    let function = file_function_in(text).or(job_function);
     if let Some(layer) = function.and_then(from_file_function) {
         return FileKind::Gerber(Some(layer));
     }
     FileKind::Gerber(from_name(&lower_name))
+}
+
+/// The value of the first `TF.FileFunction` attribute written in `text` (as `%TF…*%` or as a
+/// `#@!` comment), up to its end. Identification needs it before the file is parsed; readers
+/// use their parsed attributes.
+pub(crate) fn file_function_in(text: &str) -> Option<&str> {
+    let (_, rest) = text.split_once("TF.FileFunction,")?;
+    rest.split(['*', '\r', '\n']).next()
 }
 
 /// Plating from a `FileFunction` (or `AperFunction`) value such as `Plated,1,2,PTH`:

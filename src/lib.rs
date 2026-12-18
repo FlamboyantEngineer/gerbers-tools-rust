@@ -85,11 +85,23 @@ struct Artwork<'a> {
 }
 
 /// One drill file, Excellon or Gerber.
-struct Drills {
+struct Drills<'a> {
     holes: Vec<excellon::Drilled>,
     layers: Option<(u8, u8)>,
     /// From a Gerber drill file: dropped where an Excellon file has the same hole.
     from_gerber: bool,
+    /// An Excellon file that declares no number format: what is needed to read it again with
+    /// another one.
+    guessed: Option<Guessed<'a>>,
+}
+
+/// An Excellon file read with an assumed number format.
+struct Guessed<'a> {
+    file: SourceFile<'a>,
+    job_function: Option<&'a str>,
+    format: excellon::Format,
+    /// Where its diagnostics are in `Design::diagnostics`.
+    diagnostics: std::ops::Range<usize>,
 }
 
 fn read_layers<'a>(
@@ -113,13 +125,21 @@ fn read_layers<'a>(
         let job_function = job.and_then(|j| j.function.as_deref());
         match layers::identify_with(f.name, f.text, job_function) {
             FileKind::Drill { .. } => {
-                let d = excellon::read_named(f.name, f.text.as_bytes(), job_function);
+                let (d, format) =
+                    excellon::read_with_format(f.name, f.text.as_bytes(), job_function, None);
+                let first = design.diagnostics.len();
                 report(&mut design, f.name, &d.warnings);
                 drill_files.push((order, f.name));
                 drills.push(Drills {
                     holes: d.holes,
                     layers: d.layers,
                     from_gerber: false,
+                    guessed: format.map(|format| Guessed {
+                        file: f,
+                        job_function,
+                        format,
+                        diagnostics: first..design.diagnostics.len(),
+                    }),
                 });
             }
             FileKind::Gerber(_) => {
@@ -220,6 +240,7 @@ fn read_layers<'a>(
                     .as_deref()
                     .and_then(layers::layer_pair_from_function),
                 from_gerber: true,
+                guessed: None,
             });
             rest
         } else {
@@ -241,6 +262,7 @@ fn read_layers<'a>(
                 component: None,
                 net,
                 clear: it.clear,
+                keepout: None,
             });
         }
     }
@@ -265,10 +287,143 @@ fn read_layers<'a>(
     board.copper_layer_count = artwork_count
         .max(specs.layer_count.unwrap_or(0))
         .max(drill_count);
+    refit_guessed_formats(&board, &mut drills, &mut design);
     add_holes(&mut board, &drills);
     assemble_outline(&mut board, &mut design);
     design.board = Some(board);
     design
+}
+
+/// The area the artwork covers: the board outline layer when there is one, else every
+/// non-drill layer. Empty without artwork.
+fn artwork_bbox(board: &Board) -> BBox {
+    let mut outline = BBox::default();
+    let mut all = BBox::default();
+    for g in &board.graphics {
+        if g.layer == Layer::Drill {
+            continue;
+        }
+        let b = g.shape.bbox();
+        if g.layer == Layer::BoardOutline {
+            outline.union(&b);
+        }
+        all.union(&b);
+    }
+    if outline.is_empty() { all } else { outline }
+}
+
+/// The bounding box of the holes of a drill file.
+fn holes_bbox(holes: &[excellon::Drilled]) -> BBox {
+    let mut b = BBox::default();
+    for h in holes {
+        b.include(h.start);
+        b.include(h.end);
+    }
+    b
+}
+
+/// Whether `inner` lies within `outer` grown by 5 % of its larger side (at least 1 mm).
+fn fits_within(inner: &BBox, outer: &BBox) -> bool {
+    let margin = (outer.width().max(outer.height()) / 20).max(1_000_000);
+    inner.min.x >= outer.min.x - margin
+        && inner.min.y >= outer.min.y - margin
+        && inner.max.x <= outer.max.x + margin
+        && inner.max.y <= outer.max.y + margin
+}
+
+/// How much two boxes overlap: the area they share over the area they cover together.
+fn overlap(a: &BBox, b: &BBox) -> f64 {
+    let w = (a.max.x.min(b.max.x) - a.min.x.max(b.min.x)).max(0) as f64;
+    let h = (a.max.y.min(b.max.y) - a.min.y.max(b.min.y)).max(0) as f64;
+    let shared = w * h;
+    let area = |b: &BBox| b.width() as f64 * b.height() as f64;
+    let total = area(a) + area(b) - shared;
+    if total > 0.0 { shared / total } else { 0.0 }
+}
+
+/// Excellon files that declare no number format were read with the generator's default.
+/// When their holes fall outside the artwork, they are read again with the decimal point
+/// moved by one or two places, and the reading whose holes fit the artwork best is kept, with
+/// a note. Files that declare their format are never changed.
+fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut Design) {
+    let art = artwork_bbox(board);
+    if art.is_empty() {
+        return;
+    }
+    // Later files' diagnostics move when an earlier file's are replaced.
+    let mut shift: isize = 0;
+    for d in drills.iter_mut() {
+        let Some(g) = d.guessed.take() else {
+            continue;
+        };
+        let range = g.diagnostics.start.saturating_add_signed(shift)
+            ..g.diagnostics.end.saturating_add_signed(shift);
+        let holes = holes_bbox(&d.holes);
+        if d.holes.is_empty() || fits_within(&holes, &art) {
+            continue;
+        }
+        let f = g.format;
+        let mut best: Option<(f64, excellon::DrillFile, excellon::Format)> = None;
+        // Smaller moves first: they win ties (a single hole has no area to compare).
+        for k in [-1_isize, 1, -2, 2] {
+            let (Some(int_digits), Some(dec_digits)) = (
+                f.int_digits.checked_add_signed(k),
+                f.dec_digits.checked_add_signed(-k),
+            ) else {
+                continue;
+            };
+            if int_digits == 0 || int_digits + dec_digits > 9 {
+                continue;
+            }
+            let format = excellon::Format {
+                int_digits,
+                dec_digits,
+                ..f
+            };
+            let (read, _) = excellon::read_with_format(
+                g.file.name,
+                g.file.text.as_bytes(),
+                g.job_function,
+                Some(format),
+            );
+            let b = holes_bbox(&read.holes);
+            if !fits_within(&b, &art) {
+                continue;
+            }
+            let score = overlap(&b, &art);
+            if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                best = Some((score, read, format));
+            }
+        }
+        let mut replacement = Vec::new();
+        let note = if let Some((_, read, format)) = best {
+            d.holes = read.holes;
+            d.layers = read.layers;
+            report_into(&mut replacement, g.file.name, &read.warnings);
+            Diagnostic::info(
+                "gerber.drill.format-from-artwork",
+                format!(
+                    "{}: coordinate format not declared; as {f} the holes fall outside the \
+                     artwork, so they are read as {format}, which fits it",
+                    g.file.name
+                ),
+            )
+        } else {
+            replacement.extend(design.diagnostics[range.clone()].iter().cloned());
+            Diagnostic::warning(
+                "gerber.drill.outside-artwork",
+                format!(
+                    "{}: coordinate format not declared; the holes fall outside the artwork \
+                     as {f} and with the decimal point moved by one or two places",
+                    g.file.name
+                ),
+            )
+        };
+        replacement.push(note);
+        let added = replacement.len() as isize - range.len() as isize;
+        design.diagnostics.splice(range, replacement);
+        shift += added;
+    }
 }
 
 /// Lists a layer once, under the name of the first file that draws it.
@@ -398,9 +553,9 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
                     diameter: h.diameter,
                     slot_length: (length > 0.0).then(|| length.round() as i64 + h.diameter),
                     plated: h.plated.unwrap_or(true),
+                    slot_rotation: dy.atan2(dx).to_degrees(),
                     ..Drill::default()
                 },
-                rotation: dy.atan2(dx).to_degrees(),
                 span,
             });
         }
@@ -481,8 +636,12 @@ fn assemble_outline(board: &mut Board, design: &mut Design) {
 
 /// Turns one file's warnings into diagnostics, one per kind, naming the file.
 fn report(design: &mut Design, file: &str, warnings: &[Warning]) {
+    report_into(&mut design.diagnostics, file, warnings);
+}
+
+fn report_into(diagnostics: &mut Vec<Diagnostic>, file: &str, warnings: &[Warning]) {
     for w in warnings {
-        design.diagnostics.push(Diagnostic {
+        diagnostics.push(Diagnostic {
             severity: w.severity,
             code: w.code.to_owned(),
             message: format!("{file}: {}", w.text()),
@@ -568,6 +727,85 @@ mod set_tests {
     const GAP: &str = "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Profile,NP*%\n%ADD10C,0.1*%\nD10*\nG75*\n\
         X0Y0D02*\nX50000000Y0D01*\nX50000000Y30000000D01*\nX0Y30000000D01*\nX0Y50000D01*\n\
         X12000000Y10000000D02*\nG03X12000000Y10000000I-2000000J0D01*\nM02*\n";
+
+    /// GB13 (R16): an Excellon file without a declared format whose holes fall outside the
+    /// artwork is read again with the decimal point moved, and the reading that fits is kept.
+    #[test]
+    fn undeclared_drill_formats_are_fitted_to_the_artwork() {
+        let profile = "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Profile,NP*%\n%ADD10C,0.1*%\nD10*\n\
+            X0Y0D02*\nX50000000Y0D01*\nX50000000Y30000000D01*\nX0Y30000000D01*\nX0Y0D01*\nM02*\n";
+        let holes = |d: &Design| -> Vec<Point> {
+            d.board
+                .as_ref()
+                .unwrap()
+                .holes
+                .iter()
+                .map(|h| h.position)
+                .collect()
+        };
+        let codes =
+            |d: &Design| -> Vec<String> { d.diagnostics.iter().map(|g| g.code.clone()).collect() };
+        // Written with four decimals; the default 3:3 puts the holes 10 times too far.
+        let drill = "M48\nMETRIC\nT1C1.0\n%\nT1\nX100000Y100000\nX400000Y200000\nM30\n";
+        let d = set(&[("b-Edge_Cuts.gbr", profile), ("b.drl", drill)]);
+        assert_eq!(
+            holes(&d),
+            [Point::from_mm(10.0, 10.0), Point::from_mm(40.0, 20.0)]
+        );
+        assert_eq!(codes(&d), ["gerber.drill.format-from-artwork"]);
+        assert_eq!(d.diagnostics[0].severity, ecad_model::Severity::Info);
+        assert!(
+            d.diagnostics[0].message.contains("METRIC 2:4"),
+            "{:?}",
+            d.diagnostics
+        );
+        // Alone, the same file keeps the default and says so.
+        let d = set(&[("b.drl", drill)]);
+        assert_eq!(holes(&d)[0], Point::from_mm(100.0, 100.0));
+        assert_eq!(codes(&d), ["gerber.drill.undeclared-format"]);
+        // A declared format is never changed.
+        let declared =
+            "M48\nMETRIC,TZ,000.000\nT1C1.0\n%\nT1\nX100000Y100000\nX400000Y200000\nM30\n";
+        let d = set(&[("b-Edge_Cuts.gbr", profile), ("b.drl", declared)]);
+        assert_eq!(holes(&d)[1], Point::from_mm(400.0, 200.0));
+        assert!(codes(&d).is_empty(), "{:?}", d.diagnostics);
+        // Holes that fit keep the default.
+        let fits = "M48\nMETRIC\nT1C1.0\n%\nT1\nX10000Y10000\nM30\n";
+        let d = set(&[("b-Edge_Cuts.gbr", profile), ("b.drl", fits)]);
+        assert_eq!(holes(&d), [Point::from_mm(10.0, 10.0)]);
+        assert_eq!(codes(&d), ["gerber.drill.undeclared-format"]);
+        // No reading fits: the default stays, with a warning after the note.
+        let off = "M48\nMETRIC\nT1C1.0\n%\nT1\nX100000Y-900000\nM30\n";
+        let d = set(&[("b.drl", off), ("b-Edge_Cuts.gbr", profile)]);
+        assert_eq!(holes(&d), [Point::from_mm(100.0, -900.0)]);
+        assert_eq!(
+            codes(&d),
+            [
+                "gerber.drill.undeclared-format",
+                "gerber.drill.outside-artwork"
+            ]
+        );
+    }
+
+    /// DR18 (R10): a profile drawn with a zero-size aperture still gives the outline, and its
+    /// drawings are stored not stroked, so `Stroke.width == 0` keeps meaning hairline.
+    #[test]
+    fn zero_size_draws_are_stored_not_stroked() {
+        let profile = "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Profile,NP*%\n%ADD10C,0*%\nD10*\n\
+            X0Y0D02*\nX50000000Y0D01*\nX50000000Y30000000D01*\nX0Y30000000D01*\nX0Y0D01*\nM02*\n";
+        let d = set(&[("z-Edge_Cuts.gbr", profile)]);
+        let b = d.board.as_ref().unwrap();
+        assert_eq!(b.graphics.len(), 4);
+        assert!(b.graphics.iter().all(|g| g.stroke.is_none() && !g.filled));
+        assert_eq!(b.outlines.len(), 1);
+        assert!(
+            d.diagnostics
+                .iter()
+                .any(|g| g.code == "gerber.gerber.zero-size-draw"),
+            "{:?}",
+            d.diagnostics
+        );
+    }
 
     #[test]
     fn an_open_outline_is_not_replaced_by_another_closed_shape() {
@@ -882,7 +1120,7 @@ mod golden {
             each.push(format!("{name} {:#018x}", fnv(0xcbf2_9ce4_8422_2325, &one)));
         }
         assert_eq!(
-            all, 0xc1a2_d963_0977_acd8,
+            all, 0x76ed_58d6_d59d_946b,
             "models changed, hash is now {all:#018x}: {each:#?}"
         );
     }

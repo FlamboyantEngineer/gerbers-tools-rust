@@ -8,13 +8,16 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
   multi quadrant mode, polarity (clear shapes stay as clear graphics; exposure off inside a
   macro is resolved within the aperture), mirroring, rotation and scaling of apertures, X2 file
   and object attributes (layer function, net names, file polarity), also written as
-  `G04 #@!` comments.
+  `G04 #@!` comments. A draw with a macro or block aperture (deprecated) shows the area the
+  aperture sweeps, with a note. A draw with a zero-size aperture carries no image: its path is stored
+  not stroked (negative `Stroke.width`), never as a hairline.
 - Input is read as bytes: a byte order mark is skipped and nothing outside ASCII can make the
   reader fail. Expansion is bounded (step and repeat, nested blocks, macro expressions), with a
   diagnostic when a limit is hit. Diagnostics use `gerber.<gerber|drill|layers|group>.<name>`
   codes, one per kind with a count.
 - Excellon drill files: units and zero suppression (with the generator's default and a note
-  when undeclared), tool tables, plating per tool, repeat codes, slots (`G85`), routed lines and
+  when undeclared; when such a file's holes fall outside the artwork, the decimal point is
+  moved by one or two places to the reading that fits, with a note), tool tables, plating per tool, repeat codes, slots (`G85`), routed lines and
   arcs, and the layer pair of blind and buried drill files. Gerber X2 drill files also become
   holes.
 - Layer identification from X2 `FileFunction`, then KiCad, Protel/Altium and Eagle file names.

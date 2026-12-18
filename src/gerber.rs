@@ -14,9 +14,11 @@ use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
 pub const MAX_ITEMS: usize = 2_000_000;
 /// Deepest nesting of aperture blocks (`%AB`).
 pub const MAX_BLOCK_DEPTH: usize = 32;
-/// Most aperture edges one image may sweep along draws with macro or block apertures. Past it,
-/// such a draw only shows the aperture at its vertices, with a warning.
-pub const MAX_SWEEP_EDGES: usize = 2_000_000;
+/// Most aperture edges one image may sweep along draws with macro or block apertures, counting
+/// the copies of each piece at the points of the flattened path as well as the swept edges.
+/// Past it, the rest of the image's such draws only show the aperture at their two ends, with
+/// one warning.
+pub const MAX_SWEEP_EDGES: usize = 200_000;
 /// Largest aperture scale (`%LS`) accepted; larger factors are clamped, so that scaled
 /// apertures stay far inside the coordinate range.
 const MAX_APERTURE_SCALE: f64 = 1_000.0;
@@ -117,6 +119,8 @@ struct Plotter {
     /// Deprecated `%SF` scale factors (A, B) and `%OF` offset.
     image_scale: (f64, f64),
     image_offset: Point,
+    /// Aperture edges the image may still sweep (see [`MAX_SWEEP_EDGES`]).
+    sweep_budget: usize,
     warnings: Warnings,
     out: Image,
 }
@@ -166,6 +170,7 @@ fn read_limited(bytes: &[u8], max_items: usize) -> Image {
         last_op: 1,
         image_scale: (1.0, 1.0),
         image_offset: Point::ZERO,
+        sweep_budget: MAX_SWEEP_EDGES,
         warnings: Warnings::default(),
         out: Image::default(),
     };
@@ -866,7 +871,6 @@ impl Plotter {
         );
         let xy = |p: Point| [p.x as f64, p.y as f64];
         let mut subject: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
-        let mut budget = MAX_SWEEP_EDGES;
         for (piece, _) in pieces.iter() {
             // Rings of the transformed piece at the origin: the outline counter-clockwise,
             // holes clockwise, so that each copy winds exactly once over its own area.
@@ -905,16 +909,31 @@ impl Plotter {
             if rings.first().is_none_or(|r| signed_area(r) <= 0.0) {
                 continue;
             }
-            if let [ring] = rings.as_slice()
-                && is_convex(ring)
-            {
-                // A convex piece sweeps the convex hull of its two end copies per segment.
-                let edges = 2 * ring.len() * (path.len() - 1);
-                if edges > budget {
-                    self.sweep_limit();
-                    continue;
+            let ring_points: usize = rings.iter().map(Vec::len).sum();
+            let convex = matches!(rings.as_slice(), [ring] if is_convex(ring));
+            // A convex piece sweeps the convex hull of its two end copies per segment; another
+            // piece needs a copy at every path point and a quad per edge and segment.
+            let cost = if convex {
+                2 * ring_points * (path.len() - 1)
+            } else {
+                ring_points * (2 * path.len() - 1)
+            };
+            if cost > self.sweep_budget {
+                // Out of budget: the aperture at the two ends of the draw only.
+                self.sweep_budget = 0;
+                self.sweep_limit();
+                for p in [path[0], path[path.len() - 1]] {
+                    subject.push(
+                        rings
+                            .iter()
+                            .map(|r| r.iter().map(|&q| xy(q + p)).collect())
+                            .collect(),
+                    );
                 }
-                budget -= edges;
+                continue;
+            }
+            self.sweep_budget -= cost;
+            if let ([ring], true) = (rings.as_slice(), convex) {
                 for seg in path.windows(2) {
                     let mut pts: Vec<Point> = ring
                         .iter()
@@ -934,12 +953,6 @@ impl Plotter {
                         .collect(),
                 );
             }
-            let edges: usize = rings.iter().map(Vec::len).sum::<usize>() * (path.len() - 1);
-            if edges > budget {
-                self.sweep_limit();
-                continue;
-            }
-            budget -= edges;
             for seg in path.windows(2) {
                 let (p, q) = (seg[0], seg[1]);
                 for r in &rings {
@@ -989,7 +1002,7 @@ impl Plotter {
         self.warnings.warn(
             "gerber.gerber.limit",
             format!(
-                "draws with macro or block apertures sweep more than {MAX_SWEEP_EDGES} edges; the rest only show the aperture at their vertices"
+                "draws with macro or block apertures sweep more than {MAX_SWEEP_EDGES} edges; the rest only show the aperture at their ends"
             ),
         );
     }
@@ -1857,5 +1870,45 @@ mod behaviour_tests {
         assert!(covered(&img, Point::from_mm(0.1, 1.5)));
         assert!(covered(&img, Point::from_mm(2.15, 0.0)));
         assert!(!covered(&img, Point::from_mm(2.25, 0.0)));
+    }
+
+    /// GB1 (round 3): the sweep budget holds for the whole image and counts the copies of a
+    /// non-convex piece, so many large draws with a many-pointed star stay cheap; past the
+    /// budget the draws show the aperture at their ends, with one limit warning.
+    #[test]
+    fn the_sweep_budget_bounds_the_whole_image() {
+        let mut star = String::from("%FSLAX46Y46*%%MOMM*%%AMSTAR*4,1,400");
+        for k in 0..=400 {
+            let a = std::f64::consts::TAU * f64::from(k % 400) / 400.0;
+            let r = if k % 2 == 0 { 1.0 } else { 0.6 };
+            star.push_str(&format!(",{:.4},{:.4}", r * a.cos(), r * a.sin()));
+        }
+        star.push_str(",0*%%ADD10STAR*%D10*G75*");
+        for _ in 0..10 {
+            star.push_str("X50000000Y0D02*G03X50000000Y0I-50000000J0D01*");
+        }
+        star.push_str("M02*");
+        let start = std::time::Instant::now();
+        let img = read(&star);
+        let elapsed = start.elapsed();
+        let limit: Vec<_> = img
+            .warnings
+            .iter()
+            .filter(|w| w.code == "gerber.gerber.limit")
+            .collect();
+        assert_eq!(limit.len(), 1, "{:?}", img.warnings);
+        assert_eq!(limit[0].count, 10);
+        assert!(!img.items.is_empty());
+        // The star at the start (and end) point of the circles.
+        assert!(covered(&img, Point::from_mm(50.9, 0.0)));
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        // A small draw still sweeps in full.
+        let img = read(
+            "%FSLAX46Y46*%%MOMM*%%AMSQ*21,1,1,1,0,0,0*%%ADD10SQ*%D10*\
+             X0Y0D02*X10000000Y0D01*M02*",
+        );
+        assert!(covered(&img, Point::from_mm(5.0, 0.45)));
+        assert_eq!(img.warnings.len(), 1, "{:?}", img.warnings);
+        assert_eq!(img.warnings[0].code, "gerber.gerber.aperture-draw");
     }
 }

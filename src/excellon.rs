@@ -10,7 +10,7 @@ use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
 /// Most holes and slot segments one drill file may produce. More is reported once and dropped.
 pub const MAX_HOLES: usize = 1_000_000;
 /// Largest deviation of the straight slots that stand for a routed arc from the true arc.
-const ARC_TOLERANCE: f64 = 10_000.0;
+pub(crate) const ARC_TOLERANCE: f64 = 10_000.0;
 
 /// A drilled hole or slot.
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +116,14 @@ enum Generator {
     Eagle,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Motion {
+    Drill,
+    Rapid,
+    Linear,
+    Arc { ccw: bool },
+}
+
 struct Reader {
     out: DrillFile,
     warnings: Warnings,
@@ -140,9 +148,7 @@ struct Reader {
     file_function: Option<String>,
     pos: Point,
     incremental: bool,
-    rout: bool,
-    /// Modal motion in rout mode: 0 rapid move, 1 linear, 2 clockwise, 3 counter-clockwise.
-    motion: u8,
+    motion: Motion,
     /// Format to use when the file declares none.
     forced: Option<Format>,
     /// The format used because the file declares none.
@@ -160,10 +166,12 @@ impl Reader {
     fn new(text: &str) -> Self {
         // Whether numbers are written with leading zeros: the only reliable hint when a file
         // does not declare its zero suppression.
-        let leading_zero_seen = text.lines().any(|l| {
-            let l = l.trim_start();
-            !l.starts_with(';')
-                && warning::words(l.as_bytes()).any(|(c, n)| {
+        let leading_zero_seen = text
+            .lines()
+            .map(|l| l.split_once(';').map_or(l, |(data, _)| data).trim())
+            .take_while(|l| !l.eq_ignore_ascii_case("M30") && !l.eq_ignore_ascii_case("M00"))
+            .any(|l| {
+                warning::words(l.as_bytes()).any(|(c, n)| {
                     let digits = n
                         .strip_prefix(b"-")
                         .or_else(|| n.strip_prefix(b"+"))
@@ -173,7 +181,7 @@ impl Reader {
                         && digits.len() > 1
                         && digits[0] == b'0'
                 })
-        });
+            });
         Self {
             out: DrillFile::default(),
             warnings: Warnings::default(),
@@ -194,8 +202,7 @@ impl Reader {
             file_function: None,
             pos: Point::ZERO,
             incremental: false,
-            rout: false,
-            motion: 0,
+            motion: Motion::Drill,
             forced: None,
             assumed: None,
             zero: Point::ZERO,
@@ -236,10 +243,6 @@ impl Reader {
             "M72" => self.set_units(false),
             "G90" => self.incremental = false,
             "G91" => self.incremental = true,
-            "G05" => {
-                self.rout = false;
-                self.motion = 0;
-            }
             "M15" | "M16" | "M17" => {}
             "M25" => {
                 self.pattern = Some((self.out.holes.len(), None));
@@ -263,7 +266,11 @@ impl Reader {
                 self.zero = self.read_xy(&upper[3..], Point::ZERO);
                 self.incremental = incremental;
             }
-            _ if upper.starts_with(['X', 'Y']) || upper.starts_with("G0") => {
+            _ if upper.starts_with(['X', 'Y'])
+                || upper.starts_with("G0")
+                || upper.starts_with("G85")
+                || matches!(self.motion, Motion::Arc { .. }) && upper.starts_with(['I', 'J']) =>
+            {
                 self.coordinates(upper);
             }
             // Operator messages (`M45`, `M47`) and canned text (`M97`, `M98`) carry text, not
@@ -314,11 +321,7 @@ impl Reader {
         };
         self.pattern_offset = shift(self.pattern_offset, step);
         for k in start..end {
-            if self.out.holes.len() >= MAX_HOLES {
-                self.warnings.warn(
-                    "gerber.drill.limit",
-                    format!("more than {MAX_HOLES} holes; the rest is dropped"),
-                );
+            if self.at_limit() {
                 return;
             }
             let h = &self.out.holes[k];
@@ -547,22 +550,35 @@ impl Reader {
         Some(self.number(v))
     }
 
-    fn push(&mut self, start: Point, end: Point) {
-        let Some(&diameter) = self.tools.get(&self.tool) else {
-            self.warnings.warn(
-                "gerber.drill.undefined-tool",
-                format!(
-                    "holes drilled with undefined tool T{} are dropped",
-                    self.tool
-                ),
-            );
-            return;
-        };
+    fn undefined_tool(&mut self, count: usize) {
+        self.warnings.warn_repeated(
+            "gerber.drill.undefined-tool",
+            format!(
+                "holes drilled with undefined tool T{} are dropped",
+                self.tool
+            ),
+            count,
+        );
+    }
+
+    /// Stop expansion as soon as the output is full, including within an arc.
+    fn at_limit(&mut self) -> bool {
         if self.out.holes.len() >= MAX_HOLES {
             self.warnings.warn(
                 "gerber.drill.limit",
                 format!("more than {MAX_HOLES} holes; the rest is dropped"),
             );
+            return true;
+        }
+        false
+    }
+
+    fn push(&mut self, start: Point, end: Point) {
+        let Some(&diameter) = self.tools.get(&self.tool) else {
+            self.undefined_tool(1);
+            return;
+        };
+        if self.at_limit() {
             return;
         }
         let plated = self
@@ -588,12 +604,20 @@ impl Reader {
             self.incremental = incremental;
             s
         };
+        // A missing tool emits no holes, so the output limit cannot stop this run.
+        // Advance each axis in one step, preserving the position for the next command.
+        if !self.tools.contains_key(&self.tool) {
+            let advance = |v: Coord, delta: Coord| {
+                let n = Coord::try_from(n).unwrap_or(Coord::MAX);
+                v.saturating_add(delta.saturating_mul(n))
+                    .clamp(-COORD_LIMIT, COORD_LIMIT)
+            };
+            self.pos = Point::new(advance(self.pos.x, step.x), advance(self.pos.y, step.y));
+            self.undefined_tool(n);
+            return;
+        }
         for _ in 0..n {
-            if self.out.holes.len() >= MAX_HOLES {
-                self.warnings.warn(
-                    "gerber.drill.limit",
-                    format!("more than {MAX_HOLES} holes; the rest is dropped"),
-                );
+            if self.at_limit() {
                 return;
             }
             self.pos = Point::new(
@@ -607,27 +631,24 @@ impl Reader {
     fn coordinates(&mut self, upper: &str) {
         // A header holds no coordinates: they end a header not closed by `%`.
         self.in_header = false;
-        let mut cmd = upper;
-        let mut motion = None;
-        for (code, m) in [("G00", 0), ("G01", 1), ("G02", 2), ("G03", 3)] {
-            if let Some(r) = cmd.strip_prefix(code) {
-                motion = Some(m);
-                cmd = r;
-                break;
-            }
-        }
-        if let Some(m) = motion {
-            self.motion = m;
-            if m == 0 {
-                self.rout = true;
-            }
-        } else if cmd.starts_with('G') {
-            // Other G codes (canned cycles) are not drawn.
-            if cmd.contains(['X', 'Y']) {
-                self.unsupported();
-            }
-            return;
-        }
+        let cmd = if upper.starts_with("G0") {
+            self.motion = match upper.get(..3) {
+                Some("G00") => Motion::Rapid,
+                Some("G01") => Motion::Linear,
+                Some("G02") => Motion::Arc { ccw: false },
+                Some("G03") => Motion::Arc { ccw: true },
+                Some("G05") => Motion::Drill,
+                _ => {
+                    if upper.contains(['X', 'Y']) {
+                        self.unsupported();
+                    }
+                    return;
+                }
+            };
+            &upper[3..]
+        } else {
+            upper
+        };
         if let Some((a, b)) = cmd.split_once("G85") {
             let start = self.read_xy(a, self.pos);
             let end = self.read_xy(b, start);
@@ -635,20 +656,29 @@ impl Reader {
             self.push(start, end);
             return;
         }
+        // A standalone mode selection has no movement. An arc with only
+        // centre offsets, however, returns to its start after a full circle.
+        if !(cmd.contains(['X', 'Y'])
+            || matches!(self.motion, Motion::Arc { .. }) && cmd.contains(['I', 'J']))
+        {
+            return;
+        }
         let from = self.pos;
         let to = self.read_xy(cmd, from);
         self.pos = to;
-        let routed = motion.is_some() || self.rout;
-        match (routed, self.motion) {
-            (false, _) => self.push(to, to),
-            (true, 0) => {}
-            (true, 1) => self.push(from, to),
-            (true, m) => self.arc(cmd, from, to, m == 3),
+        match self.motion {
+            Motion::Drill => self.push(to, to),
+            Motion::Rapid => {}
+            Motion::Linear => self.push(from, to),
+            Motion::Arc { ccw } => self.arc(cmd, from, to, ccw),
         }
     }
 
     /// A routed arc, as a chain of straight slots no further than [`ARC_TOLERANCE`] from it.
     fn arc(&mut self, cmd: &str, from: Point, to: Point, ccw: bool) {
+        if self.at_limit() {
+            return;
+        }
         let center = if let Some(r) = self.value(cmd, b'A') {
             center_from_radius(from, to, r.abs() as f64, ccw)
         } else {
@@ -673,14 +703,16 @@ impl Reader {
         if from != to && (sweep.abs() - tau).abs() < 1e-12 {
             sweep = 0.0;
         }
-        let step = if radius > ARC_TOLERANCE {
-            2.0 * (1.0 - ARC_TOLERANCE / radius).acos()
-        } else {
-            sweep.abs().max(1e-9)
-        };
-        let n = ((sweep.abs() / step).ceil() as usize).clamp(1, 256);
+        let n = ecad_model::geometry::arc_steps(radius, sweep.to_degrees(), ARC_TOLERANCE);
+        if !self.tools.contains_key(&self.tool) {
+            self.undefined_tool(n);
+            return;
+        }
         let mut prev = from;
         for k in 1..=n {
+            if self.at_limit() {
+                return;
+            }
             let p = if k == n {
                 to
             } else {
@@ -790,9 +822,63 @@ mod review_tests {
         assert_eq!(d.holes[43].start, Point::new(50_000_000, 20_000_000));
         assert_eq!(d.holes[43].diameter, 800_000);
         // Absurd repeat counts are capped.
-        let d = read("M48\nMETRIC,TZ\nT01C0.5\n%\nT01\nX0Y0\nR4000000000X1\nM30\n");
+        let d = read(
+            "M48\nMETRIC,TZ\nT01C0.5\n%\nT01\nX0Y0\nR4000000000X1\nG03I1000000\nJ1000000\nM30\n",
+        );
         assert_eq!(d.holes.len(), MAX_HOLES);
         assert_eq!(codes(&d), ["gerber.drill.limit"]);
+        // Once for the repeat and once per skipped arc, not per segment.
+        assert_eq!(d.warnings[0].count, 3);
+    }
+
+    #[test]
+    fn undefined_tool_repeats_skip_the_run_but_advance_the_position() {
+        let d =
+            read("METRIC,TZ\nT1C0.5\nT2\nX1.0Y1.0\nR4000000000X-10000.0Y1.0\nT1\nG91\nX1.0\nM30\n");
+        assert_eq!(codes(&d), ["gerber.drill.undefined-tool"]);
+        assert_eq!(d.warnings[0].count, 4_000_000_001);
+        assert_eq!(d.holes.len(), 1);
+        assert_eq!(
+            d.holes[0].start,
+            Point::new(-COORD_LIMIT + 1_000_000, COORD_LIMIT)
+        );
+
+        let d = read(&format!("METRIC,TZ\nT2\nX0Y0\nR{}X1\nM30\n", usize::MAX));
+        assert_eq!(d.warnings[0].count, usize::MAX);
+    }
+
+    #[test]
+    fn zero_detection_ignores_inline_comments_and_trailing_programs() {
+        let d = read("METRIC\nT1C0.5\nX125Y5 ; moved from X0125\nM30\nX0125Y005\n");
+        assert_eq!(d.holes.len(), 1);
+        assert_eq!(d.holes[0].start, Point::new(125_000, 5_000));
+    }
+
+    #[test]
+    fn route_modes_are_modal_and_a_slot_can_start_at_the_current_position() {
+        let d = read("METRIC\nT1C0.5\nG01\nX1.0\nY2.0\nG03\nG05X3.0\nG85Y4.0\nM30\n");
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+        let spans: Vec<_> = d.holes.iter().map(|h| (h.start, h.end)).collect();
+        let p = Point::from_mm;
+        assert_eq!(
+            spans,
+            [
+                (Point::ZERO, p(1.0, 0.0)),
+                (p(1.0, 0.0), p(1.0, 2.0)),
+                (p(3.0, 2.0), p(3.0, 2.0)),
+                (p(3.0, 2.0), p(3.0, 4.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn small_routed_circles_keep_their_shape() {
+        for route in ["G03I0.01", "G03\nI0.01", "G02\nJ-0.01"] {
+            let d = read(&format!("METRIC\nT1C0.1\nG00X1.0Y1.0\n{route}\nM30\n"));
+            assert_eq!(d.holes.len(), 4, "{route}");
+            assert_eq!(d.holes[3].end, Point::from_mm(1.0, 1.0));
+            assert!(d.holes.iter().all(|h| h.start != h.end));
+        }
     }
 
     /// G4-9: numbers written with a sign still show their leading zeros.

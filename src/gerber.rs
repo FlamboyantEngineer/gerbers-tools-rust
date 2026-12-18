@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, Shape};
+use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, Shape, signed_area};
+use ecad_model::outline;
 
 use crate::aperture::{self, Aperture, Exposed, Hole, Macro, Piece};
 use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
@@ -13,13 +14,27 @@ use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
 pub const MAX_ITEMS: usize = 2_000_000;
 /// Deepest nesting of aperture blocks (`%AB`).
 pub const MAX_BLOCK_DEPTH: usize = 32;
+/// Most aperture edges one image may sweep along draws with macro or block apertures. Past it,
+/// such a draw only shows the aperture at its vertices, with a warning.
+pub const MAX_SWEEP_EDGES: usize = 2_000_000;
+/// Largest aperture scale (`%LS`) accepted; larger factors are clamped, so that scaled
+/// apertures stay far inside the coordinate range.
+const MAX_APERTURE_SCALE: f64 = 1_000.0;
+/// Chord error, in nanometres, of the curves of a draw with a macro or block aperture.
+const SWEEP_TOLERANCE: f64 = 1_000.0;
+
+/// [`Item::width`] of a draw that carries no image: a draw with a zero-size aperture. It maps
+/// to a not-stroked `Stroke` (negative width) in the model, never to a hairline.
+pub const NOT_STROKED: Coord = -1;
 
 /// A plotted object, in nanometres, Y-up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     /// Geometry.
     pub shape: Shape,
-    /// Stroke width for draws; zero for filled shapes.
+    /// Stroke width for draws; zero for filled shapes; [`NOT_STROKED`] for a draw with a
+    /// zero-size aperture, which carries no image (the path is kept for its attributes and for
+    /// the board profile).
     pub width: Coord,
     /// Whether the shape is filled (flashes and regions).
     pub filled: bool,
@@ -264,7 +279,16 @@ impl Plotter {
                 self.mirror_y = rest.contains('Y');
             }
             "LR" => self.rotation = finite(rest).unwrap_or(0.0),
-            "LS" => self.scale = finite(rest).unwrap_or(1.0),
+            "LS" => {
+                let scale = finite(rest).unwrap_or(1.0);
+                if scale.abs() > MAX_APERTURE_SCALE {
+                    self.warnings.warn(
+                        "gerber.gerber.coordinate-range",
+                        format!("aperture scale beyond {MAX_APERTURE_SCALE} is clamped"),
+                    );
+                }
+                self.scale = scale.clamp(-MAX_APERTURE_SCALE, MAX_APERTURE_SCALE);
+            }
             "SR" => self.step_repeat(rest),
             "AB" => self.aperture_block(rest),
             "TF" => {
@@ -691,6 +715,61 @@ impl Plotter {
         let Some(ap) = self.selected_aperture() else {
             return;
         };
+        if ap.draw_width() == 0 && !matches!(ap, Aperture::Macro(_) | Aperture::Block(_)) {
+            // A zero-size aperture draws nothing: keep the path, not stroked.
+            self.warnings.info(
+                "gerber.gerber.zero-size-draw",
+                "draws with a zero-size aperture carry no image; kept as paths that are not stroked",
+            );
+            let shape = match arc {
+                None if from == to => return,
+                None => Shape::Line {
+                    start: from,
+                    end: to,
+                },
+                Some(center) => {
+                    Shape::arc_from_points(center, from, to, self.interp == Interp::Ccw)
+                }
+            };
+            self.push(shape, NOT_STROKED, false);
+            return;
+        }
+        if matches!(ap, Aperture::Macro(_) | Aperture::Block(_)) {
+            match arc {
+                // A zero-length draw leaves the aperture's own image.
+                None if from == to => self.flash(to),
+                None => self.sweep(
+                    &Shape::Line {
+                        start: from,
+                        end: to,
+                    },
+                    &[from, to],
+                ),
+                Some(center) => {
+                    let ccw = self.interp == Interp::Ccw;
+                    let shape = Shape::arc_from_points(center, from, to, ccw);
+                    let mut path = match shape {
+                        Shape::Arc {
+                            center,
+                            radius,
+                            start_angle,
+                            sweep,
+                        } => {
+                            outline::arc_points(center, radius, start_angle, sweep, SWEEP_TOLERANCE)
+                        }
+                        _ => vec![from, to],
+                    };
+                    if let Some(first) = path.first_mut() {
+                        *first = from;
+                    }
+                    if let Some(last) = path.last_mut() {
+                        *last = to;
+                    }
+                    self.sweep(&shape, &path);
+                }
+            }
+            return;
+        }
         let width = to_coord(ap.draw_width() as f64 * self.scale);
         match arc {
             None if from == to => {
@@ -743,6 +822,176 @@ impl Plotter {
                 self.push(shape, width, false);
             }
         }
+    }
+
+    /// The dark pieces of aperture `d` once its exposure is resolved, worked out at first use.
+    /// A block's pieces are the areas of its objects, each dark or clear as the block drew it.
+    fn resolved_pieces(&mut self, d: i32) -> Option<Rc<[Exposed]>> {
+        if let Some(p) = self.flashes.get(&d) {
+            return Some(Rc::clone(p));
+        }
+        let pieces = match self.apertures.get(&d)? {
+            Aperture::Block(b) => self.blocks[*b]
+                .iter()
+                .filter_map(|it| item_piece(it).map(|p| (p, !it.clear)))
+                .collect(),
+            ap => ap.pieces(),
+        };
+        let pieces: Rc<[Exposed]> = aperture::resolve_exposure(pieces).into();
+        self.flashes.insert(d, Rc::clone(&pieces));
+        Some(pieces)
+    }
+
+    /// A draw with a macro or block aperture along `drawn` (a line or an arc), flattened to
+    /// `path` (two or more points): the area the aperture covers as it moves. The
+    /// specification deprecates such draws; they are shown, with one note. A disc of the
+    /// aperture becomes a stroke of `drawn` as wide as the disc. Other pieces give filled
+    /// polygons: the union of the piece at each point of the path and of every piece edge
+    /// swept along every path segment (for a convex piece, the hull of its two end copies per
+    /// segment), which is exact for straight paths; arcs are flattened within
+    /// [`SWEEP_TOLERANCE`].
+    fn sweep(&mut self, drawn: &Shape, path: &[Point]) {
+        use i_overlay::core::fill_rule::FillRule;
+        use i_overlay::float::simplify::SimplifyShape;
+
+        let Some(d) = self.aperture else {
+            return;
+        };
+        let Some(pieces) = self.resolved_pieces(d) else {
+            return;
+        };
+        self.warnings.info(
+            "gerber.gerber.aperture-draw",
+            "draws with a macro or block aperture (deprecated) are shown as the area the aperture sweeps",
+        );
+        let xy = |p: Point| [p.x as f64, p.y as f64];
+        let mut subject: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+        let mut budget = MAX_SWEEP_EDGES;
+        for (piece, _) in pieces.iter() {
+            // Rings of the transformed piece at the origin: the outline counter-clockwise,
+            // holes clockwise, so that each copy winds exactly once over its own area.
+            let shape = self.place(&piece_shape(piece), Point::ZERO);
+            if let Shape::Circle { center, radius } = shape {
+                if radius > 0 {
+                    let item = Item {
+                        shape: drawn.translated(center),
+                        width: radius.saturating_mul(2),
+                        filled: false,
+                        clear: self.clear,
+                        net: self.net.clone(),
+                    };
+                    if !self.push_item(item) {
+                        return;
+                    }
+                }
+                continue;
+            }
+            let contours: Vec<&Contour> = match &shape {
+                Shape::Polygon(p) => std::iter::once(&p.outline).chain(&p.holes).collect(),
+                _ => Vec::new(),
+            };
+            let rings: Vec<Vec<Point>> = contours
+                .iter()
+                .enumerate()
+                .map(|(k, c)| {
+                    let mut pts = c.flatten(SWEEP_TOLERANCE);
+                    if (signed_area(&pts) > 0.0) != (k == 0) {
+                        pts.reverse();
+                    }
+                    pts
+                })
+                .filter(|r| r.len() >= 3)
+                .collect();
+            if rings.first().is_none_or(|r| signed_area(r) <= 0.0) {
+                continue;
+            }
+            if let [ring] = rings.as_slice()
+                && is_convex(ring)
+            {
+                // A convex piece sweeps the convex hull of its two end copies per segment.
+                let edges = 2 * ring.len() * (path.len() - 1);
+                if edges > budget {
+                    self.sweep_limit();
+                    continue;
+                }
+                budget -= edges;
+                for seg in path.windows(2) {
+                    let mut pts: Vec<Point> = ring
+                        .iter()
+                        .map(|&v| v + seg[0])
+                        .chain(ring.iter().map(|&v| v + seg[1]))
+                        .collect();
+                    let hull = convex_hull(&mut pts);
+                    subject.push(vec![hull.iter().map(|&v| xy(v)).collect()]);
+                }
+                continue;
+            }
+            for &p in path {
+                subject.push(
+                    rings
+                        .iter()
+                        .map(|r| r.iter().map(|&q| xy(q + p)).collect())
+                        .collect(),
+                );
+            }
+            let edges: usize = rings.iter().map(Vec::len).sum::<usize>() * (path.len() - 1);
+            if edges > budget {
+                self.sweep_limit();
+                continue;
+            }
+            budget -= edges;
+            for seg in path.windows(2) {
+                let (p, q) = (seg[0], seg[1]);
+                for r in &rings {
+                    for (k, &u) in r.iter().enumerate() {
+                        let w = r[(k + 1) % r.len()];
+                        let mut quad = [u + p, w + p, w + q, u + q];
+                        let area = signed_area(&quad);
+                        if area.abs() < 1.0 {
+                            continue;
+                        }
+                        if area < 0.0 {
+                            quad.reverse();
+                        }
+                        subject.push(vec![quad.iter().map(|&v| xy(v)).collect()]);
+                    }
+                }
+            }
+        }
+        let contour = |r: &Vec<[f64; 2]>| {
+            Contour::from_points(
+                &r.iter()
+                    .map(|&[x, y]| warning::point(x, y))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for shape in subject.simplify_shape(FillRule::NonZero) {
+            let Some((outer, holes)) = shape.split_first() else {
+                continue;
+            };
+            let polygon = Polygon {
+                outline: contour(outer),
+                holes: holes.iter().map(contour).collect(),
+            };
+            if !self.push_item(Item {
+                shape: Shape::Polygon(polygon),
+                width: 0,
+                filled: true,
+                clear: self.clear,
+                net: self.net.clone(),
+            }) {
+                break;
+            }
+        }
+    }
+
+    fn sweep_limit(&mut self) {
+        self.warnings.warn(
+            "gerber.gerber.limit",
+            format!(
+                "draws with macro or block apertures sweep more than {MAX_SWEEP_EDGES} edges; the rest only show the aperture at their vertices"
+            ),
+        );
     }
 
     /// The selected aperture's draw width and rectangle size, with one warning per missing
@@ -824,8 +1073,10 @@ impl Plotter {
         if let Aperture::Block(b) = *ap {
             let items: Vec<Item> = self.blocks[b].clone();
             for mut it in items {
-                it.shape = self.place_shape(&it.shape, at);
-                it.width = to_coord(it.width as f64 * self.scale);
+                it.shape = self.place(&it.shape, at);
+                if it.width > 0 {
+                    it.width = to_coord(it.width as f64 * self.scale);
+                }
                 it.clear ^= self.clear;
                 if it.net.is_none() {
                     it.net.clone_from(&self.net);
@@ -843,16 +1094,7 @@ impl Plotter {
                 .or_insert_with(|| aperture::resolve_exposure(ap.pieces()).into()),
         );
         for (piece, dark) in pieces.iter() {
-            let shape = match piece {
-                Piece::Circle { center, radius } => Shape::Circle {
-                    center: self.place_point(*center, at),
-                    radius: to_coord(*radius as f64 * self.scale),
-                },
-                Piece::Outline { outline, holes } => Shape::Polygon(Polygon {
-                    outline: self.place_contour(outline, at),
-                    holes: holes.iter().map(|h| self.place_contour(h, at)).collect(),
-                }),
-            };
+            let shape = self.place(&piece_shape(piece), at);
             let item = Item {
                 shape,
                 width: 0,
@@ -867,64 +1109,166 @@ impl Plotter {
         }
     }
 
-    /// Applies the aperture transformations (mirror, rotate, scale) and moves to `at`.
+    /// The aperture transformation's factors along X and Y: the `%LS` scale, negated on a
+    /// mirrored axis.
+    fn mirror_scale(&self) -> (f64, f64) {
+        let sign = |mirrored: bool| if mirrored { -self.scale } else { self.scale };
+        (sign(self.mirror_x), sign(self.mirror_y))
+    }
+
+    /// Applies the aperture transformations to a point (mirror and scale, then rotate) and
+    /// moves it to `at`.
     fn place_point(&self, p: Point, at: Point) -> Point {
-        let mut q = p;
-        if self.mirror_x {
-            q.x = -q.x;
-        }
-        if self.mirror_y {
-            q.y = -q.y;
-        }
-        let q = if self.rotation == 0.0 {
-            q
-        } else {
-            q.rotated(Point::ZERO, self.rotation)
-        };
-        warning::point(q.x as f64 * self.scale, q.y as f64 * self.scale) + at
+        let (sx, sy) = self.mirror_scale();
+        let q =
+            warning::point(p.x as f64 * sx, p.y as f64 * sy).rotated(Point::ZERO, self.rotation);
+        Point::new(clamp(q.x + at.x), clamp(q.y + at.y))
     }
 
-    fn place_contour(&self, c: &Contour, at: Point) -> Contour {
-        c.mapped(|p| self.place_point(p, at), self.mirror_x ^ self.mirror_y)
+    /// Applies the aperture transformations to a shape (the model's `Shape::scaled` for mirror
+    /// and scale, then `Shape::mapped` for the rotation) and moves it to `at`.
+    fn place(&self, s: &Shape, at: Point) -> Shape {
+        let (sx, sy) = self.mirror_scale();
+        let rotation = self.rotation;
+        s.scaled(sx, sy, outline::DEFAULT_TOLERANCE as f64).mapped(
+            |p| {
+                let q = p.rotated(Point::ZERO, rotation);
+                Point::new(clamp(q.x + at.x), clamp(q.y + at.y))
+            },
+            rotation,
+            false,
+        )
     }
+}
 
-    fn place_shape(&self, s: &Shape, at: Point) -> Shape {
-        match s {
-            Shape::Line { start, end } => Shape::Line {
-                start: self.place_point(*start, at),
-                end: self.place_point(*end, at),
-            },
-            Shape::Circle { center, radius } => Shape::Circle {
-                center: self.place_point(*center, at),
-                radius: to_coord(*radius as f64 * self.scale),
-            },
-            Shape::Arc {
-                center,
-                radius,
-                start_angle,
-                sweep,
-            } => {
-                let flip = self.mirror_x ^ self.mirror_y;
-                let mut a = *start_angle;
-                if self.mirror_x {
-                    a = 180.0 - a;
-                }
-                if self.mirror_y {
-                    a = -a;
-                }
-                Shape::Arc {
-                    center: self.place_point(*center, at),
-                    radius: to_coord(*radius as f64 * self.scale),
-                    start_angle: a + self.rotation,
-                    sweep: if flip { -sweep } else { *sweep },
-                }
-            }
-            Shape::Polygon(p) => Shape::Polygon(Polygon {
-                outline: self.place_contour(&p.outline, at),
-                holes: p.holes.iter().map(|h| self.place_contour(h, at)).collect(),
-            }),
-            other => other.translated(at),
+/// Whether a closed ring of points is convex: it turns one way only, once around.
+fn is_convex(ring: &[Point]) -> bool {
+    let n = ring.len();
+    let mut sign = None;
+    let mut turning = 0.0_f64;
+    for k in 0..n {
+        let (a, b, c) = (ring[k], ring[(k + 1) % n], ring[(k + 2) % n]);
+        let (ux, uy) = (i128::from(b.x - a.x), i128::from(b.y - a.y));
+        let (vx, vy) = (i128::from(c.x - b.x), i128::from(c.y - b.y));
+        let cross = ux * vy - uy * vx;
+        if cross == 0 {
+            continue;
         }
+        if *sign.get_or_insert(cross > 0) != (cross > 0) {
+            return false;
+        }
+        turning += (cross as f64).atan2((ux * vx + uy * vy) as f64);
+    }
+    turning.abs() < std::f64::consts::TAU + 0.1
+}
+
+/// A flashed piece as a shape, before the aperture transformations.
+fn piece_shape(piece: &Piece) -> Shape {
+    match piece {
+        Piece::Circle { center, radius } => Shape::Circle {
+            center: *center,
+            radius: *radius,
+        },
+        Piece::Outline { outline, holes } => Shape::Polygon(Polygon {
+            outline: outline.clone(),
+            holes: holes.clone(),
+        }),
+    }
+}
+
+/// The area an object of an aperture block covers, as a piece: flashes and regions as they
+/// are, a stroked line as a stadium, a stroked arc as a band with round ends. Objects that
+/// cover nothing (paths that are not stroked) give `None`.
+fn item_piece(it: &Item) -> Option<Piece> {
+    let h = it.width / 2;
+    match &it.shape {
+        Shape::Circle { center, radius } if it.filled => Some(Piece::Circle {
+            center: *center,
+            radius: *radius,
+        }),
+        Shape::Polygon(p) if it.filled => Some(Piece::Outline {
+            outline: p.outline.clone(),
+            holes: p.holes.clone(),
+        }),
+        _ if it.filled || h <= 0 => None,
+        Shape::Line { start, end } if start == end => Some(Piece::Circle {
+            center: *start,
+            radius: h,
+        }),
+        &Shape::Line { start: a, end: b } => {
+            let len = a.distance(b);
+            let n = warning::point(
+                -((b.y - a.y) as f64) / len * h as f64,
+                (b.x - a.x) as f64 / len * h as f64,
+            );
+            let outline = Contour {
+                start: a - n,
+                segments: vec![
+                    PathSegment::Line { to: b - n },
+                    PathSegment::Arc {
+                        center: b,
+                        to: b + n,
+                        sweep: 180.0,
+                    },
+                    PathSegment::Line { to: a + n },
+                    PathSegment::Arc {
+                        center: a,
+                        to: a - n,
+                        sweep: 180.0,
+                    },
+                ],
+            };
+            Some(Piece::Outline {
+                outline,
+                holes: Vec::new(),
+            })
+        }
+        &Shape::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } => {
+            let at = |r: Coord, a: f64| {
+                let (sin, cos) = a.to_radians().sin_cos();
+                warning::point(
+                    center.x as f64 + r as f64 * cos,
+                    center.y as f64 + r as f64 * sin,
+                )
+            };
+            let end_angle = start_angle + sweep;
+            let cap = 180.0_f64.copysign(sweep);
+            let outline = Contour {
+                start: at(radius + h, start_angle),
+                segments: vec![
+                    PathSegment::Arc {
+                        center,
+                        to: at(radius + h, end_angle),
+                        sweep,
+                    },
+                    PathSegment::Arc {
+                        center: at(radius, end_angle),
+                        to: at(radius - h, end_angle),
+                        sweep: cap,
+                    },
+                    PathSegment::Arc {
+                        center,
+                        to: at(radius - h, start_angle),
+                        sweep: -sweep,
+                    },
+                    PathSegment::Arc {
+                        center: at(radius, start_angle),
+                        to: at(radius + h, start_angle),
+                        sweep: cap,
+                    },
+                ],
+            };
+            Some(Piece::Outline {
+                outline,
+                holes: Vec::new(),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1074,7 +1418,7 @@ mod guard_tests {
         assert_eq!(
             got,
             vec![
-                0xd9b3_4181_8b92_872d,
+                0x5a20_855f_3c31_b819,
                 0x4f0d_6b33_03f4_0ecf,
                 0x3f3f_ddb6_f418_b544
             ],
@@ -1167,6 +1511,12 @@ mod robustness_tests {
         assert_eq!(codes(&img), ["gerber.gerber.coordinate-range"]);
         let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,1e300*%%LS1e300*%D10*X0Y0D03*M02*");
         assert_eq!(img.items.len(), 1);
+        // GB26: the aperture scale is clamped before the model's scaling helper sees it.
+        assert_eq!(codes(&img), ["gerber.gerber.coordinate-range"]);
+        let Shape::Circle { radius, .. } = img.items[0].shape else {
+            panic!("{:?}", img.items[0].shape)
+        };
+        assert!(radius > 0 && radius < i64::MAX / 4, "{radius}");
         let img = read(
             "%FSLIX24Y24*%%MOMM*%%ADD10C,1*%D10*X99999999999999D02*X99999999999999D01*X99999999999999D01*M02*",
         );
@@ -1222,6 +1572,18 @@ mod behaviour_tests {
         for it in &img.items {
             let hit = match &it.shape {
                 Shape::Circle { center, radius } => center.distance(p) <= *radius as f64,
+                Shape::Line { start, end } if !it.filled => {
+                    // Distance to the segment against half the stroke width.
+                    let (dx, dy) = ((end.x - start.x) as f64, (end.y - start.y) as f64);
+                    let (px, py) = ((p.x - start.x) as f64, (p.y - start.y) as f64);
+                    let len2 = dx * dx + dy * dy;
+                    let t = if len2 > 0.0 {
+                        ((px * dx + py * dy) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (px - t * dx).hypot(py - t * dy) <= it.width as f64 / 2.0
+                }
                 Shape::Polygon(poly) => {
                     inside(&poly.outline.flatten(100.0))
                         && !poly.holes.iter().any(|h| inside(&h.flatten(100.0)))
@@ -1396,5 +1758,104 @@ mod behaviour_tests {
         assert_eq!(img.items.len(), 2);
         assert!(matches!(img.items[0].shape, Shape::Line { .. }));
         assert!(matches!(img.items[1].shape, Shape::Circle { .. }));
+    }
+
+    /// DR18 (R10): a draw with a zero-size aperture carries no image. It is kept as a path that
+    /// is not stroked, never as a zero-width (hairline) stroke, with one counted note.
+    #[test]
+    fn zero_size_draws_are_not_stroked() {
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%ADD10C,0*%%ADD11R,0X0*%D10*X0Y0D02*X10000Y0D01*\
+             G75*G03X0Y0I-5000J0D01*D11*X0Y10000D01*X0Y10000D01*M02*",
+        );
+        assert_eq!(img.items.len(), 3, "{:?}", img.items);
+        assert!(
+            img.items
+                .iter()
+                .all(|i| i.width == NOT_STROKED && !i.filled)
+        );
+        assert!(matches!(img.items[1].shape, Shape::Arc { .. }));
+        assert_eq!(img.warnings.len(), 1, "{:?}", img.warnings);
+        assert_eq!(img.warnings[0].code, "gerber.gerber.zero-size-draw");
+        assert_eq!(img.warnings[0].count, 4);
+        assert_eq!(img.warnings[0].severity, ecad_model::Severity::Info);
+    }
+
+    /// GB19 (R16): a draw with a macro or block aperture shows the area the aperture sweeps,
+    /// with the aperture transformations, and one counted note.
+    #[test]
+    fn macro_and_block_draws_show_the_swept_aperture() {
+        let mm = |x: f64, y: f64| Point::from_mm(x, y);
+        // A 1 mm square macro drawn twice along X.
+        let img = read(
+            "%FSLAX46Y46*%%MOMM*%%AMSQ*21,1,1,1,0,0,0*%%ADD10SQ*%D10*\
+             X0Y0D02*X10000000Y0D01*X10000000Y5000000D01*M02*",
+        );
+        assert!(
+            img.items
+                .iter()
+                .all(|i| i.filled && !i.clear && i.width == 0)
+        );
+        for (p, on) in [
+            (mm(5.0, 0.45), true),
+            (mm(5.0, -0.45), true),
+            (mm(-0.45, 0.0), true),
+            (mm(5.0, 0.6), false),
+            (mm(-0.6, 0.0), false),
+            (mm(10.45, 2.5), true),
+            (mm(10.6, 2.5), false),
+        ] {
+            assert_eq!(covered(&img, p), on, "{p:?}");
+        }
+        assert_eq!(img.warnings.len(), 1, "{:?}", img.warnings);
+        assert_eq!(img.warnings[0].code, "gerber.gerber.aperture-draw");
+        assert_eq!(img.warnings[0].severity, ecad_model::Severity::Info);
+        assert_eq!(img.warnings[0].count, 2);
+        // Rotated by %LR: a 2 x 0.2 mm bar becomes 0.2 x 2 mm, swept along X.
+        let img = read(
+            "%FSLAX46Y46*%%MOMM*%%AMBAR*21,1,2,0.2,0,0,0*%%ADD10BAR*%%LR90*%D10*\
+             X0Y0D02*X10000000Y0D01*M02*",
+        );
+        assert!(covered(&img, mm(5.0, 0.9)));
+        assert!(!covered(&img, mm(5.0, 1.1)));
+        // Along a quarter arc of radius 5 mm around the origin.
+        let img = read(
+            "%FSLAX46Y46*%%MOMM*%%AMSQ*21,1,1,1,0,0,0*%%ADD10SQ*%D10*G75*\
+             X5000000Y0D02*G03X0Y5000000I-5000000J0D01*M02*",
+        );
+        let mid = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+        assert!(covered(&img, mm(mid, mid)));
+        assert!(covered(&img, mm(mid + 0.3, mid + 0.3)));
+        assert!(!covered(&img, mm(mid - 0.8, mid - 0.8)));
+        assert!(!covered(&img, Point::ZERO));
+        // A block holding a 1 mm disc and a 0.2 mm wide horizontal line from -1 to 1 mm,
+        // drawn along Y.
+        let img = read(
+            "%FSLAX46Y46*%%MOMM*%%ADD10C,1*%%ADD11C,0.2*%%ABD20*%D10*X0Y0D03*\
+             D11*X-1000000Y0D02*X1000000Y0D01*%AB*%D20*X0Y0D02*X0Y10000000D01*M02*",
+        );
+        assert!(covered(&img, mm(0.45, 5.0)));
+        assert!(covered(&img, mm(1.05, 5.0)));
+        assert!(!covered(&img, mm(1.2, 5.0)));
+        assert!(covered(&img, mm(0.0, 10.45)));
+        assert!(!covered(&img, mm(0.0, 10.6)));
+        assert!(!covered(&img, mm(0.6, 10.3)));
+        // The disc is drawn as a stroke as wide as the disc.
+        assert!(img.items.iter().any(|i| !i.filled && i.width == 1_000_000));
+        assert_eq!(img.warnings.len(), 1, "{:?}", img.warnings);
+    }
+
+    /// GB19: exposure off inside the macro is resolved before sweeping: a disc with a hole
+    /// drawn a short way keeps the part of the hole no copy covers.
+    #[test]
+    fn swept_macros_keep_their_uncovered_holes() {
+        let img = read(
+            "%FSLAX46Y46*%%MOMM*%%AMRING*1,1,4,0,0*1,0,2,0,0*%%ADD10RING*%D10*\
+             X0Y0D02*X200000Y0D01*M02*",
+        );
+        assert!(!covered(&img, Point::from_mm(0.1, 0.0)));
+        assert!(covered(&img, Point::from_mm(0.1, 1.5)));
+        assert!(covered(&img, Point::from_mm(2.15, 0.0)));
+        assert!(!covered(&img, Point::from_mm(2.25, 0.0)));
     }
 }

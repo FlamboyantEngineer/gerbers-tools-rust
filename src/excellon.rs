@@ -54,14 +54,59 @@ pub fn read_bytes(bytes: &[u8]) -> DrillFile {
 /// Parses an Excellon drill file, also using its file `name` and the `FileFunction` a job
 /// file gives it (comma-separated) for plating and layer span.
 pub fn read_named(name: &str, bytes: &[u8], job_function: Option<&str>) -> DrillFile {
+    read_with_format(name, bytes, job_function, None).0
+}
+
+/// The number format of integer coordinates in a drill file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Format {
+    /// Millimetres (else inches); only for messages, a forced format keeps the file's unit.
+    pub metric: bool,
+    /// Digits before the decimal point.
+    pub int_digits: usize,
+    /// Digits after the decimal point.
+    pub dec_digits: usize,
+    /// Leading zeros are written and trailing ones omitted.
+    pub leading_kept: bool,
+}
+
+impl std::fmt::Display for Format {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}:{} with {} zeros omitted",
+            if self.metric { "METRIC" } else { "INCH" },
+            self.int_digits,
+            self.dec_digits,
+            if self.leading_kept {
+                "trailing"
+            } else {
+                "leading"
+            },
+        )
+    }
+}
+
+/// Parses a drill file. When the file does not declare the format of its integer
+/// coordinates, `forced` (if any) is used in place of the assumed default, without the
+/// `undeclared-format` note. Also returns the format that was assumed or forced, `None` when
+/// the file declares its own (or writes no integer coordinates).
+pub(crate) fn read_with_format(
+    name: &str,
+    bytes: &[u8],
+    job_function: Option<&str>,
+    forced: Option<Format>,
+) -> (DrillFile, Option<Format>) {
     let text = String::from_utf8_lossy(warning::strip_bom(bytes));
     let mut r = Reader::new(&text);
+    r.forced = forced;
     for raw in text.lines() {
         if !r.line(raw.trim()) {
             break;
         }
     }
-    r.finish(name, job_function)
+    let assumed = r.assumed;
+    (r.finish(name, job_function), assumed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,6 +143,10 @@ struct Reader {
     rout: bool,
     /// Modal motion in rout mode: 0 rapid move, 1 linear, 2 clockwise, 3 counter-clockwise.
     motion: u8,
+    /// Format to use when the file declares none.
+    forced: Option<Format>,
+    /// The format used because the file declares none.
+    assumed: Option<Format>,
 }
 
 impl Reader {
@@ -146,6 +195,8 @@ impl Reader {
             incremental: false,
             rout: false,
             motion: 0,
+            forced: None,
+            assumed: None,
         }
     }
 
@@ -203,10 +254,7 @@ impl Reader {
         let c = comment.to_ascii_uppercase();
         let attribute = c.strip_prefix("#@!").map(str::trim_start);
         if let Some(a) = attribute {
-            if let Some(f) = comment
-                .trim_start_matches(['#', '@', '!', ' '])
-                .strip_prefix("TF.FileFunction,")
-            {
+            if let Some(f) = layers::file_function_in(comment) {
                 self.file_function = Some(f.trim().to_owned());
             } else if let Some(f) = a.strip_prefix("TA.APERFUNCTION,") {
                 self.current_type = layers::plating_from_function(f);
@@ -319,6 +367,20 @@ impl Reader {
     /// suppression: the generator's documented default digits, and leading zeros kept when
     /// any number is written with one (otherwise leading zeros omitted).
     fn assume_format(&mut self) {
+        // Only a file that declares neither its digits nor its zeros has a format to guess
+        // as a whole (and to retry with another one).
+        let undeclared = !self.digits_declared;
+        if let Some(f) = self.forced.filter(|_| undeclared) {
+            (self.int_digits, self.dec_digits) = (f.int_digits, f.dec_digits);
+            self.leading_kept = f.leading_kept;
+            self.zeros_declared = true;
+            self.digits_declared = true;
+            self.assumed = Some(Format {
+                metric: self.metric,
+                ..f
+            });
+            return;
+        }
         let generator = match self.generator {
             Generator::Allegro => {
                 if !self.digits_declared {
@@ -332,6 +394,12 @@ impl Reader {
         self.leading_kept = self.leading_zero_seen;
         self.zeros_declared = true;
         self.digits_declared = true;
+        self.assumed = undeclared.then_some(Format {
+            metric: self.metric,
+            int_digits: self.int_digits,
+            dec_digits: self.dec_digits,
+            leading_kept: self.leading_kept,
+        });
         self.warnings.info(
             "gerber.drill.undeclared-format",
             format!(

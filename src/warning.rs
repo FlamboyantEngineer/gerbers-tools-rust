@@ -39,24 +39,36 @@ pub(crate) struct Warnings {
 impl Warnings {
     /// Records a warning.
     pub(crate) fn warn(&mut self, code: &'static str, message: impl Into<String>) {
-        self.add(code, Severity::Warning, message.into());
+        self.warn_repeated(code, message, 1);
+    }
+
+    /// Records identical warnings for a skipped run without expanding it.
+    pub(crate) fn warn_repeated(
+        &mut self,
+        code: &'static str,
+        message: impl Into<String>,
+        count: usize,
+    ) {
+        if count != 0 {
+            self.add(code, Severity::Warning, message.into(), count);
+        }
     }
 
     /// Records an informational note.
     pub(crate) fn info(&mut self, code: &'static str, message: impl Into<String>) {
-        self.add(code, Severity::Info, message.into());
+        self.add(code, Severity::Info, message.into(), 1);
     }
 
-    fn add(&mut self, code: &'static str, severity: Severity, message: String) {
+    fn add(&mut self, code: &'static str, severity: Severity, message: String, count: usize) {
         if let Some(&i) = self.index.get(&(code, message.clone())) {
-            self.list[i].count += 1;
+            self.list[i].count = self.list[i].count.saturating_add(count);
         } else {
             self.index.insert((code, message.clone()), self.list.len());
             self.list.push(Warning {
                 code,
                 severity,
                 message,
-                count: 1,
+                count,
             });
         }
     }

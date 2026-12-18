@@ -1676,7 +1676,7 @@ mod behaviour_tests {
         let Shape::Polygon(p) = &img.items[0].shape else {
             panic!("{:?}", img.items[0])
         };
-        assert!(p.holes.is_empty());
+        assert!(p.holes.is_empty(), "{:?}", p.holes);
         let b = p.outline.bbox();
         // 0.9 + 2 x 0.25 by 0.525 + 2 x 0.25 mm.
         assert!((b.width() - 1_400_000).abs() < 2_000, "{b:?}");

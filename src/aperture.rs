@@ -58,12 +58,18 @@ impl Hole {
         }
     }
 
-    fn contour(self) -> Option<Contour> {
+    pub(crate) fn has_area(self) -> bool {
         match self {
-            Hole::Round(d) => (d > 0).then(|| Contour::circle(Point::ZERO, d / 2)),
-            Hole::Rect(w, h) => (w > 0 && h > 0)
-                .then(|| Contour::rect(Point::new(-w / 2, -h / 2), Point::new(w / 2, h / 2))),
+            Self::Round(d) => d > 0,
+            Self::Rect(w, h) => w > 0 && h > 0,
         }
+    }
+
+    fn contour(self) -> Option<Contour> {
+        self.has_area().then(|| match self {
+            Hole::Round(d) => Contour::circle(Point::ZERO, d / 2),
+            Hole::Rect(w, h) => Contour::rect(Point::new(-w / 2, -h / 2), Point::new(w / 2, h / 2)),
+        })
     }
 }
 
@@ -136,10 +142,10 @@ impl Aperture {
                     },
                     true,
                 )],
-                Some(_) => vec![(
+                Some(inner) => vec![(
                     Piece::Outline {
                         outline: Contour::circle(Point::ZERO, diameter / 2),
-                        holes: hole_of(*hole),
+                        holes: vec![inner],
                     },
                     true,
                 )],

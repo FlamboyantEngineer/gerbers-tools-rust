@@ -90,12 +90,61 @@ struct Artwork<'a> {
 /// One drill file, Excellon or Gerber.
 struct Drills<'a> {
     holes: Vec<excellon::Drilled>,
-    layers: Option<(u8, u8)>,
+    layers: DrillLayers,
     /// From a Gerber drill file: dropped where an Excellon file has the same hole.
     from_gerber: bool,
     /// An Excellon file that declares no number format: what is needed to read it again with
     /// another one.
     guessed: Option<Guessed<'a>>,
+}
+
+/// Numbered drill pairs need the final stack depth to identify bottom
+/// copper. KiCad's named pairs identify bottom copper directly.
+#[derive(Clone, Copy)]
+enum DrillLayers {
+    Through,
+    Numbered(u8, u8),
+    Named(LayerSpan),
+}
+
+impl DrillLayers {
+    fn new(pair: Option<(u8, u8)>, name: &str) -> Self {
+        if let Some((a, b)) = pair {
+            Self::Numbered(a, b)
+        } else if let Some(span) = layers::kicad_drill_span(name) {
+            Self::Named(span)
+        } else {
+            Self::Through
+        }
+    }
+
+    fn minimum_count(self) -> u8 {
+        match self {
+            Self::Through => 0,
+            Self::Numbered(_, b) => b,
+            Self::Named(span) => [span.from, span.to]
+                .into_iter()
+                .map(|l| match l {
+                    Layer::BOTTOM_COPPER => 2,
+                    Layer::Copper(n) => n.saturating_add(2),
+                    _ => 0,
+                })
+                .max()
+                .unwrap_or(0),
+        }
+    }
+
+    fn span(self, count: u8) -> Option<LayerSpan> {
+        let span = match self {
+            Self::Through => return None,
+            Self::Numbered(a, b) => LayerSpan {
+                from: copper_number(a, count),
+                to: copper_number(b, count),
+            },
+            Self::Named(span) => span,
+        };
+        (span != LayerSpan::THROUGH).then_some(span)
+    }
 }
 
 /// An Excellon file read with an assumed number format.
@@ -135,7 +184,7 @@ fn read_layers<'a>(
                 drill_files.push((order, f.name));
                 drills.push(Drills {
                     holes: d.holes,
-                    layers: d.layers,
+                    layers: DrillLayers::new(d.layers, f.name),
                     from_gerber: false,
                     guessed: format.map(|format| Guessed {
                         file: f,
@@ -259,13 +308,15 @@ fn read_layers<'a>(
                 .as_deref()
                 .and_then(layers::plating_from_function)
         {
-            let (holes, rest) = gerber_holes(items, plated);
+            let (holes, rest) = gerber_holes(items, plated, &mut design, art.name);
             drills.push(Drills {
                 holes,
-                layers: art
-                    .function
-                    .as_deref()
-                    .and_then(layers::layer_pair_from_function),
+                layers: DrillLayers::new(
+                    art.function
+                        .as_deref()
+                        .and_then(layers::layer_pair_from_function),
+                    art.name,
+                ),
                 from_gerber: true,
                 guessed: None,
             });
@@ -313,12 +364,19 @@ fn read_layers<'a>(
         None if has(Layer::BOTTOM_COPPER) => 2,
         None => u8::from(has(Layer::TOP_COPPER)),
     };
+    let bottom_count = artwork
+        .iter()
+        .filter(|a| a.layer == Layer::BOTTOM_COPPER)
+        .filter_map(|a| a.function.as_deref().and_then(layers::copper_level))
+        .max()
+        .unwrap_or(0);
     let drill_count = drills
         .iter()
-        .filter_map(|d| d.layers.map(|(_, b)| b))
+        .map(|d| d.layers.minimum_count())
         .max()
         .unwrap_or(0);
     board.copper_layer_count = artwork_count
+        .max(bottom_count)
         .max(specs.layer_count.unwrap_or(0))
         .max(drill_count);
     refit_guessed_formats(&board, &mut drills, &mut design);
@@ -432,7 +490,6 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
         let mut replacement = Vec::new();
         let note = if let Some((_, read, format)) = best {
             d.holes = read.holes;
-            d.layers = read.layers;
             report_into(&mut replacement, g.file.name, &read.warnings);
             Diagnostic::info(
                 "gerber.drill.format-from-artwork",
@@ -507,12 +564,20 @@ fn number_inner_layers(artwork: &mut [Artwork<'_>], design: &mut Design) {
 fn gerber_holes(
     items: Vec<gerber::Item>,
     plated: bool,
+    design: &mut Design,
+    file: &str,
 ) -> (Vec<excellon::Drilled>, Vec<gerber::Item>) {
     let mut holes = Vec::new();
     let mut rest = Vec::new();
+    let mut limited = false;
     for it in items {
+        if it.clear || limited || holes.len() >= excellon::MAX_HOLES {
+            limited |= !it.clear;
+            rest.push(it);
+            continue;
+        }
         match it.shape {
-            Shape::Circle { center, radius } if it.filled && !it.clear => {
+            Shape::Circle { center, radius } if it.filled && radius > 0 => {
                 holes.push(excellon::Drilled {
                     start: center,
                     end: center,
@@ -520,7 +585,7 @@ fn gerber_holes(
                     plated: Some(plated),
                 });
             }
-            Shape::Line { start, end } if !it.filled && !it.clear && it.width > 0 => {
+            Shape::Line { start, end } if !it.filled && it.width > 0 => {
                 holes.push(excellon::Drilled {
                     start,
                     end,
@@ -528,8 +593,43 @@ fn gerber_holes(
                     plated: Some(plated),
                 });
             }
+            Shape::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } if !it.filled && it.width > 0 && radius > 0 => {
+                // Match the straight-slot approximation of an Excellon routed arc.
+                let path = outline::arc_points(
+                    center,
+                    radius,
+                    start_angle,
+                    sweep,
+                    excellon::ARC_TOLERANCE,
+                );
+                if path.len().saturating_sub(1) > excellon::MAX_HOLES - holes.len() {
+                    limited = true;
+                    rest.push(it);
+                    continue;
+                }
+                holes.extend(path.windows(2).map(|pair| excellon::Drilled {
+                    start: pair[0],
+                    end: pair[1],
+                    diameter: it.width,
+                    plated: Some(plated),
+                }));
+            }
             _ => rest.push(it),
         }
+    }
+    if limited {
+        design.diagnostics.push(Diagnostic::warning(
+            "gerber.drill.limit",
+            format!(
+                "{file}: drill routes exceeding {} holes are kept as artwork",
+                excellon::MAX_HOLES
+            ),
+        ));
     }
     (holes, rest)
 }
@@ -549,30 +649,24 @@ fn copper_number(n: u8, count: u8) -> Layer {
 /// file has the same hole (both are usually exported).
 fn add_holes(board: &mut Board, drills: &[Drills]) {
     let key = |h: &excellon::Drilled| {
+        // Round to micrometres. The same slot can be routed in either direction.
         let r = |v: Coord| (v as f64 / 1000.0).round() as i64;
-        (
-            r(h.start.x),
-            r(h.start.y),
-            r(h.end.x),
-            r(h.end.y),
-            r(h.diameter),
-        )
+        let a = (r(h.start.x), r(h.start.y));
+        let b = (r(h.end.x), r(h.end.y));
+        (a.min(b), a.max(b), r(h.diameter))
     };
-    let excellon: std::collections::HashSet<_> = drills
-        .iter()
-        .filter(|d| !d.from_gerber)
-        .flat_map(|d| d.holes.iter().map(key))
-        .collect();
     let count = board.copper_layer_count;
+    let mut excellon = std::collections::HashSet::new();
+    if drills.iter().any(|d| d.from_gerber && !d.holes.is_empty()) {
+        for d in drills.iter().filter(|d| !d.from_gerber) {
+            let span = d.layers.span(count);
+            excellon.extend(d.holes.iter().map(|h| (span, key(h))));
+        }
+    }
     for d in drills {
-        let span = d.layers.and_then(|(a, b)| {
-            (a > 1 || b < count).then(|| LayerSpan {
-                from: copper_number(a, count),
-                to: copper_number(b, count),
-            })
-        });
+        let span = d.layers.span(count);
         for h in &d.holes {
-            if d.from_gerber && excellon.contains(&key(h)) {
+            if d.from_gerber && !excellon.is_empty() && excellon.contains(&(span, key(h))) {
                 continue;
             }
             let (dx, dy) = ((h.end.x - h.start.x) as f64, (h.end.y - h.start.y) as f64);
@@ -949,6 +1043,78 @@ mod set_tests {
             b.layers.iter().filter(|l| l.layer == Layer::Drill).count(),
             1
         );
+    }
+
+    #[test]
+    fn partial_artwork_respects_x2_bottom_depth_and_kicad_drill_names() {
+        let drill = "METRIC\nT1C0.2\nX1.0Y2.0\nM30\n";
+        let bottom = format!("%TF.FileFunction,Copper,L6,Bot*%{FLASH}");
+        let explicit = format!("; #@! TF.FileFunction,Plated,3,4,Buried\n{drill}");
+        let b = set(&[
+            ("b-B_Cu.gbr", &bottom),
+            ("b-front-in1.drl", drill),
+            ("b-IN1-IN2.drl", drill),
+            ("b-in2-back.drl", drill),
+            ("b-front-back.drl", drill),
+            ("b-front-in3.drl", &explicit),
+        ])
+        .board
+        .unwrap();
+        assert_eq!(b.copper_layer_count, 6);
+        let spans: Vec<_> = b
+            .holes
+            .iter()
+            .map(|h| h.span.map(|s| (s.from, s.to)))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                Some((Layer::TOP_COPPER, Layer::Copper(1))),
+                Some((Layer::Copper(1), Layer::Copper(2))),
+                Some((Layer::Copper(2), Layer::BOTTOM_COPPER)),
+                None,
+                Some((Layer::Copper(2), Layer::Copper(3))),
+            ]
+        );
+        let b = set(&[("b-in2-back.drl", drill)]).board.unwrap();
+        assert_eq!(b.copper_layer_count, 4);
+    }
+
+    #[test]
+    fn gerber_and_excellon_drills_match_by_span_and_undirected_slot() {
+        let slot = "%TF.FileFunction,Plated,1,2,Blind*%%FSLAX24Y24*%%MOMM*%\
+            %ADD10C,0.4*%D10*X10000Y0D02*X20000D01*X0Y0D03*M02*";
+        let drill = "METRIC\nT1C0.4\nX2.0Y0.0G85X1.0\nX0.0Y0.0\nM30\n";
+        for (name, count) in [
+            ("b-front-in1.drl", 2),
+            ("b-in1-in2.drl", 4),
+            ("b-PTH.drl", 4),
+        ] {
+            let b = set(&[("b-In2_Cu.gbr", FLASH), ("b.gbr", slot), (name, drill)])
+                .board
+                .unwrap();
+            assert_eq!(b.holes.len(), count, "{name}");
+        }
+    }
+
+    #[test]
+    fn gerber_drill_arcs_follow_excellon_routes_and_leave_clear_artwork() {
+        let arc = "%TF.FileFunction,NonPlated,1,2,NPTH,Route*%%FSLAX24Y24*%%MOMM*%\
+            %ADD10C,0.4*%D10*X0Y0D02*G03X100000Y0I50000J0D01*%LPC*%X0Y0D03*M02*";
+        let drill = "METRIC\nT1C0.4\nG00X0.0Y0.0\nG03X10.0Y0.0I5.0J0.0\nM30\n";
+        let g = set(&[("b.gbr", arc)]).board.unwrap();
+        let e = set(&[("b-NPTH.drl", drill)]).board.unwrap();
+        assert!(g.holes.len() > 2);
+        assert!(
+            g.holes
+                .iter()
+                .all(|h| h.drill.slot_length.is_some() && !h.drill.plated)
+        );
+        assert_eq!(g.holes, e.holes);
+        assert_eq!(g.graphics.len(), 1);
+        assert!(g.graphics[0].clear);
+        let both = set(&[("b.gbr", arc), ("b-NPTH.drl", drill)]).board.unwrap();
+        assert_eq!(both.holes, e.holes);
     }
 
     #[test]

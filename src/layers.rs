@@ -1,6 +1,6 @@
 //! Telling which board layer a fabrication file draws.
 
-use ecad_model::layer::{Layer, Side};
+use ecad_model::layer::{Layer, LayerSpan, Side};
 
 /// What a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +184,40 @@ pub(crate) fn layer_pair_from_name(name: &str) -> Option<(u8, u8)> {
     pair(a, b)
 }
 
+/// Layer names on KiCad's blind and buried drill files. `back` always means
+/// bottom copper, even when the total layer count is not yet known.
+pub(crate) fn kicad_drill_span(name: &str) -> Option<LayerSpan> {
+    let stem = stem(name);
+    let mut tokens = stem
+        .strip_suffix("-drl")
+        .unwrap_or(&stem)
+        .rsplit(['-', '_', '.', ' ']);
+    let inner = |s: &str| {
+        s.strip_prefix("in")
+            .and_then(inner_number)
+            .map(Layer::Copper)
+    };
+    let to = match tokens.next()? {
+        "back" => Layer::BOTTOM_COPPER,
+        s => inner(s)?,
+    };
+    let from = match tokens.next()? {
+        "front" => Layer::TOP_COPPER,
+        s => inner(s)?,
+    };
+    (tokens.next().is_some() && from < to).then_some(LayerSpan { from, to })
+}
+
+/// A bottom copper layer's X2 level gives the stack depth even if some
+/// inner artwork files are missing.
+pub(crate) fn copper_level(function: &str) -> Option<u8> {
+    let mut tokens = function.split(',').map(str::trim);
+    if !tokens.next()?.eq_ignore_ascii_case("copper") {
+        return None;
+    }
+    tokens.find_map(|s| s.strip_prefix(['L', 'l'])?.parse().ok())
+}
+
 /// Whether a file name is a Protel/Altium internal plane (`.GP<n>`), a negative image.
 pub(crate) fn is_plane_name(name: &str) -> bool {
     let ext = name
@@ -200,17 +234,11 @@ pub(crate) fn from_file_function(rest: &str) -> Option<Layer> {
     let mut tokens = body.split(',').map(str::trim);
     let kind = tokens.next()?.to_ascii_lowercase();
     let mut side = None;
-    let mut level = None;
     for token in tokens {
         if token.eq_ignore_ascii_case("top") {
             side = Some(Side::Top);
         } else if token.eq_ignore_ascii_case("bot") || token.eq_ignore_ascii_case("bottom") {
             side = Some(Side::Bottom);
-        } else if let Some(n) = token
-            .strip_prefix(['L', 'l'])
-            .and_then(|s| s.parse::<u8>().ok())
-        {
-            level = Some(n);
         }
     }
     let face = side.unwrap_or(Side::Top);
@@ -219,7 +247,7 @@ pub(crate) fn from_file_function(rest: &str) -> Option<Layer> {
             Some(Side::Top) => Layer::TOP_COPPER,
             Some(Side::Bottom) => Layer::BOTTOM_COPPER,
             None => {
-                let index = level?.checked_sub(1)?;
+                let index = copper_level(body)?.checked_sub(1)?;
                 if index > 253 {
                     return None;
                 }

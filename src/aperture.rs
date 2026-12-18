@@ -453,13 +453,28 @@ impl Macro {
 /// aperture drew before it (Gerber specification, macro exposure parameter). The result holds
 /// dark pieces only. Pieces of an aperture without clear primitives are returned unchanged.
 pub fn resolve_exposure(pieces: Vec<Exposed>) -> Vec<Exposed> {
+    resolve(pieces, false)
+}
+
+/// Like [`resolve_exposure`], but dark pieces are always merged: one outline per separate
+/// area, so a flash of a multi-primitive pad (KiCad's `RoundRect`) is one graphic. A single
+/// dark piece is returned unchanged.
+pub fn merge_pieces(pieces: Vec<Exposed>) -> Vec<Exposed> {
+    resolve(pieces, true)
+}
+
+/// Consecutive dark pieces are merged in one operation and each clear piece costs one more,
+/// so the work grows with the number of pieces, not with its square.
+fn resolve(pieces: Vec<Exposed>, merge: bool) -> Vec<Exposed> {
     use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
+    use i_overlay::float::simplify::SimplifyShape;
     use i_overlay::float::single::SingleFloatOverlay;
 
-    if pieces.iter().all(|(_, dark)| *dark) {
+    if (!merge || pieces.len() <= 1) && pieces.iter().all(|(_, dark)| *dark) {
         return pieces;
     }
-    // Arcs are flattened to 1 um.
+    // Arcs are flattened to 1 um. Outlines wind counter-clockwise and holes clockwise, so
+    // that under the non-zero rule each piece covers exactly its own area.
     let ring = |c: &Contour, outer: bool| {
         let mut points: Vec<[f64; 2]> = c
             .flatten(1_000.0)
@@ -481,19 +496,29 @@ pub fn resolve_exposure(pieces: Vec<Exposed>) -> Vec<Exposed> {
                 .collect(),
         }
     };
+    // `acc` is merged; `run` holds the dark pieces since.
     let mut acc: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    let mut run: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
     for (piece, dark) in &pieces {
         let s = shape(piece);
         if s.first().is_none_or(|r| r.len() < 3) {
             continue;
         }
-        acc = if *dark {
-            acc.overlay(&s, OverlayRule::Union, FillRule::NonZero)
-        } else if acc.is_empty() {
+        if *dark {
+            run.push(s);
             continue;
-        } else {
-            acc.overlay(&s, OverlayRule::Difference, FillRule::NonZero)
-        };
+        }
+        if !run.is_empty() {
+            acc.append(&mut run);
+            acc = acc.simplify_shape(FillRule::NonZero);
+        }
+        if !acc.is_empty() {
+            acc = acc.overlay(&s, OverlayRule::Difference, FillRule::NonZero);
+        }
+    }
+    if !run.is_empty() {
+        acc.append(&mut run);
+        acc = acc.simplify_shape(FillRule::NonZero);
     }
     let contour = |r: &Vec<[f64; 2]>| {
         Contour::from_points(&r.iter().map(|&[x, y]| point(x, y)).collect::<Vec<_>>())

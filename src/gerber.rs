@@ -14,7 +14,7 @@ use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
 pub const MAX_ITEMS: usize = 2_000_000;
 /// Deepest nesting of aperture blocks (`%AB`).
 pub const MAX_BLOCK_DEPTH: usize = 32;
-/// Most aperture edges one image may sweep along draws with macro or block apertures, counting
+/// Most aperture edges one image may sweep along complex aperture draws, counting
 /// the copies of each piece at the points of the flattened path as well as the swept edges.
 /// Past it, the rest of the image's such draws only show the aperture at their two ends, with
 /// one warning.
@@ -22,7 +22,7 @@ pub const MAX_SWEEP_EDGES: usize = 200_000;
 /// Largest aperture scale (`%LS`) accepted; larger factors are clamped, so that scaled
 /// apertures stay far inside the coordinate range.
 const MAX_APERTURE_SCALE: f64 = 1_000.0;
-/// Chord error, in nanometres, of the curves of a draw with a macro or block aperture.
+/// Chord error, in nanometres, of curves flattened for an aperture sweep.
 const SWEEP_TOLERANCE: f64 = 1_000.0;
 
 /// [`Item::width`] of a draw that carries no image: a draw with a zero-size aperture. It maps
@@ -46,6 +46,17 @@ pub struct Item {
     pub clear: bool,
     /// Net name from an `.N` object attribute. Items of one net share the string.
     pub net: Option<Rc<str>>,
+}
+
+impl Item {
+    /// Copy the attributes without cloning a shape we are about to replace.
+    fn with_shape(&self, shape: Shape) -> Self {
+        Self {
+            shape,
+            net: self.net.clone(),
+            ..*self
+        }
+    }
 }
 
 /// The result of reading one Gerber file.
@@ -95,7 +106,7 @@ struct Plotter {
     /// The flashed pieces of each aperture, worked out at its first flash. Redefining an
     /// aperture drops its entry.
     flashes: HashMap<i32, Rc<[Exposed]>>,
-    /// The pieces of each macro or block aperture that a draw sweeps, worked out at its first
+    /// The pieces of each aperture that a draw sweeps, worked out at its first
     /// draw: not merged, so that a disc stays a stroke.
     swept: HashMap<i32, Rc<[Exposed]>>,
     macros: HashMap<String, Macro>,
@@ -486,11 +497,13 @@ impl Plotter {
         let Some(sr) = self.step_repeat.take() else {
             return;
         };
-        let Some(base) = self
+        // Only append to the buffer. Indexing the original range keeps the
+        // source stable across reallocations without cloning the entire block.
+        let Some(end) = self
             .stack
             .get(sr.depth)
-            .and_then(|(_, items)| items.get(sr.start..))
-            .map(<[Item]>::to_vec)
+            .map(|(_, items)| items.len())
+            .filter(|&end| sr.start <= end)
         else {
             self.warnings.warn(
                 "gerber.gerber.step-repeat",
@@ -498,8 +511,8 @@ impl Plotter {
             );
             return;
         };
-        if base.is_empty() || sr.depth != self.stack.len() - 1 {
-            if !base.is_empty() {
+        if sr.start == end || sr.depth != self.stack.len() - 1 {
+            if sr.start != end {
                 self.warnings.warn(
                     "gerber.gerber.step-repeat",
                     "step and repeat block interleaved with an aperture block; not repeated",
@@ -520,9 +533,9 @@ impl Plotter {
                         .saturating_mul(i64::from(iy))
                         .clamp(-COORD_LIMIT, COORD_LIMIT),
                 );
-                for it in &base {
-                    let mut c = it.clone();
-                    c.shape = c.shape.translated(d);
+                for k in sr.start..end {
+                    let it = &self.stack[sr.depth].1[k];
+                    let c = it.with_shape(it.shape.translated(d));
                     if !self.push_item(c) {
                         break 'copies;
                     }
@@ -747,7 +760,14 @@ impl Plotter {
             self.push(shape, NOT_STROKED, false);
             return;
         }
-        if matches!(ap, Aperture::Macro(_) | Aperture::Block(_)) {
+        // A single stroke width works only for a solid circle. Keep the
+        // exact straight rectangular hull below and sweep every other shape.
+        let sweep_aperture = match ap {
+            Aperture::Circle { hole, .. } => hole.is_some_and(Hole::has_area),
+            Aperture::Rect { hole, .. } => arc.is_some() || hole.is_some_and(Hole::has_area),
+            _ => true,
+        };
+        if sweep_aperture {
             match arc {
                 // A zero-length draw leaves the aperture's own image.
                 None if from == to => self.flash(to),
@@ -855,7 +875,7 @@ impl Plotter {
         Some(pieces)
     }
 
-    /// A draw with a macro or block aperture along `drawn` (a line or an arc), flattened to
+    /// A complex aperture draw along `drawn` (a line or an arc), flattened to
     /// `path` (two or more points): the area the aperture covers as it moves. The
     /// specification deprecates such draws; they are shown, with one note. A disc of the
     /// aperture becomes a stroke of `drawn` as wide as the disc. Other pieces give filled
@@ -875,7 +895,7 @@ impl Plotter {
         };
         self.warnings.info(
             "gerber.gerber.aperture-draw",
-            "draws with a macro or block aperture (deprecated) are shown as the area the aperture sweeps",
+            "complex aperture draws are shown as the area the aperture sweeps",
         );
         let xy = |p: Point| [p.x as f64, p.y as f64];
         let mut subject: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
@@ -1012,7 +1032,7 @@ impl Plotter {
         self.warnings.warn(
             "gerber.gerber.limit",
             format!(
-                "draws with macro or block apertures sweep more than {MAX_SWEEP_EDGES} edges; the rest only show the aperture at their ends"
+                "aperture draws sweep more than {MAX_SWEEP_EDGES} edges; the rest only show the aperture at their ends"
             ),
         );
     }
@@ -1108,9 +1128,9 @@ impl Plotter {
             return;
         };
         if let Aperture::Block(b) = *ap {
-            let items: Vec<Item> = self.blocks[b].clone();
-            for mut it in items {
-                it.shape = self.place(&it.shape, at);
+            for k in 0..self.blocks[b].len() {
+                let source = &self.blocks[b][k];
+                let mut it = source.with_shape(self.place(&source.shape, at));
                 if it.width > 0 {
                     it.width = to_coord(it.width as f64 * self.scale);
                 }
@@ -1422,6 +1442,26 @@ mod tests {
     fn step_and_repeat_copies() {
         let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,1*%%SRX2Y3I5.0J5.0*%D10*X0Y0D03*%SR*%M02*");
         assert_eq!(img.items.len(), 6);
+    }
+
+    #[test]
+    fn repeated_aperture_blocks_preserve_holes_attributes_and_order() {
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%ADD10R,2X1X0.4*%%ABD20*%D10*X0Y0D03*\
+            %LPC*%X10000Y0D03*%LPD*%%AB*%%TO.N,GND*%%SRX3Y1I5J0*%D20*X0Y0D03*%SR*%M02*",
+        );
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
+        assert_eq!(img.items.len(), 6);
+        for (k, item) in img.items.iter().enumerate() {
+            assert_eq!(item.net.as_deref(), Some("GND"));
+            assert_eq!(item.clear, k % 2 == 1);
+            let Shape::Polygon(p) = &item.shape else {
+                panic!()
+            };
+            let x = (k / 2 * 5 + k % 2) as i64 * 1_000_000;
+            assert_eq!(p.outline.bbox().min.x, x - 1_000_000);
+            assert_eq!(p.holes[0].bbox().min.x, x - 200_000);
+        }
     }
 }
 
@@ -1965,6 +2005,28 @@ mod behaviour_tests {
         assert!(covered(&img, Point::from_mm(0.1, 1.5)));
         assert!(covered(&img, Point::from_mm(2.15, 0.0)));
         assert!(!covered(&img, Point::from_mm(2.25, 0.0)));
+    }
+
+    #[test]
+    fn standard_draws_keep_the_aperture_profile() {
+        let mm = Point::from_mm;
+        // A rotated 4 x 1 mm obround extends two millimetres transversely.
+        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10O,4X1*%%LR90*%D10*X0Y0D02*X50000Y0D01*M02*");
+        assert!(covered(&img, mm(2.5, 1.9)));
+        assert!(!covered(&img, mm(2.5, 2.1)));
+        // A square inscribed in a 2 mm circle has a half-width of sqrt(0.5).
+        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10P,2X4X45*%D10*X0Y0D02*X50000Y0D01*M02*");
+        assert!(covered(&img, mm(2.5, 0.65)));
+        assert!(!covered(&img, mm(2.5, 0.85)));
+        // The centre of a short annular draw stays clear.
+        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,4X2*%D10*X0Y0D02*X2000Y0D01*M02*");
+        assert!(!covered(&img, mm(0.1, 0.0)));
+        assert!(covered(&img, mm(0.1, 1.5)));
+        // A wide rectangle also keeps its horizontal extent around an arc.
+        let img =
+            read("%FSLAX24Y24*%%MOMM*%%ADD10R,4X1*%D10*X50000Y0D02*G03X0Y50000I-50000J0D01*M02*");
+        assert!(covered(&img, mm(6.9, 0.0)));
+        assert!(!covered(&img, mm(7.1, 0.0)));
     }
 
     /// GB1 (round 3): the sweep budget holds for the whole image and counts the copies of a

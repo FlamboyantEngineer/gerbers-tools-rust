@@ -79,7 +79,10 @@ struct Artwork<'a> {
     layer: Layer,
     /// Where an inner copper index came from, for renumbering: a Protel plane (`.GP<n>`).
     plane: bool,
+    /// A negative copper image (a plane).
     negative: bool,
+    /// A non-copper image whose polarity is not drawn as the file means it.
+    polarity_warning: Option<(&'static str, &'static str)>,
     function: Option<String>,
     image: gerber::Image,
 }
@@ -166,15 +169,36 @@ fn read_layers<'a>(
                         l
                     });
                 let plane = layers::is_plane_name(f.name);
-                let negative = image.image_negative
-                    || plane
-                    || polarity.is_some_and(|p| p.eq_ignore_ascii_case("negative"));
+                // The file's own polarity wins over a `.GP<n>` name.
+                let explicit = polarity.map(|p| p.eq_ignore_ascii_case("negative"));
+                let negative = image.image_negative || explicit.unwrap_or(plane);
+                // A solder mask image shows the openings, which KiCad marks `Negative`: that
+                // is what `Layer::SolderMask` holds. A `Positive` mask shows the material.
+                let polarity_warning = if layer.is_copper() {
+                    None
+                } else if image.image_negative
+                    || explicit == Some(true) && !matches!(layer, Layer::SolderMask(_))
+                {
+                    Some((
+                        "gerber.layers.negative-image",
+                        "negative image of a non-copper layer is drawn as positive",
+                    ))
+                } else if explicit == Some(false) && matches!(layer, Layer::SolderMask(_)) {
+                    Some((
+                        "gerber.layers.positive-mask",
+                        "solder mask marked positive (the image is the mask material) is drawn \
+                         as the openings",
+                    ))
+                } else {
+                    None
+                };
                 artwork.push(Artwork {
                     order,
                     name: f.name,
                     layer,
                     plane,
                     negative,
+                    polarity_warning,
                     function,
                     image,
                 });
@@ -212,20 +236,13 @@ fn read_layers<'a>(
         } else {
             claimed.push((layer, art.name));
         }
-        if art.negative {
-            if layer.is_copper() {
-                if !board.negative_planes.contains(&layer) {
-                    board.negative_planes.push(layer);
-                }
-            } else {
-                design.diagnostics.push(Diagnostic::warning(
-                    "gerber.layers.negative-image",
-                    format!(
-                        "{}: negative image of a non-copper layer is drawn as positive",
-                        art.name
-                    ),
-                ));
-            }
+        if art.negative && layer.is_copper() && !board.negative_planes.contains(&layer) {
+            board.negative_planes.push(layer);
+        }
+        if let Some((code, text)) = art.polarity_warning {
+            design
+                .diagnostics
+                .push(Diagnostic::warning(code, format!("{}: {text}", art.name)));
         }
         let items = std::mem::take(&mut art.image.items);
         let items = if layer == Layer::Drill
@@ -1026,6 +1043,41 @@ mod set_tests {
         assert!(b.nets.iter().all(|n| !n.name.is_empty()));
         assert_eq!(b.graphics[8].net, b.graphics[1].net);
         assert_eq!(b.graphics[200].net, None);
+    }
+
+    /// G4-8: a solder mask marked `Negative` (KiCad) shows the openings, as the model does;
+    /// one marked `Positive` is reported; a file's own polarity wins over a `.GP<n>` name.
+    #[test]
+    fn file_polarity_of_masks_and_planes() {
+        let mask = |polarity: &str| {
+            format!(
+                "%TF.FileFunction,Soldermask,Top*%%TF.FilePolarity,{polarity}*%\
+                 %FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*"
+            )
+        };
+        let d = set(&[("m-F_Mask.gbr", &mask("Negative"))]);
+        assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+        let d = set(&[("m-F_Mask.gbr", &mask("Positive"))]);
+        assert_eq!(codes(&d), ["gerber.layers.positive-mask"]);
+        // Negative on another non-copper layer is still reported.
+        let legend = "%TF.FileFunction,Legend,Top*%%TF.FilePolarity,Negative*%\
+            %FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
+        assert_eq!(
+            codes(&set(&[("l.gbr", legend)])),
+            ["gerber.layers.negative-image"]
+        );
+        let plane = "%TF.FileFunction,Copper,L2,Inr,Plane*%%TF.FilePolarity,Positive*%\
+            %FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
+        let b = set(&[("x2.GP1", plane)]).board.unwrap();
+        assert!(b.negative_planes.is_empty(), "{:?}", b.negative_planes);
+        assert_eq!(
+            set(&[("x.GP1", FLASH)])
+                .board
+                .unwrap()
+                .negative_planes
+                .len(),
+            1
+        );
     }
 
     /// G4-4: an outline that closes, with a dimension line drawn beside it on the profile

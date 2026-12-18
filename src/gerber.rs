@@ -95,6 +95,9 @@ struct Plotter {
     /// The flashed pieces of each aperture, worked out at its first flash. Redefining an
     /// aperture drops its entry.
     flashes: HashMap<i32, Rc<[Exposed]>>,
+    /// The pieces of each macro or block aperture that a draw sweeps, worked out at its first
+    /// draw: not merged, so that a disc stays a stroke.
+    swept: HashMap<i32, Rc<[Exposed]>>,
     macros: HashMap<String, Macro>,
     clear: bool,
     mirror_x: bool,
@@ -153,6 +156,7 @@ fn read_limited(bytes: &[u8], max_items: usize) -> Image {
         aperture: None,
         apertures: HashMap::new(),
         flashes: HashMap::new(),
+        swept: HashMap::new(),
         macros: HashMap::new(),
         clear: false,
         mirror_x: false,
@@ -446,6 +450,7 @@ impl Plotter {
 
     fn define(&mut self, d: i32, ap: Aperture) {
         self.flashes.remove(&d);
+        self.swept.remove(&d);
         self.apertures.insert(d, ap);
     }
 
@@ -835,7 +840,7 @@ impl Plotter {
     /// The dark pieces of aperture `d` once its exposure is resolved, worked out at first use.
     /// A block's pieces are the areas of its objects, each dark or clear as the block drew it.
     fn resolved_pieces(&mut self, d: i32) -> Option<Rc<[Exposed]>> {
-        if let Some(p) = self.flashes.get(&d) {
+        if let Some(p) = self.swept.get(&d) {
             return Some(Rc::clone(p));
         }
         let pieces = match self.apertures.get(&d)? {
@@ -846,7 +851,7 @@ impl Plotter {
             ap => ap.pieces(),
         };
         let pieces: Rc<[Exposed]> = aperture::resolve_exposure(pieces).into();
-        self.flashes.insert(d, Rc::clone(&pieces));
+        self.swept.insert(d, Rc::clone(&pieces));
         Some(pieces)
     }
 
@@ -1123,7 +1128,7 @@ impl Plotter {
         let pieces = Rc::clone(
             self.flashes
                 .entry(d)
-                .or_insert_with(|| aperture::resolve_exposure(ap.pieces()).into()),
+                .or_insert_with(|| aperture::merge_pieces(ap.pieces()).into()),
         );
         for (piece, dark) in pieces.iter() {
             let shape = self.place(&piece_shape(piece), at);
@@ -1451,7 +1456,7 @@ mod guard_tests {
         assert_eq!(
             got,
             vec![
-                0xbe3f_2fc9_336f_ee74,
+                0xd08b_f5d5_b840_596e,
                 0x663c_ce6a_d880_d3e6,
                 0x2df9_2cac_b255_c1b0
             ],
@@ -1654,6 +1659,55 @@ mod behaviour_tests {
         );
         assert!(!img.items.is_empty(), "the image has no items");
         assert!(img.items.iter().all(|i| i.clear));
+    }
+
+    /// G4-13: a flash of a multi-primitive macro (KiCad's `RoundRect`) is one graphic.
+    #[test]
+    fn a_round_rect_flash_is_one_graphic() {
+        let img = read(
+            "%FSLAX46Y46*%%MOMM*%%AMRoundRect*4,1,4,$2,$3,$4,$5,$6,$7,$8,$9,$2,$3,0*\
+             1,1,$1+$1,$2,$3*1,1,$1+$1,$4,$5*1,1,$1+$1,$6,$7*1,1,$1+$1,$8,$9*\
+             20,1,$1+$1,$2,$3,$4,$5,0*20,1,$1+$1,$4,$5,$6,$7,0*20,1,$1+$1,$6,$7,$8,$9,0*\
+             20,1,$1+$1,$8,$9,$2,$3,0*%\
+             %ADD10RoundRect,0.25X-0.45X0.2625X-0.45X-0.2625X0.45X-0.2625X0.45X0.2625X0*%\
+             D10*X0Y0D03*X5000000Y0D03*M02*",
+        );
+        assert_eq!(img.items.len(), 2, "{:?}", img.items);
+        let Shape::Polygon(p) = &img.items[0].shape else {
+            panic!("{:?}", img.items[0])
+        };
+        assert!(p.holes.is_empty());
+        let b = p.outline.bbox();
+        // 0.9 + 2 x 0.25 by 0.525 + 2 x 0.25 mm.
+        assert!((b.width() - 1_400_000).abs() < 2_000, "{b:?}");
+        assert!((b.height() - 1_025_000).abs() < 2_000, "{b:?}");
+        assert!(covered(&img, Point::ZERO));
+        assert!(covered(&img, Point::new(5_690_000, 0)));
+        assert!(!covered(&img, Point::new(700_000, 512_000)));
+    }
+
+    /// G4-14: exposure of a macro with many primitives is resolved in time linear in their
+    /// number (it was quadratic: 8 000 primitives took seconds).
+    #[test]
+    fn many_macro_primitives_resolve_quickly() {
+        use std::fmt::Write as _;
+        let mut t = String::from("%FSLAX46Y46*%%MOMM*%%AMBIG*");
+        for k in 0..4000 {
+            write!(
+                t,
+                "1,1,1,{:.3},{:.3}*",
+                f64::from(k % 200) * 0.7,
+                f64::from(k / 200) * 0.7
+            )
+            .unwrap();
+        }
+        t.push_str("1,0,0.2,0,0*%%ADD10BIG*%D10*X0Y0D03*M02*");
+        let start = std::time::Instant::now();
+        let img = read(&t);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        assert!(!covered(&img, Point::ZERO));
+        assert!(covered(&img, Point::new(300_000, 0)));
+        assert!(covered(&img, Point::new(700_000 * 199, 700_000 * 19)));
     }
 
     /// GB6: a block with coordinates only repeats the last operation.

@@ -696,7 +696,7 @@ impl Plotter {
             // In single-quadrant mode an arc is at most 90 degrees: equal ends are a
             // zero-length draw, not a full circle.
             (_, Some(_)) if !self.multi_quadrant && from == to => None,
-            (Interp::Cw | Interp::Ccw, Some(offset)) => Some(self.arc_center(from, to, offset)),
+            (Interp::Cw | Interp::Ccw, Some(offset)) => self.arc_center(from, to, offset),
         };
         if self.region.is_some() {
             if arc.is_none() && from == to {
@@ -1031,27 +1031,31 @@ impl Plotter {
         ap
     }
 
-    /// The arc center for a draw from `from` to `to` with offset `(I, J)`.
-    fn arc_center(&self, from: Point, to: Point, offset: Point) -> Point {
+    /// The arc center for a draw from `from` to `to` with offset `(I, J)`; `None` when no
+    /// single-quadrant centre fits.
+    fn arc_center(&self, from: Point, to: Point, offset: Point) -> Option<Point> {
         if self.multi_quadrant {
-            return from + offset;
+            return Some(from + offset);
         }
-        // Single quadrant: offsets are unsigned; pick the center that gives an arc of at most
-        // 90 degrees in the right direction with matching radii.
+        // Single quadrant: offsets are unsigned; pick the center with the best matching radii
+        // among those that give an arc in the right direction. A quarter arc written with
+        // rounded coordinates sweeps a little over 90 degrees, so only arcs over half a turn
+        // are ruled out: the mirror centres then either sweep 270 degrees or more or have
+        // radii far apart. Without any candidate the draw is straight.
         let ccw = self.interp == Interp::Ccw;
-        let mut best = (f64::MAX, from + offset);
+        let mut best: Option<(f64, Point)> = None;
         for (sx, sy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
             let c = Point::new(from.x + sx * offset.x.abs(), from.y + sy * offset.y.abs());
             let s = sweep(from, to, c, ccw).abs();
-            if s > 90.0 + 1e-6 {
+            if s > 180.0 {
                 continue;
             }
             let err = (from.distance(c) - to.distance(c)).abs();
-            if err < best.0 {
-                best = (err, c);
+            if best.is_none_or(|(e, _)| err < e) {
+                best = Some((err, c));
             }
         }
-        best.1
+        best.map(|b| b.1)
     }
 
     fn end_region(&mut self) {
@@ -1688,6 +1692,27 @@ mod behaviour_tests {
         assert!(
             matches!(img.items[0].shape, Shape::Arc { sweep, .. } if (sweep - 360.0).abs() < 1e-9)
         );
+    }
+
+    /// G4-2: a single-quadrant arc whose rounded coordinates sweep a little over 90 degrees
+    /// keeps its centre.
+    #[test]
+    fn single_quadrant_arcs_with_rounded_coordinates() {
+        let img = read(
+            "%FSLAX24Y24*%%MOIN*%%ADD10C,0.005*%G74*D10*X5057Y1969D02*G03X4860Y2165I196J0D01*M02*",
+        );
+        let Shape::Arc { center, sweep, .. } = img.items[0].shape else {
+            panic!("{:?}", img.items)
+        };
+        assert_eq!(center, Point::new(12_346_940, 5_001_260));
+        assert!((sweep - 90.29).abs() < 0.01, "{sweep}");
+        // 2.3 format, a quarter arc from (0.021, 0) to (0.010, 0.010) with I10.
+        let img =
+            read("%FSLAX23Y23*%%MOIN*%%ADD10C,0.005*%G74*D10*X21Y0D02*G03X10Y10I10J0D01*M02*");
+        let Shape::Arc { sweep, .. } = img.items[0].shape else {
+            panic!("{:?}", img.items)
+        };
+        assert!(sweep.abs() < 100.0, "{sweep}");
     }
 
     /// GB18: `%SF%` and `%OF%` move coordinates; other image transforms are reported.

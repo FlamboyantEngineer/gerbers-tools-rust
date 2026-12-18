@@ -47,8 +47,38 @@ fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// `name` without a trailing layer-pair suffix of a blind or buried drill file: KiCad's
+/// `-front-in1`, `-in1-in2`, `-in2-back` (or `-front-back`), or Allegro's `-1-2`.
+fn strip_layer_pair(name: &str) -> &str {
+    let pair_token = |t: &str| {
+        let t = t.to_ascii_lowercase();
+        matches!(t.as_str(), "front" | "back")
+            || digits(&t)
+            || t.strip_prefix("in").is_some_and(digits)
+    };
+    name.rsplit_once(SEP)
+        .filter(|(_, b)| pair_token(b))
+        .and_then(|(head, _)| head.rsplit_once(SEP))
+        .filter(|(base, a)| !base.is_empty() && pair_token(a))
+        .map_or(name, |(base, _)| base)
+}
+
 // KiCad exports both canonical layer names and newer display names.
 fn board_name(path: &str) -> &str {
+    let name = board_name_of_layer(path);
+    let file = file_name(path);
+    let drill_map = is_gerber_extension(ext(path)) && {
+        let file = file.to_ascii_lowercase();
+        file.contains("drl_map") || file.contains("drl-map")
+    };
+    if is_drill_extension(ext(path)) || drill_map {
+        strip_layer_pair(name)
+    } else {
+        name
+    }
+}
+
+fn board_name_of_layer(path: &str) -> &str {
     let file = file_name(path);
     let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
     let Some((head, last)) = stem.rsplit_once(SEP).filter(|(s, _)| !s.is_empty()) else {

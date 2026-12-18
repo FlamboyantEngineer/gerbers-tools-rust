@@ -166,6 +166,14 @@ fn read_layers<'a>(
                     .unwrap_or_else(|| {
                         let l = Layer::User(user);
                         user = user.saturating_add(1);
+                        design.diagnostics.push(Diagnostic::info(
+                            "gerber.layers.unidentified",
+                            format!(
+                                "{}: no FileFunction attribute and no known layer name; kept as \
+                                 a user layer",
+                                f.name
+                            ),
+                        ));
                         l
                     });
                 let plane = layers::is_plane_name(f.name);
@@ -1080,6 +1088,15 @@ mod set_tests {
         );
     }
 
+    /// G4-12: a file kept as a user layer says so; a generic word name is identified.
+    #[test]
+    fn unidentified_files_are_reported() {
+        let d = set(&[("notes.gbr", FLASH), ("copper_top.gbr", FLASH)]);
+        assert_eq!(codes(&d), ["gerber.layers.unidentified"]);
+        assert!(d.diagnostics[0].message.starts_with("notes.gbr"));
+        assert_eq!(d.board.unwrap().copper_layer_count, 1);
+    }
+
     /// G4-4: an outline that closes, with a dimension line drawn beside it on the profile
     /// layer, stays the board.
     #[test]
@@ -1260,7 +1277,7 @@ mod golden {
             each.push(format!("{name} {:#018x}", fnv(0xcbf2_9ce4_8422_2325, &one)));
         }
         assert_eq!(
-            all, 0x76ed_58d6_d59d_946b,
+            all, 0x90cb_d2d2_a8a0_8802,
             "models changed, hash is now {all:#018x}: {each:#?}"
         );
     }

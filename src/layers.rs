@@ -282,7 +282,10 @@ pub(crate) fn from_name(name: &str) -> Option<Layer> {
     {
         return Some(Layer::Copper(n));
     }
-    if matches!(kind, "outline" | "profile") || (prefix == "edge" && kind == "cuts") {
+    // A project name ending in `outline` does not beat a Protel layer extension.
+    if matches!(kind, "outline" | "profile") && !is_protel_layer_extension(ext)
+        || (prefix == "edge" && kind == "cuts")
+    {
         return Some(Layer::BoardOutline);
     }
     if prefix == "drl" && kind == "map" {
@@ -300,7 +303,68 @@ pub(crate) fn from_name(name: &str) -> Option<Layer> {
         }
         _ => {}
     }
-    // Protel / Altium extensions.
+    from_extension(ext).or_else(|| from_words(stem))
+}
+
+/// The specific Protel layer extensions (`.GTL`, `.G2`, `.GP1` …), as opposed to the
+/// mechanical and outline ones, which KiCad also uses for its `Edge_Cuts` file.
+fn is_protel_layer_extension(ext: &str) -> bool {
+    let numbered = |prefix: &str| {
+        ext.strip_prefix(prefix)
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    };
+    matches!(
+        ext,
+        "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp" | "gbp" | "gta" | "gba"
+    ) || numbered("g")
+        || numbered("gp")
+}
+
+/// Generic names of one or two words that tools without X2 use: `copper_top`, `TopSilk`,
+/// `soldermask_bottom`, `Bottom`, `BoardOutline`, Allegro's `TOP.art`.
+fn from_words(stem: &str) -> Option<Layer> {
+    let words: Vec<&str> = stem
+        .split(['-', '_', '.', ' '])
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 2 {
+        return None;
+    }
+    let joined = words.concat();
+    if joined == "boardoutline" {
+        return Some(Layer::BoardOutline);
+    }
+    for (side_word, side) in [
+        ("top", Side::Top),
+        ("bottom", Side::Bottom),
+        ("bot", Side::Bottom),
+    ] {
+        let Some(kind) = joined
+            .strip_prefix(side_word)
+            .or_else(|| joined.strip_suffix(side_word))
+        else {
+            continue;
+        };
+        let layer = match kind {
+            "" | "copper" | "layer" => {
+                if side == Side::Top {
+                    Layer::TOP_COPPER
+                } else {
+                    Layer::BOTTOM_COPPER
+                }
+            }
+            "mask" | "soldermask" => Layer::SolderMask(side),
+            "silk" | "silkscreen" | "legend" => Layer::Silkscreen(side),
+            "paste" | "solderpaste" => Layer::SolderPaste(side),
+            _ => continue,
+        };
+        return Some(layer);
+    }
+    None
+}
+
+/// Protel / Altium extensions.
+fn from_extension(ext: &str) -> Option<Layer> {
     let layer = match ext {
         "gtl" | "cmp" | "top" => Layer::Copper(0),
         "gbl" | "sol" | "bot" => Layer::Copper(255),
@@ -390,6 +454,32 @@ mod tests {
             FileKind::Gerber(Some(Layer::BoardOutline))
         );
         assert_eq!(identify("readme.txt", "hello"), FileKind::Unknown);
+    }
+
+    /// G4-12: a Protel layer extension beats a project name ending in `outline`; generic word
+    /// names are recognised.
+    #[test]
+    fn word_names_and_protel_extensions() {
+        for (name, layer) in [
+            ("led_outline.GTL", Layer::TOP_COPPER),
+            ("proj-profile.GBL", Layer::BOTTOM_COPPER),
+            ("led_outline.gm1", Layer::BoardOutline),
+            ("copper_top.gbr", Layer::TOP_COPPER),
+            ("copper_bottom.gbr", Layer::BOTTOM_COPPER),
+            ("Bottom.gbr", Layer::BOTTOM_COPPER),
+            ("TOP.art", Layer::TOP_COPPER),
+            ("soldermask_top.gbr", Layer::SolderMask(Side::Top)),
+            ("silkscreen_top.gbr", Layer::Silkscreen(Side::Top)),
+            ("TopSilk.gbr", Layer::Silkscreen(Side::Top)),
+            ("solderpaste_top.gbr", Layer::SolderPaste(Side::Top)),
+            ("BoardOutline.gbr", Layer::BoardOutline),
+            ("top.gto", Layer::Silkscreen(Side::Top)),
+        ] {
+            assert_eq!(from_name(name), Some(layer), "{name}");
+        }
+        for name in ["my_board_top.gbr", "topology.gbr", "board.gbr"] {
+            assert_eq!(from_name(name), None, "{name}");
+        }
     }
 
     #[test]

@@ -197,6 +197,8 @@ fn read_layers<'a>(
     }
 
     let mut interner = NetInterner::new(&board);
+    // Dark regions of the layers the outline comes from: a profile may be written as a region.
+    let mut regions: Vec<(Layer, Shape)> = Vec::new();
     let mut claimed: Vec<(Layer, &str)> = Vec::new();
     for art in &mut artwork {
         let layer = art.layer;
@@ -247,6 +249,10 @@ fn read_layers<'a>(
             items
         };
         for it in items {
+            if it.region && !it.clear && matches!(layer, Layer::BoardOutline | Layer::Mechanical(1))
+            {
+                regions.push((layer, it.shape.clone()));
+            }
             let net = it
                 .net
                 .as_deref()
@@ -292,7 +298,7 @@ fn read_layers<'a>(
         .max(drill_count);
     refit_guessed_formats(&board, &mut drills, &mut design);
     add_holes(&mut board, &drills);
-    assemble_outline(&mut board, &mut design);
+    assemble_outline(&mut board, &regions, &mut design);
     design.board = Some(board);
     design
 }
@@ -565,39 +571,49 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
     }
 }
 
-/// Assembles the board outline from the profile layer (or, without one, from mechanical layer
-/// 1). Profile drawings stay in `graphics` as well, as the KiCad reader keeps `Edge.Cuts`.
-/// Only stroked, dark drawings take part: flashes, regions and zero-length draws do not.
-/// When the profile does not close, its bounding box becomes the outline, closed contours
-/// become cut-outs, and one warning says so.
-fn assemble_outline(board: &mut Board, design: &mut Design) {
-    let strokes = |layer: Layer| -> Vec<Shape> {
+/// Assembles the board outline from the profile layer (or, when that has nothing to build it
+/// from, from mechanical layer 1). Profile drawings stay in `graphics` as well, as the KiCad
+/// reader keeps `Edge.Cuts`. Stroked, dark drawings and dark regions take part; flashes and
+/// zero-length draws do not. When the profile does not close, closed contours that cover most
+/// of the drawing are kept (the open strokes are notes or dimensions beside the board);
+/// otherwise the bounding box becomes the outline and the closed contours become cut-outs.
+/// Either way one warning says so.
+fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut Design) {
+    let shapes_of = |layer: Layer| -> Vec<Shape> {
         board
             .graphics
             .iter()
             .filter(|g| g.layer == layer && !g.clear && !g.filled)
             .map(|g| g.shape.clone())
+            .chain(
+                regions
+                    .iter()
+                    .filter(|(l, _)| *l == layer)
+                    .map(|(_, s)| s.clone()),
+            )
             .collect()
     };
-    let has_profile = board.layers.iter().any(|l| l.layer == Layer::BoardOutline);
-    if !has_profile {
-        let shapes = strokes(Layer::Mechanical(1));
+    let shapes = shapes_of(Layer::BoardOutline);
+    if shapes.is_empty() {
+        let shapes = shapes_of(Layer::Mechanical(1));
         if shapes.is_empty() {
             return;
         }
         let o = outline::assemble(&shapes, outline::DEFAULT_TOLERANCE);
         if !o.outlines.is_empty() {
+            let has_profile = board.layers.iter().any(|l| l.layer == Layer::BoardOutline);
             design.diagnostics.push(Diagnostic::info(
                 "gerber.layers.outline-from-mechanical",
-                "no profile layer; the board outline is taken from mechanical layer 1",
+                if has_profile {
+                    "the profile layer has nothing to build an outline from; the board outline \
+                     is taken from mechanical layer 1"
+                } else {
+                    "no profile layer; the board outline is taken from mechanical layer 1"
+                },
             ));
             board.outlines = o.outlines;
             board.cutouts = o.cutouts;
         }
-        return;
-    }
-    let shapes = strokes(Layer::BoardOutline);
-    if shapes.is_empty() {
         return;
     }
     let o = outline::assemble(&shapes, outline::DEFAULT_TOLERANCE);
@@ -610,13 +626,16 @@ fn assemble_outline(board: &mut Board, design: &mut Design) {
     for s in &shapes {
         all.union(&s.bbox());
     }
+    let area = |b: &BBox| b.width() as f64 * b.height() as f64;
     let covered = o.outlines.iter().any(|c| {
         let b = c.bbox();
         let t = outline::DEFAULT_TOLERANCE;
+        // Covers the whole drawing, or most of it: what is left open lies beside the board.
         b.min.x - t <= all.min.x
             && b.min.y - t <= all.min.y
             && b.max.x + t >= all.max.x
             && b.max.y + t >= all.max.y
+            || area(&b) >= area(&all) / 2.0
     });
     let mut message = format!(
         "board outline does not close: {} drawing(s) in {} open chain(s)",
@@ -1007,6 +1026,55 @@ mod set_tests {
         assert!(b.nets.iter().all(|n| !n.name.is_empty()));
         assert_eq!(b.graphics[8].net, b.graphics[1].net);
         assert_eq!(b.graphics[200].net, None);
+    }
+
+    /// G4-4: an outline that closes, with a dimension line drawn beside it on the profile
+    /// layer, stays the board.
+    #[test]
+    fn open_strokes_beside_a_closed_outline_are_not_the_board() {
+        let dim = "%FSLAX46Y46*%%MOMM*%%ADD10C,0.1*%D10*X0Y0D02*X50000000Y0D01*\
+            X50000000Y30000000D01*X0Y30000000D01*X0Y0D01*\
+            X0Y-5000000D02*X50000000Y-5000000D01*X0Y-4000000D02*X0Y-6000000D01*M02*";
+        let d = set(&[("dim.GKO", dim)]);
+        assert_eq!(codes(&d), ["gerber.layers.open-outline"]);
+        let b = d.board.unwrap();
+        assert_eq!(b.outlines.len(), 1);
+        assert!(b.cutouts.is_empty(), "{:?}", b.cutouts);
+        let bb = b.outlines[0].bbox();
+        assert_eq!((bb.width(), bb.height()), (50_000_000, 30_000_000));
+    }
+
+    /// G4-5: a profile written as a region is the outline; a flash is not.
+    #[test]
+    fn a_profile_region_is_the_outline() {
+        let region = "%TF.FileFunction,Profile,NP*%%FSLAX46Y46*%%MOMM*%%ADD10C,0.1*%G36*\
+            X0Y0D02*G01X50000000Y0D01*X50000000Y30000000D01*X0Y30000000D01*X0Y0D01*G37*M02*";
+        let d = set(&[("r-Edge_Cuts.gbr", region)]);
+        assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+        let b = d.board.unwrap();
+        assert_eq!(b.outlines.len(), 1);
+        let bb = b.outlines[0].bbox();
+        assert_eq!((bb.width(), bb.height()), (50_000_000, 30_000_000));
+        let flash = "%TF.FileFunction,Profile,NP*%%FSLAX46Y46*%%MOMM*%%ADD10R,50X30*%D10*\
+            X0Y0D03*M02*";
+        let b = set(&[("f-Edge_Cuts.gbr", flash)]).board.unwrap();
+        assert!(b.outlines.is_empty(), "{:?}", b.outlines);
+    }
+
+    /// G4-6: an empty profile file does not block the mechanical layer 1 outline.
+    #[test]
+    fn an_empty_profile_falls_back_to_mechanical_one() {
+        let rect = "%FSLAX46Y46*%%MOMM*%%ADD10C,0.1*%D10*X0Y0D02*X10000000Y0D01*\
+            X10000000Y5000000D01*X0Y5000000D01*X0Y0D01*M02*";
+        let empty = "%FSLAX46Y46*%%MOMM*%M02*";
+        let d = set(&[("b.GTL", FLASH), ("b.GM1", rect), ("b.GKO", empty)]);
+        assert_eq!(codes(&d), ["gerber.layers.outline-from-mechanical"]);
+        assert!(
+            d.diagnostics[0]
+                .message
+                .contains("profile layer has nothing")
+        );
+        assert_eq!(d.board.unwrap().outlines.len(), 1);
     }
 
     /// G4-1: a set whose only outer copper is the bottom still has the bottom in its stack.

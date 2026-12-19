@@ -41,6 +41,7 @@ const MATCH_TOLERANCE: Coord = 50_000;
 pub(crate) fn assign(
     board: &mut Board,
     netlists: &[(&str, Netlist)],
+    kicad: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     if netlists.is_empty() {
@@ -57,13 +58,6 @@ pub(crate) fn assign(
             format!("{file}: more than one netlist; all are used"),
         ));
     }
-    // Every net of the netlist is listed, used by artwork or not.
-    let mut interner = NetInterner::new(board);
-    for (_, n) in netlists {
-        for name in n.nets() {
-            interner.intern(board, name);
-        }
-    }
     let points: Vec<&TestPoint> = netlists.iter().flat_map(|(_, n)| &n.points).collect();
     let count = board.copper_layer_count.max(1);
 
@@ -72,11 +66,14 @@ pub(crate) fn assign(
     let map = |p: Point| transform.apply(p);
 
     // Seeds: (layer, point, search radius, net).
-    let mut seeds: Vec<(Layer, Point, Coord, usize)> = Vec::new();
+    let mut seeds: Vec<(Layer, Point, Coord, &str)> = Vec::new();
     let positive: Vec<Layer> = copper_layers(board);
     let mut unplaced = Vec::new();
+    // Some writers use A02 for the back regardless of stack size. A03 or
+    // higher indicates physical layer numbering, including embedded pads.
+    let physical_access = points.iter().any(|p| p.access.is_some_and(|a| a > 2));
     for p in &points {
-        let Some(net) = p.net.as_deref().and_then(|n| interner.intern(board, n)) else {
+        let Some(net) = p.net.as_deref() else {
             continue;
         };
         if p.hole.is_some_and(|h| h.plated == Some(false)) || p.kind % 100 == 67 {
@@ -103,9 +100,7 @@ pub(crate) fn assign(
         } else {
             let layer = match p.access {
                 Some(1) | None => Layer::TOP_COPPER,
-                // A surface pad is on an outer side; writers number the bottom 2 or the
-                // layer count.
-                Some(_) if p.kind % 100 == 27 => Layer::BOTTOM_COPPER,
+                Some(2) if p.kind % 100 == 27 && !physical_access => Layer::BOTTOM_COPPER,
                 Some(n) => crate::copper_number(n, count),
             };
             seeds.push((layer, at, land, net));
@@ -113,7 +108,7 @@ pub(crate) fn assign(
         unplaced.push((first..seeds.len(), p));
     }
     for c in netlists.iter().flat_map(|(_, n)| &n.conductors) {
-        let Some(net) = c.net.as_deref().and_then(|n| interner.intern(board, n)) else {
+        let Some(net) = c.net.as_deref() else {
             continue;
         };
         let layer = crate::copper_number(c.layer.max(1), count);
@@ -126,7 +121,8 @@ pub(crate) fn assign(
     let holes: Vec<(Point, Coord, LayerSpan)> = board
         .holes
         .iter()
-        .filter(|h| h.drill.plated && h.drill.slot_length.is_none())
+        // A plated slot also connects the lands at its centre.
+        .filter(|h| h.drill.plated)
         .map(|h| {
             (
                 h.position,
@@ -177,24 +173,38 @@ pub(crate) fn assign(
     }
 
     // 4. Seeds per island.
-    let mut nets_of: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-    let mut add = |root: usize, net: usize| {
-        let v = nets_of.entry(root).or_default();
-        match v.iter_mut().find(|(n, _)| *n == net) {
-            Some(e) => e.1 += 1,
-            None => v.push((net, 1)),
-        }
-    };
-    for (k, s) in seeds.iter().enumerate() {
-        if let Some(o) = seed_owner[k] {
-            add(islands.find(o), s.3);
-        }
-    }
+    let mut nets_of: HashMap<usize, Vec<usize>> = HashMap::new();
     for (i, g) in board.graphics.iter().enumerate() {
-        if let Some(net) = g.net
+        if !g.clear
+            && let Some(net) = g.net
             && positive.contains(&g.layer)
         {
-            add(islands.find(i), net);
+            add_net(&mut nets_of, islands.find(i), net);
+        }
+    }
+    let placed: Vec<_> = seeds
+        .iter()
+        .zip(&seed_owner)
+        .filter_map(|(s, &owner)| Some((islands.find(owner?), s.3)))
+        .collect();
+    let mut interner = NetInterner::new(board);
+    let aliases = if kicad && !nets_of.is_empty() {
+        kicad_aliases(board, &placed, &nets_of, &interner)
+    } else {
+        HashMap::new()
+    };
+    // List every IPC net, including unplaced ones, but don't duplicate X2 nets
+    // under the abbreviated names written to the IPC file.
+    for (_, n) in netlists {
+        for name in n.nets() {
+            if !aliases.contains_key(name) {
+                interner.intern(board, name);
+            }
+        }
+    }
+    for (root, name) in placed {
+        if let Some(net) = aliases.get(name).copied().or_else(|| interner.get(name)) {
+            add_net(&mut nets_of, root, net);
         }
     }
     let missed = unplaced
@@ -218,10 +228,8 @@ pub(crate) fn assign(
         if nets.len() > 1 {
             short_count += 1;
             if shorts.len() < 5 {
-                let mut names: Vec<&str> = nets
-                    .iter()
-                    .map(|(n, _)| board.nets[*n].name.as_str())
-                    .collect();
+                let mut names: Vec<&str> =
+                    nets.iter().map(|n| board.nets[*n].name.as_str()).collect();
                 names.sort_unstable();
                 let more = names.len().saturating_sub(4);
                 let mut text = names[..names.len().min(4)].join(" + ");
@@ -238,7 +246,7 @@ pub(crate) fn assign(
         if g.net.is_some() || g.clear || !positive.contains(&g.layer) {
             continue;
         }
-        if let Some([(net, _)]) = nets_of.get(&islands.find(i)).map(Vec::as_slice) {
+        if let Some([net]) = nets_of.get(&islands.find(i)).map(Vec::as_slice) {
             g.net = Some(*net);
         }
     }
@@ -255,7 +263,7 @@ pub(crate) fn assign(
     if board.negative_planes.is_empty() {
         let mut roots: HashMap<usize, Vec<usize>> = HashMap::new();
         for (root, nets) in &nets_of {
-            for (net, _) in nets {
+            for net in nets {
                 roots.entry(*net).or_default().push(*root);
             }
         }
@@ -292,6 +300,63 @@ pub(crate) fn assign(
         ));
     }
     outline_from_netlist(board, netlists, &transform, &file, diagnostics);
+}
+
+fn add_net(nets: &mut HashMap<usize, Vec<usize>>, root: usize, net: usize) {
+    let ids = nets.entry(root).or_default();
+    if !ids.contains(&net) {
+        ids.push(net);
+    }
+}
+
+/// KiCad 10 uppercases names and keeps the last 14 bytes. On collisions it
+/// uses the last ten plus `#1`, `#2`, etc. KiCad 11 can also truncate an `NNAME`
+/// value to its last 58 bytes. Only reconcile names backed by a one-to-one
+/// pairing on the actual copper. An exact name always keeps its identity.
+fn kicad_aliases<'a>(
+    board: &Board,
+    placed: &[(usize, &'a str)],
+    x2: &HashMap<usize, Vec<usize>>,
+    interner: &NetInterner,
+) -> HashMap<&'a str, usize> {
+    fn record<K: std::hash::Hash + Eq, V: Copy + Eq>(
+        map: &mut HashMap<K, Option<V>>,
+        key: K,
+        value: V,
+    ) {
+        let slot = map.entry(key).or_insert(Some(value));
+        if *slot != Some(value) {
+            *slot = None;
+        }
+    }
+    let mut candidates = HashMap::new();
+    let mut reverse = HashMap::new();
+    for &(root, name) in placed {
+        if let Some(nets) = x2.get(&root) {
+            for &id in nets {
+                record(&mut candidates, name, id);
+                record(&mut reverse, id, name);
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter_map(|(name, id)| {
+            let id = id?;
+            if reverse[&id] != Some(name) || interner.get(name).is_some() {
+                return None;
+            }
+            let full = &board.nets[id].name;
+            let upper = full.to_ascii_uppercase();
+            let alias = upper == name
+                || name.len() == 14 && upper.ends_with(name)
+                || name.len() == 58 && full.ends_with(name)
+                || name.rsplit_once('#').is_some_and(|(tail, number)| {
+                    tail.len() == 10 && number.parse::<u32>().is_ok() && upper.ends_with(tail)
+                });
+            alias.then_some((name, id))
+        })
+        .collect()
 }
 
 /// Positive copper layers that have artwork, top to bottom.
@@ -407,17 +472,14 @@ impl PointSet {
         Self { cells }
     }
 
-    fn has_near(&self, p: Point) -> bool {
+    fn nearest_offset(&self, p: Point) -> Option<Point> {
         let (cx, cy) = (p.x.div_euclid(Self::CELL), p.y.div_euclid(Self::CELL));
-        (-1..=1).any(|dx| {
-            (-1..=1).any(|dy| {
-                self.cells.get(&(cx + dx, cy + dy)).is_some_and(|v| {
-                    v.iter().any(|q| {
-                        (q.x - p.x).abs() <= MATCH_TOLERANCE && (q.y - p.y).abs() <= MATCH_TOLERANCE
-                    })
-                })
-            })
-        })
+        (-1..=1)
+            .flat_map(|dx| (-1..=1).filter_map(move |dy| self.cells.get(&(cx + dx, cy + dy))))
+            .flatten()
+            .map(|q| Point::new(q.x - p.x, q.y - p.y))
+            .filter(|d| d.x.abs() <= MATCH_TOLERANCE && d.y.abs() <= MATCH_TOLERANCE)
+            .min_by_key(|d| d.x * d.x + d.y * d.y)
     }
 }
 
@@ -438,7 +500,11 @@ fn align(
     let step = points.len().div_ceil(400).max(1);
     let sample: Vec<Point> = points.iter().step_by(step).map(|p| p.position).collect();
     let score = |t: Transform| {
-        sample.iter().filter(|&&p| set.has_near(t.apply(p))).count() as f64 / sample.len() as f64
+        sample
+            .iter()
+            .filter(|&&p| set.nearest_offset(t.apply(p)).is_some())
+            .count() as f64
+            / sample.len() as f64
     };
     let identity = score(Transform::IDENTITY);
     if identity >= 0.5 {
@@ -487,8 +553,28 @@ fn align(
             }
         }
     }
-    let (s, t) = best;
+    let (mut s, mut t) = best;
     if s >= 0.5 && s >= identity + 0.2 {
+        // The vote finds a bin, not the origin. Refine its centre using the
+        // median residual so IPC rounding and non-centred pads don't bias it.
+        let (mut xs, mut ys): (Vec<_>, Vec<_>) = sample
+            .iter()
+            .filter_map(|&p| set.nearest_offset(t.apply(p)))
+            .map(|d| (d.x, d.y))
+            .unzip();
+        let mid = xs.len() / 2;
+        let refined = Transform {
+            shift: Point::new(
+                t.shift.x + *xs.select_nth_unstable(mid).1,
+                t.shift.y + *ys.select_nth_unstable(mid).1,
+            ),
+            ..t
+        };
+        let refined_score = score(refined);
+        if refined_score >= s {
+            t = refined;
+            s = refined_score;
+        }
         let mut how = Vec::new();
         if t.mirror_x {
             how.push("mirrored in X".to_owned());

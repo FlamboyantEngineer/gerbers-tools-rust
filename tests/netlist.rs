@@ -259,6 +259,12 @@ fn a_shifted_or_mirrored_netlist_is_lined_up() {
     for (name, f) in moves {
         let (b, diags) = board_with(&moved(&text, f));
         check_nets(&b);
+        if name == "shift" {
+            assert!(
+                diags.iter().any(|d| d.contains("(-100.000, 50.000) mm")),
+                "{diags:#?}"
+            );
+        }
         assert!(
             diags.iter().any(|d| d.contains("gerber.netlist.aligned")),
             "{name}: {diags:#?}"
@@ -557,4 +563,227 @@ P  NNAME1 A_VERY_LONG_NET_NAME_HERE\n\
     assert_eq!(o.paths[0].len(), 5);
     assert_eq!(o.paths[0][0], ecad_model::Point::ZERO);
     assert_eq!(o.paths[0][4], ecad_model::Point::ZERO);
+}
+
+#[test]
+fn altium_groups_only_matching_sibling_outputs() {
+    let paths = [
+        "fab/Gerber/Board_A_Copper_Signal_Top.gbr",
+        "fab/Gerber/Board_A_Copper_Signal_Bot.gbr",
+        "fab/Gerber/Board_A_Legend_Top.gbr",
+        "fab/Gerber/Board_A_Paste_Top_1.gbr",
+        "fab/Gerber/Board_A_Soldermask_Bot.gbr",
+        "fab/Gerber/Board_A_Profile.gbr",
+        "fab/NC Drill/Board_A.TXT",
+        "fab/Test Points/Fabrication Testpoint Report for Board_A.ipc",
+        "fab/Gerber/B_Copper_Signal_Top.gbr",
+        "fab/Gerber/B_Copper_Signal_Bot.gbr",
+        "fab/NC Drill/B.TXT",
+        "fab/Test Points/Fabrication Testpoint Report for B.ipc",
+        "fab/NC Drill/notes.txt",
+        "other/NC Drill/Board_A.TXT",
+        "other/Test Points/Fabrication Testpoint Report for Board_A.ipc",
+    ]
+    .map(str::to_owned);
+    let groups = group_files(&paths, |_| None);
+    assert_eq!(groups.len(), 3, "{groups:?}");
+    for (name, expected) in [("Board_A", &paths[..8]), ("B", &paths[8..12])] {
+        let group = groups
+            .iter()
+            .find(|g| g.name == name && g.path.starts_with("fab/"))
+            .unwrap();
+        assert_eq!(group.documents.len(), expected.len());
+        assert!(expected.iter().all(|p| group.documents.contains(p)));
+    }
+    assert_eq!(groups[2].documents, paths[14..]);
+}
+
+const LAND: &str = "%FSLAX46Y46*%%MOMM*%%ADD10C,1*%D10*X1000000Y1000000D03*M02*";
+
+#[test]
+fn altium_embedded_pads_use_physical_access_layers() {
+    // A resistor on Mid-Layer 2 can sit directly over a bottom-side pour.
+    let files = [
+        "A_Copper_Signal_Top.gbr",
+        "A_Copper_Signal_1.gbr",
+        "A_Copper_Signal_2.gbr",
+        "A_Copper_Signal_Bot.gbr",
+    ]
+    .map(|name| SourceFile { name, text: LAND });
+    let mut files = files.to_vec();
+    files.push(SourceFile {
+        name: "A.ipc",
+        text: "P  UNITS CUST 1\n\
+327MID1             R1    -1         PA02X 001000Y 001000X0500Y0500\n\
+327MID2             R2    -1         PA03X 001000Y 001000X0500Y0500\n\
+327GND              J1    -1         PA04X 001000Y 001000X0500Y0500\n999\n",
+    });
+    let d = read_group(&files).unwrap();
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    let b = d.board.unwrap();
+    assert_eq!(b.copper_layer_count, 4);
+    for (layer, name) in [
+        (Layer::Copper(1), "MID1"),
+        (Layer::Copper(2), "MID2"),
+        (Layer::BOTTOM_COPPER, "GND"),
+    ] {
+        assert_eq!(net_at(&b, layer, 1., 1.).as_deref(), Some(name));
+    }
+    // Older two-side numbering still means bottom on this four-layer stack.
+    files.last_mut().unwrap().text =
+        "P  UNITS SI\n327BACK             R1    -1          A02X+001000Y+001000\n999\n";
+    let b = read_set(&files).board.unwrap();
+    assert_eq!(
+        net_at(&b, Layer::BOTTOM_COPPER, 1., 1.).as_deref(),
+        Some("BACK")
+    );
+}
+
+#[test]
+fn kicad_short_aliases_keep_pin_and_name() {
+    let n = ipc356::read(
+        "P  UNITS SI\nP  NNAMEM001Z /Subsheet/Clock_123\n\
+327M001Z            U1    -A1         A01X+001000Y-002000X0500Y0500\n999\n",
+    );
+    assert!(n.warnings.is_empty(), "{:?}", n.warnings);
+    assert_eq!(n.units, Units::Millimetre);
+    assert_eq!(n.nets(), ["/Subsheet/Clock_123"]);
+    let p = &n.points[0];
+    assert_eq!((p.refdes.as_str(), p.pin.as_str()), ("U1", "A1"));
+    assert_eq!(p.position, ecad_model::Point::from_mm(1., -2.));
+}
+
+#[test]
+fn kicad_x2_names_need_matching_copper_and_unambiguous_abbreviations() {
+    let read = |full: &str, short: &str, extra: &str| {
+        let top = LAND
+            .replace(
+                "D10*",
+                &format!("%TF.GenerationSoftware,KiCad,Pcbnew,10*%D10*%TO.N,{full}*%"),
+            )
+            .replace("M02*", "%TD*%X1000000Y1000000D02*X2000000Y1000000D01*M02*");
+        let ipc = format!(
+            "P  UNITS CUST 1\n327{short:<17}U1    -1          A01X+001000Y+001000\n{extra}999\n"
+        );
+        read_set(&[
+            SourceFile {
+                name: "test.gtl",
+                text: &top,
+            },
+            SourceFile {
+                name: "test.ipc",
+                text: &ipc,
+            },
+        ])
+    };
+    for (full, short) in [
+        ("Net-(D1-K)", "NET-(D1-K)"),
+        ("/main/Power_control1", "POWER_CONTROL1"),
+        ("unconnected-(J2-Pin-PadMP)", "PIN-PADMP)#1"),
+    ] {
+        let d = read(full, short, "");
+        assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+        let b = d.board.unwrap();
+        assert_eq!(b.nets.len(), 1);
+        assert_eq!(
+            net_at(&b, Layer::TOP_COPPER, 1.8, 1.).as_deref(),
+            Some(full)
+        );
+    }
+    // A long KiCad 11 alias can itself be truncated in the parameter field.
+    let long = format!("unconnected-{}", "a".repeat(58));
+    let d = read(&long, "M0000", &format!("P  NNAMEM0000 {}\n", &long[12..]));
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    assert_eq!(d.board.unwrap().nets.len(), 1);
+    for d in [
+        read("Net-(D1-K)", "OTHER", ""),
+        read("/main/Power_control1", "CONTROL1", ""),
+        read(
+            "Mixed",
+            "MIXED",
+            "327Mixed            U2    -1          A01X+001000Y+001000\n",
+        ),
+    ] {
+        assert!(
+            d.diagnostics
+                .iter()
+                .any(|d| d.code == "gerber.netlist.short")
+        );
+        assert_eq!(net_at(&d.board.unwrap(), Layer::TOP_COPPER, 1.8, 1.), None);
+    }
+}
+
+#[test]
+fn plated_slots_join_copper_across_the_stack() {
+    let ipc = "P  UNITS CUST 1\n327GND              J1    -1          A01X+001000Y+001000\n999\n";
+    for (name, expected) in [("test-PTH.drl", Some("GND")), ("test-NPTH.drl", None)] {
+        let d = read_set(&[
+            SourceFile {
+                name: "test.gtl",
+                text: LAND,
+            },
+            SourceFile {
+                name: "test.gbl",
+                text: LAND,
+            },
+            SourceFile {
+                name,
+                text: "M48\nMETRIC,TZ\nT1C0.3\n%\nT1\nX0.8Y1.0G85X1.2Y1.0\nM30\n",
+            },
+            SourceFile {
+                name: "test.d356",
+                text: ipc,
+            },
+        ]);
+        let b = d.board.unwrap();
+        assert!(b.holes[0].drill.slot_length.is_some());
+        assert_eq!(
+            net_at(&b, Layer::BOTTOM_COPPER, 1., 1.).as_deref(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn hatched_pour_stays_connected_beside_negative_plane() {
+    let hatch = "%FSLAX46Y46*%%MOMM*%%ADD10C,0.2*%D10*\
+X1000000Y1000000D02*X3000000D01*Y3000000D02*X1000000D01*\
+X2000000Y500000D02*Y3500000D01*M02*";
+    let d = read_set(&[
+        SourceFile {
+            name: "test.gtl",
+            text: hatch,
+        },
+        SourceFile {
+            name: "test.GP1",
+            text: LAND,
+        },
+        SourceFile {
+            name: "test.gbl",
+            text: LAND,
+        },
+        SourceFile {
+            name: "test.ipc",
+            text: "P  UNITS CUST 1\n\
+327GND              J1    -1          A01X+001000Y+001000\n\
+327VCC              J2    -1          A03X+001000Y+001000\n999\n",
+        },
+    ]);
+    let b = d.board.unwrap();
+    assert_eq!(
+        d.diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect::<Vec<_>>(),
+        ["gerber.netlist.negative-planes"]
+    );
+    assert_eq!(
+        net_at(&b, Layer::TOP_COPPER, 2.5, 3.).as_deref(),
+        Some("GND")
+    );
+    assert_eq!(net_at(&b, Layer::Copper(1), 1., 1.), None);
+    assert_eq!(
+        net_at(&b, Layer::BOTTOM_COPPER, 1., 1.).as_deref(),
+        Some("VCC")
+    );
 }

@@ -30,6 +30,8 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
 - Gerber job files (`.gbrjob`) with ordered layer functions and companion drills.
   Call `group_files` to discover sets from workspace-relative paths, then `read_group`
   with the documents in one group to load its artwork and drills.
+  Use `read_group_with_test_points` to also get the IPC-D-356 points with the
+  same net names as the copper, including resolved KiCad X2 abbreviations.
 - The outline layer is assembled into board outlines and cut-outs; its drawings stay on the
   board outline layer too. An outline that does not close is reported.
 - IPC-D-356 and IPC-D-356A netlists (`.ipc`, `.d356`, `.356`, or any file that reads as one)

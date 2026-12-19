@@ -37,15 +37,15 @@ const COARSE_PITCH: f64 = 40_000.0;
 const MATCH_TOLERANCE: Coord = 50_000;
 
 /// Assigns the nets of `netlists` to the copper graphics of `board` and adds the netlist's
-/// diagnostics. `names` name the netlist files for messages.
+/// diagnostics. Return the IPC names that were unambiguously reconciled to X2 nets.
 pub(crate) fn assign(
     board: &mut Board,
     netlists: &[(&str, Netlist)],
     kicad: bool,
     diagnostics: &mut Vec<Diagnostic>,
-) {
+) -> HashMap<String, usize> {
     if netlists.is_empty() {
-        return;
+        return HashMap::new();
     }
     let file = netlists
         .iter()
@@ -311,6 +311,10 @@ pub(crate) fn assign(
         ));
     }
     outline_from_netlist(board, netlists, &transform, &file, diagnostics);
+    aliases
+        .into_iter()
+        .map(|(name, id)| (name.to_owned(), id))
+        .collect()
 }
 
 fn add_net(nets: &mut HashMap<usize, Vec<usize>>, root: usize, net: usize) {

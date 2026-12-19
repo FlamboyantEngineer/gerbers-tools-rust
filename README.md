@@ -25,6 +25,8 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
   arcs and Excellon routed arcs both become chains of slots. When both files describe
   the same hole or slot on the same copper span, the Excellon entry takes precedence.
 - Layer identification from X2 `FileFunction`, then KiCad, Protel/Altium and Eagle file names.
+  Altium's descriptive `_Copper_Signal_*` files in `Gerber` can be grouped with matching
+  drill and testpoint files in the sibling `NC Drill` and `Test Points` directories.
 - Gerber job files (`.gbrjob`) with ordered layer functions and companion drills.
   Call `group_files` to discover sets from workspace-relative paths, then `read_group`
   with the documents in one group to load its artwork and drills.
@@ -40,6 +42,10 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
   by matching its points to pads and holes, with a note. `BOARD_EDGE` outlines (`389`) supply
   the board outline when there is no profile layer. `gerber_tools::ipc356::read` gives the
   records themselves (designators, pins, access side, hole sizes). Negative planes get no nets.
+  Embedded pads can name an inner layer, and plated slots connect lands at their centre.
+  For KiCad artwork with X2 net names, an abbreviated IPC name uses the full X2 spelling
+  when the names correspond one-to-one on the same copper. Without X2, names keep the
+  spelling available in the IPC file.
 - Each copper file gets its own layer; negative planes (`FilePolarity`, `.GP<n>`) are listed
   in `Board::negative_planes`.
 

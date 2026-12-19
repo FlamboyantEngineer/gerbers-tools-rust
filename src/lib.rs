@@ -391,7 +391,15 @@ fn read_layers<'a>(
     refit_guessed_formats(&board, &mut drills, &mut design);
     add_holes(&mut board, &drills);
     assemble_outline(&mut board, &regions, &mut design);
-    netlist::assign(&mut board, &netlists, &mut design.diagnostics);
+    let kicad = artwork.iter().any(|a| {
+        a.layer.is_copper()
+            && a.image
+                .file_attributes
+                .get("GenerationSoftware")
+                .and_then(|v| v.first())
+                .is_some_and(|vendor| vendor.eq_ignore_ascii_case("KiCad"))
+    });
+    netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
     design.board = Some(board);
     design
 }

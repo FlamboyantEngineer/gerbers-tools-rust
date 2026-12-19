@@ -227,6 +227,15 @@ pub fn read(text: &str) -> Netlist {
                     ),
                 }
             } else if key.starts_with("NNAME") && !value.is_empty() {
+                // KiCad 11 writes e.g. "P  NNAMEM0000 <name>" but uses M0000
+                // in the net field. Other writers use the entire parameter key.
+                if let Some(id) = key.strip_prefix("NNAME")
+                    && id.len() == 5
+                    && id.starts_with('M')
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    aliases.insert(id.to_owned(), value.to_owned());
+                }
                 aliases.insert(key, value.to_owned());
             }
             continue;

@@ -1,6 +1,9 @@
 //! Group fabrication files by manifest and board name, without opening artwork.
 
-use crate::{SourceFile, layers::is_gerber_extension};
+use crate::{
+    SourceFile,
+    layers::{altium_layer, is_gerber_extension},
+};
 use ecad_model::Design;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -127,8 +130,21 @@ fn group_name<'a>(path: &'a str, artwork: &BTreeSet<(&str, String)>) -> &'a str 
 }
 
 fn board_name_of_layer(path: &str) -> &str {
+    const REPORT: &str = "Fabrication Testpoint Report for ";
     let file = file_name(path);
     let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+    if ext(path).eq_ignore_ascii_case("gbr")
+        && let Some((board, _)) = altium_layer(stem)
+    {
+        return board;
+    }
+    if is_netlist(path)
+        && let Some((prefix, board)) = stem.split_at_checked(REPORT.len())
+        && prefix.eq_ignore_ascii_case(REPORT)
+        && !board.is_empty()
+    {
+        return board;
+    }
     let Some((head, last)) = stem.rsplit_once(SEP).filter(|(s, _)| !s.is_empty()) else {
         return stem;
     };
@@ -192,17 +208,44 @@ fn board_name_of_layer(path: &str) -> &str {
 struct Sources<'a> {
     paths: BTreeSet<&'a str>,
     folded: BTreeMap<String, Option<&'a str>>,
+    // Altium puts the drill and test report beside the Gerber directory.
+    companion_dirs: BTreeMap<&'a str, &'a str>,
 }
 impl<'a> Sources<'a> {
     fn new(paths: impl Iterator<Item = &'a str> + Clone) -> Self {
         let mut sources = Self::default();
         let artwork = artwork_names(paths.clone());
+        let mut gerbers = BTreeMap::new();
+        for &(dir, ref name) in &artwork {
+            if file_name(dir).eq_ignore_ascii_case("Gerber") {
+                gerbers
+                    .entry((folder(dir), name.as_str()))
+                    .and_modify(|d| *d = None)
+                    .or_insert(Some(dir));
+            }
+        }
+        for path in paths.clone().filter(|p| valid_path(p)) {
+            let dir = folder(path);
+            let sub = file_name(dir);
+            let drill = sub.eq_ignore_ascii_case("NC Drill") && is_drill_extension(ext(path));
+            let report = sub.eq_ignore_ascii_case("Test Points") && is_netlist(path);
+            if !drill && !report {
+                continue;
+            }
+            let name = board_name(path).to_lowercase();
+            if let Some(&Some(dest)) = gerbers.get(&(folder(dir), name.as_str()))
+                && !artwork.contains(&(dir, name))
+            {
+                sources.companion_dirs.insert(path, dest);
+            }
+        }
         let is_source = |p: &str| {
             let e = ext(p);
             is_gerber_extension(e)
                 || is_netlist(p)
                 || is_drill_extension(e)
                     && (!e.eq_ignore_ascii_case("txt")
+                        || sources.companion_dirs.contains_key(p)
                         || artwork.contains(&(folder(p), group_name(p, &artwork).to_lowercase())))
         };
         for path in paths.filter(|p| valid_path(p) && is_source(p)) {
@@ -383,7 +426,12 @@ pub fn group_files(
     }
     let mut folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for &path in sources.paths.difference(&claimed) {
-        folders.entry(folder(path)).or_default().push(path);
+        let dir = sources
+            .companion_dirs
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| folder(path));
+        folders.entry(dir).or_default().push(path);
     }
     for (job, mut layers) in jobs {
         if !layers.is_empty()

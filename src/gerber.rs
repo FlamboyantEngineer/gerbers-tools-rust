@@ -318,7 +318,7 @@ impl Plotter {
                 if let Some(name) = parts.next() {
                     self.out
                         .file_attributes
-                        .insert(name.to_owned(), parts.map(str::to_owned).collect());
+                        .insert(x2_unescape(name), parts.map(x2_unescape).collect());
                 }
             }
             "TO" => {
@@ -326,8 +326,9 @@ impl Plotter {
                 if parts.next() == Some(".N") {
                     self.net = parts
                         .next()
-                        .filter(|n| !n.is_empty() && *n != "N/C")
-                        .map(|n| self.net_name(n));
+                        .map(x2_unescape)
+                        .filter(|n| !n.is_empty() && n != "N/C")
+                        .map(|n| self.net_name(&n));
                 }
             }
             "TD" => {
@@ -1387,6 +1388,51 @@ fn convex_hull(pts: &mut [Point]) -> Vec<Point> {
     lower
 }
 
+/// Decodes the `\uXXXX` escapes of an X2 attribute field (the writer escapes `\ % * ,` and,
+/// in KiCad, every non-ASCII character). A UTF-16 surrogate pair becomes one character; a
+/// control character is dropped, as in gerbview; a malformed escape stays as written.
+fn x2_unescape(text: &str) -> String {
+    fn unit(s: &str) -> Option<u32> {
+        let hex = s.strip_prefix("\\u")?.get(..4)?;
+        hex.bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| u32::from_str_radix(hex, 16).ok())
+            .flatten()
+    }
+    if !text.contains("\\u") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("\\u") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(hi) = unit(rest) else {
+            out.push('\\');
+            rest = &rest[1..];
+            continue;
+        };
+        let mut used = 6;
+        let code = if (0xD800..0xDC00).contains(&hi)
+            && let Some(lo) = unit(&rest[6..]).filter(|lo| (0xDC00..0xE000).contains(lo))
+        {
+            used = 12;
+            0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+        } else {
+            hi
+        };
+        match char::from_u32(code) {
+            Some(c) if c >= ' ' => out.push(c),
+            Some(_) => {}
+            // A lone surrogate is not a character: keep the escape.
+            None => out.push_str(&rest[..used]),
+        }
+        rest = &rest[used..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1618,6 +1664,24 @@ mod robustness_tests {
 mod behaviour_tests {
     //! Plotting semantics fixed after the review.
     use super::*;
+
+    #[test]
+    fn x2_escapes_are_decoded() {
+        assert_eq!(x2_unescape("A\\u002CB"), "A,B");
+        assert_eq!(x2_unescape("/\\u03A9_sense\\u005C"), "/\u{3a9}_sense\\");
+        assert_eq!(x2_unescape("\\uD83D\\uDE00"), "\u{1f600}");
+        assert_eq!(x2_unescape("x\\u0009y"), "xy");
+        for bad in ["\\u12", "\\uZZZZ", "a\\", "\\uD83Dz", "\\x0041"] {
+            assert_eq!(x2_unescape(bad), bad);
+        }
+        let img = read(
+            "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n%TF.ProjectId,\\u03A9,x*%\n\
+             %ADD10C,1*%\nD10*\n%TO.N,A\\u002CB*%\nX0Y0D03*\nG04 #@! TO.N,\\u00C4*\nX1000000Y0D03*\nM02*\n",
+        );
+        let nets: Vec<_> = img.items.iter().map(|i| i.net.as_deref()).collect();
+        assert_eq!(nets, [Some("A,B"), Some("\u{c4}")]);
+        assert_eq!(img.file_attributes["ProjectId"], ["\u{3a9}", "x"]);
+    }
 
     /// GB14: KiCad writes X2 attributes as `G04 #@!` comments when X2 output is off.
     #[test]

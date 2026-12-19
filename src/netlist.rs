@@ -1,0 +1,841 @@
+//! Gives the copper artwork of a Gerber set the nets of an IPC-D-356 netlist.
+//!
+//! Gerber artwork has no connectivity, and only X2 files carry net names. A netlist names the
+//! net at each pad and via position, so the reader:
+//!
+//! 1. Checks that the netlist lines up with the artwork (pad and via positions against flash
+//!    centres and drill holes). When it does not, it looks for the shift, and a mirror in X or
+//!    Y, that makes them line up, and says so.
+//! 2. Rasterises each positive copper layer, in file order (clear items erase), at a pitch fine
+//!    enough for usual clearances, and joins items that overlap or touch into islands.
+//! 3. Joins islands on different layers through plated holes.
+//! 4. Seeds the islands with the net at each test point (on its access side, or on every layer
+//!    for a plated through hole), at each vertex of a conductor record, and with the X2 net of
+//!    items that already have one.
+//! 5. Gives each copper item without a net the net of its island, when the island has one net.
+//!    An island with more than one net is reported as a short and left without a net; a net
+//!    found on islands that nothing joins is reported as open.
+//!
+//! Negative planes are left as they are: their items are removed copper.
+
+use std::collections::HashMap;
+
+use ecad_model::board::{Board, NetInterner};
+use ecad_model::geometry::{BBox, Coord, Shape};
+use ecad_model::layer::{Layer, LayerSpan};
+use ecad_model::{Diagnostic, Point, outline};
+
+use crate::ipc356::{Netlist, TestPoint};
+
+/// The most pixels one copper layer is rasterised into (64 MiB of owners).
+const MAX_PIXELS: f64 = 16.0e6;
+/// The finest pitch used, in nanometres.
+const MIN_PITCH: f64 = 10_000.0;
+/// Coarser than this, clearances of about 0.1 mm can close up: say so.
+const COARSE_PITCH: f64 = 40_000.0;
+/// How far a test point may lie from a flash centre or hole and still match it.
+const MATCH_TOLERANCE: Coord = 50_000;
+
+/// Assigns the nets of `netlists` to the copper graphics of `board` and adds the netlist's
+/// diagnostics. `names` name the netlist files for messages.
+pub(crate) fn assign(
+    board: &mut Board,
+    netlists: &[(&str, Netlist)],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if netlists.is_empty() {
+        return;
+    }
+    let file = netlists
+        .iter()
+        .map(|(n, _)| *n)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if netlists.len() > 1 {
+        diagnostics.push(Diagnostic::warning(
+            "gerber.netlist.several",
+            format!("{file}: more than one netlist; all are used"),
+        ));
+    }
+    // Every net of the netlist is listed, used by artwork or not.
+    let mut interner = NetInterner::new(board);
+    for (_, n) in netlists {
+        for name in n.nets() {
+            interner.intern(board, name);
+        }
+    }
+    let points: Vec<&TestPoint> = netlists.iter().flat_map(|(_, n)| &n.points).collect();
+    let count = board.copper_layer_count.max(1);
+
+    // 1. Alignment.
+    let transform = align(board, &points, &file, diagnostics);
+    let map = |p: Point| transform.apply(p);
+
+    // Seeds: (layer, point, search radius, net).
+    let mut seeds: Vec<(Layer, Point, Coord, usize)> = Vec::new();
+    let positive: Vec<Layer> = copper_layers(board);
+    let mut unplaced = Vec::new();
+    for p in &points {
+        let Some(net) = p.net.as_deref().and_then(|n| interner.intern(board, n)) else {
+            continue;
+        };
+        if p.hole.is_some_and(|h| h.plated == Some(false)) || p.kind % 100 == 67 {
+            continue;
+        }
+        let at = map(p.position);
+        let land = p.size.0.min(p.size.1).max(0) / 2;
+        let first = seeds.len();
+        if p.is_through() {
+            let radius = land.max(p.hole.map_or(0, |h| h.diameter / 2));
+            seeds.extend(positive.iter().map(|&l| (l, at, radius, net)));
+        } else {
+            let layer = match p.access {
+                Some(1) | None => Layer::TOP_COPPER,
+                // A surface pad is on an outer side; writers number the bottom 2 or the
+                // layer count.
+                Some(_) if p.kind % 100 == 27 => Layer::BOTTOM_COPPER,
+                Some(n) => crate::copper_number(n, count),
+            };
+            seeds.push((layer, at, land, net));
+        }
+        unplaced.push((first..seeds.len(), p));
+    }
+    for c in netlists.iter().flat_map(|(_, n)| &n.conductors) {
+        let Some(net) = c.net.as_deref().and_then(|n| interner.intern(board, n)) else {
+            continue;
+        };
+        let layer = crate::copper_number(c.layer.max(1), count);
+        for path in &c.paths {
+            seeds.extend(path.iter().map(|&p| (layer, map(p), c.width / 2, net)));
+        }
+    }
+
+    // Plated holes join the layers they cross.
+    let holes: Vec<(Point, Coord, LayerSpan)> = board
+        .holes
+        .iter()
+        .filter(|h| h.drill.plated && h.drill.slot_length.is_none())
+        .map(|h| {
+            (
+                h.position,
+                h.drill.diameter / 2,
+                h.span.unwrap_or(LayerSpan::THROUGH),
+            )
+        })
+        .collect();
+
+    // 2. Rasterise each layer and answer the seed and hole queries on it.
+    let n = board.graphics.len();
+    let mut islands = UnionFind::new(n);
+    let mut seed_owner: Vec<Option<usize>> = vec![None; seeds.len()];
+    let mut hole_owners: Vec<Vec<usize>> = vec![Vec::new(); holes.len()];
+    let pitch = pitch(board, &positive);
+    if pitch > COARSE_PITCH {
+        diagnostics.push(Diagnostic::info(
+            "gerber.netlist.coarse",
+            format!(
+                "{file}: copper is compared at a {:.0} µm grid; gaps narrower than that may \
+                 join nets",
+                pitch / 1000.0
+            ),
+        ));
+    }
+    for &layer in &positive {
+        let Some(grid) = Grid::paint(board, layer, pitch, &mut islands) else {
+            continue;
+        };
+        for (k, (l, at, r, _)) in seeds.iter().enumerate() {
+            if *l == layer {
+                seed_owner[k] = grid.owner_near(*at, *r);
+            }
+        }
+        for (k, (at, r, span)) in holes.iter().enumerate() {
+            if span.contains(layer)
+                && let Some(o) = grid.owner_near(*at, *r)
+            {
+                hole_owners[k].push(o);
+            }
+        }
+    }
+    // 3. Through holes.
+    for owners in &hole_owners {
+        for w in owners.windows(2) {
+            islands.union(w[0], w[1]);
+        }
+    }
+
+    // 4. Seeds per island.
+    let mut nets_of: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut add = |root: usize, net: usize| {
+        let v = nets_of.entry(root).or_default();
+        match v.iter_mut().find(|(n, _)| *n == net) {
+            Some(e) => e.1 += 1,
+            None => v.push((net, 1)),
+        }
+    };
+    for (k, s) in seeds.iter().enumerate() {
+        if let Some(o) = seed_owner[k] {
+            add(islands.find(o), s.3);
+        }
+    }
+    for (i, g) in board.graphics.iter().enumerate() {
+        if let Some(net) = g.net
+            && positive.contains(&g.layer)
+        {
+            add(islands.find(i), net);
+        }
+    }
+    let missed = unplaced
+        .iter()
+        .filter(|(range, _)| seed_owner[range.clone()].iter().all(Option::is_none))
+        .count();
+    if missed > 0 {
+        diagnostics.push(Diagnostic::warning(
+            "gerber.netlist.unplaced",
+            format!(
+                "{file}: {missed} of {} netlist points are not on copper",
+                unplaced.len()
+            ),
+        ));
+    }
+
+    // 5. Assign.
+    let mut shorts: Vec<String> = Vec::new();
+    let mut short_count = 0;
+    for nets in nets_of.values() {
+        if nets.len() > 1 {
+            short_count += 1;
+            if shorts.len() < 5 {
+                let mut names: Vec<&str> = nets
+                    .iter()
+                    .map(|(n, _)| board.nets[*n].name.as_str())
+                    .collect();
+                names.sort_unstable();
+                let more = names.len().saturating_sub(4);
+                let mut text = names[..names.len().min(4)].join(" + ");
+                if more > 0 {
+                    text.push_str(" + ");
+                    text.push_str(&more.to_string());
+                    text.push_str(" more");
+                }
+                shorts.push(text);
+            }
+        }
+    }
+    for (i, g) in board.graphics.iter_mut().enumerate() {
+        if g.net.is_some() || g.clear || !positive.contains(&g.layer) {
+            continue;
+        }
+        if let Some([(net, _)]) = nets_of.get(&islands.find(i)).map(Vec::as_slice) {
+            g.net = Some(*net);
+        }
+    }
+    if short_count > 0 {
+        diagnostics.push(Diagnostic::warning(
+            "gerber.netlist.short",
+            format!(
+                "{file}: {short_count} copper island(s) touch more than one net and are left \
+                 without a net: {}",
+                shorts.join("; ")
+            ),
+        ));
+    }
+    if board.negative_planes.is_empty() {
+        let mut roots: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (root, nets) in &nets_of {
+            for (net, _) in nets {
+                roots.entry(*net).or_default().push(*root);
+            }
+        }
+        let mut open: Vec<&str> = roots
+            .iter()
+            .filter(|(_, r)| r.len() > 1)
+            .map(|(net, _)| board.nets[*net].name.as_str())
+            .collect();
+        if !open.is_empty() {
+            open.sort_unstable();
+            let more = open.len().saturating_sub(5);
+            let mut list = open[..open.len().min(5)].join(", ");
+            if more > 0 {
+                list.push_str(" and ");
+                list.push_str(&more.to_string());
+                list.push_str(" more");
+            }
+            diagnostics.push(Diagnostic::info(
+                "gerber.netlist.open",
+                format!(
+                    "{file}: {} net(s) are on copper islands that the artwork does not join: \
+                     {list}",
+                    open.len()
+                ),
+            ));
+        }
+    } else {
+        diagnostics.push(Diagnostic::info(
+            "gerber.netlist.negative-planes",
+            format!(
+                "{file}: negative plane layers get no nets; their copper is the plane minus \
+                 the drawn items"
+            ),
+        ));
+    }
+    outline_from_netlist(board, netlists, &transform, &file, diagnostics);
+}
+
+/// Positive copper layers that have artwork, top to bottom.
+fn copper_layers(board: &Board) -> Vec<Layer> {
+    let mut layers: Vec<Layer> = board
+        .graphics
+        .iter()
+        .map(|g| g.layer)
+        .filter(|l| l.is_copper() && !board.negative_planes.contains(l))
+        .collect();
+    layers.sort_unstable_by_key(|l| match l {
+        Layer::Copper(n) => *n,
+        _ => 0,
+    });
+    layers.dedup();
+    layers
+}
+
+/// The raster pitch: fine, but with at most [`MAX_PIXELS`] on the largest layer.
+fn pitch(board: &Board, layers: &[Layer]) -> f64 {
+    let mut biggest = 0.0f64;
+    for &l in layers {
+        let b = layer_bbox(board, l);
+        if !b.is_empty() {
+            biggest = biggest.max(b.width() as f64 * b.height() as f64);
+        }
+    }
+    (biggest / MAX_PIXELS).sqrt().max(MIN_PITCH)
+}
+
+fn layer_bbox(board: &Board, layer: Layer) -> BBox {
+    let mut b = BBox::EMPTY;
+    for g in board
+        .graphics
+        .iter()
+        .filter(|g| g.layer == layer && !g.clear)
+    {
+        let mut s = g.shape.bbox();
+        if !g.filled && g.stroke.width > 0 {
+            let w = g.stroke.width / 2;
+            s.min = Point::new(s.min.x - w, s.min.y - w);
+            s.max = Point::new(s.max.x + w, s.max.y + w);
+        }
+        b.union(&s);
+    }
+    b
+}
+
+/// A similarity that maps netlist coordinates onto the artwork: optional mirror, then shift.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Transform {
+    mirror_x: bool,
+    mirror_y: bool,
+    shift: Point,
+}
+
+impl Transform {
+    const IDENTITY: Self = Self {
+        mirror_x: false,
+        mirror_y: false,
+        shift: Point::ZERO,
+    };
+
+    fn apply(self, p: Point) -> Point {
+        let x = if self.mirror_x { -p.x } else { p.x };
+        let y = if self.mirror_y { -p.y } else { p.y };
+        Point::new(x + self.shift.x, y + self.shift.y)
+    }
+}
+
+/// Where netlist points can match the artwork: plated hole centres and the centres of
+/// flashed copper (filled circles and small filled polygons).
+fn anchors(board: &Board) -> Vec<Point> {
+    let mut out: Vec<Point> = board
+        .holes
+        .iter()
+        .filter(|h| h.drill.plated)
+        .map(|h| h.position)
+        .collect();
+    for g in &board.graphics {
+        if !g.layer.is_copper() || g.clear || !g.filled {
+            continue;
+        }
+        match &g.shape {
+            Shape::Circle { center, .. } => out.push(*center),
+            Shape::Polygon(p) => {
+                let b = p.outline.bbox();
+                if b.width() < 10_000_000 && b.height() < 10_000_000 {
+                    out.push(b.center());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+struct PointSet {
+    cells: HashMap<(i64, i64), Vec<Point>>,
+}
+
+impl PointSet {
+    const CELL: i64 = MATCH_TOLERANCE * 2;
+
+    fn new(points: &[Point]) -> Self {
+        let mut cells: HashMap<(i64, i64), Vec<Point>> = HashMap::new();
+        for &p in points {
+            cells
+                .entry((p.x.div_euclid(Self::CELL), p.y.div_euclid(Self::CELL)))
+                .or_default()
+                .push(p);
+        }
+        Self { cells }
+    }
+
+    fn has_near(&self, p: Point) -> bool {
+        let (cx, cy) = (p.x.div_euclid(Self::CELL), p.y.div_euclid(Self::CELL));
+        (-1..=1).any(|dx| {
+            (-1..=1).any(|dy| {
+                self.cells.get(&(cx + dx, cy + dy)).is_some_and(|v| {
+                    v.iter().any(|q| {
+                        (q.x - p.x).abs() <= MATCH_TOLERANCE && (q.y - p.y).abs() <= MATCH_TOLERANCE
+                    })
+                })
+            })
+        })
+    }
+}
+
+/// Finds how the netlist lines up with the artwork. Keeps the identity when most points
+/// already match (or nothing can be compared).
+fn align(
+    board: &Board,
+    points: &[&TestPoint],
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Transform {
+    let anchors = anchors(board);
+    if anchors.is_empty() || points.is_empty() {
+        return Transform::IDENTITY;
+    }
+    let set = PointSet::new(&anchors);
+    // Up to 400 points, spread over the file.
+    let step = points.len().div_ceil(400).max(1);
+    let sample: Vec<Point> = points.iter().step_by(step).map(|p| p.position).collect();
+    let score = |t: Transform| {
+        sample.iter().filter(|&&p| set.has_near(t.apply(p))).count() as f64 / sample.len() as f64
+    };
+    let identity = score(Transform::IDENTITY);
+    if identity >= 0.5 {
+        return Transform::IDENTITY;
+    }
+    // Vote for shifts: a few points against every anchor, binned at the match tolerance.
+    let mut best = (identity, Transform::IDENTITY);
+    let voters: Vec<Point> = sample
+        .iter()
+        .step_by(sample.len().div_ceil(24).max(1))
+        .copied()
+        .collect();
+    let anchor_step = anchors.len().div_ceil(50_000).max(1);
+    for (mirror_x, mirror_y) in [(false, false), (false, true), (true, false), (true, true)] {
+        let base = Transform {
+            mirror_x,
+            mirror_y,
+            shift: Point::ZERO,
+        };
+        let mut votes: HashMap<(i64, i64), u32> = HashMap::new();
+        for &v in &voters {
+            let m = base.apply(v);
+            for a in anchors.iter().step_by(anchor_step) {
+                let d = (a.x - m.x, a.y - m.y);
+                *votes
+                    .entry((
+                        d.0.div_euclid(MATCH_TOLERANCE),
+                        d.1.div_euclid(MATCH_TOLERANCE),
+                    ))
+                    .or_default() += 1;
+            }
+        }
+        let mut top: Vec<((i64, i64), u32)> = votes.into_iter().collect();
+        top.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for ((bx, by), _) in top.into_iter().take(8) {
+            let t = Transform {
+                shift: Point::new(
+                    bx * MATCH_TOLERANCE + MATCH_TOLERANCE / 2,
+                    by * MATCH_TOLERANCE + MATCH_TOLERANCE / 2,
+                ),
+                ..base
+            };
+            let s = score(t);
+            if s > best.0 + 1e-9 {
+                best = (s, t);
+            }
+        }
+    }
+    let (s, t) = best;
+    if s >= 0.5 && s >= identity + 0.2 {
+        let mut how = Vec::new();
+        if t.mirror_x {
+            how.push("mirrored in X".to_owned());
+        }
+        if t.mirror_y {
+            how.push("mirrored in Y".to_owned());
+        }
+        how.push(format!(
+            "shifted by ({:.3}, {:.3}) mm",
+            t.shift.x as f64 / 1e6,
+            t.shift.y as f64 / 1e6
+        ));
+        diagnostics.push(Diagnostic::info(
+            "gerber.netlist.aligned",
+            format!(
+                "{file}: the netlist is {} to line up with the artwork ({:.0}% of points match)",
+                how.join(" and "),
+                s * 100.0
+            ),
+        ));
+        t
+    } else {
+        diagnostics.push(Diagnostic::warning(
+            "gerber.netlist.misaligned",
+            format!(
+                "{file}: only {:.0}% of netlist points match a pad or hole; nets may be missing \
+                 or wrong",
+                identity * 100.0
+            ),
+        ));
+        Transform::IDENTITY
+    }
+}
+
+/// When the artwork has no board outline, takes it from the netlist's `BOARD_EDGE` records.
+fn outline_from_netlist(
+    board: &mut Board,
+    netlists: &[(&str, Netlist)],
+    t: &Transform,
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !board.outlines.is_empty() {
+        return;
+    }
+    let shapes: Vec<Shape> = netlists
+        .iter()
+        .flat_map(|(_, n)| &n.outlines)
+        .filter(|o| o.kind.eq_ignore_ascii_case("BOARD_EDGE"))
+        .flat_map(|o| &o.paths)
+        .flat_map(|p| {
+            p.windows(2).map(|w| Shape::Line {
+                start: t.apply(w[0]),
+                end: t.apply(w[1]),
+            })
+        })
+        .collect();
+    if shapes.is_empty() {
+        return;
+    }
+    let o = outline::assemble(&shapes, outline::DEFAULT_TOLERANCE);
+    if !o.outlines.is_empty() {
+        board.outlines = o.outlines;
+        board.cutouts = o.cutouts;
+        diagnostics.push(Diagnostic::info(
+            "gerber.netlist.outline",
+            format!("{file}: no profile layer; the board outline is the netlist's BOARD_EDGE"),
+        ));
+    }
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+
+    fn find(&mut self, mut i: usize) -> usize {
+        while self.parent[i] != i {
+            self.parent[i] = self.parent[self.parent[i]];
+            i = self.parent[i];
+        }
+        i
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            self.parent[a.max(b)] = a.min(b);
+        }
+    }
+}
+
+/// One copper layer as pixels, each holding the graphic that last painted it (plus one), or
+/// zero for no copper.
+struct Grid {
+    origin: (f64, f64),
+    pitch: f64,
+    width: usize,
+    height: usize,
+    owner: Vec<u32>,
+}
+
+impl Grid {
+    /// Paints the graphics of `layer`, joining items that overlap or touch in `islands`.
+    fn paint(board: &Board, layer: Layer, pitch: f64, islands: &mut UnionFind) -> Option<Self> {
+        let b = layer_bbox(board, layer);
+        if b.is_empty() {
+            return None;
+        }
+        let margin = 2.0 * pitch;
+        let origin = (b.min.x as f64 - margin, b.min.y as f64 - margin);
+        let width = ((b.width() as f64 + 2.0 * margin) / pitch).ceil() as usize + 1;
+        let height = ((b.height() as f64 + 2.0 * margin) / pitch).ceil() as usize + 1;
+        let mut grid = Self {
+            origin,
+            pitch,
+            width,
+            height,
+            owner: vec![0; width * height],
+        };
+        let tolerance = pitch / 4.0;
+        for (i, g) in board.graphics.iter().enumerate() {
+            if g.layer != layer {
+                continue;
+            }
+            let id = u32::try_from(i + 1).unwrap_or(u32::MAX);
+            let polys = polygons_of(&g.shape, g.filled, g.stroke.width, pitch, tolerance);
+            for contours in polys {
+                let pts: Vec<Vec<(f64, f64)>> = contours
+                    .iter()
+                    .map(|c| c.iter().map(|p| grid.to_px(*p)).collect())
+                    .collect();
+                let owner = &mut grid.owner;
+                let w = grid.width;
+                scan_fill(&pts, grid.width, grid.height, |x, y| {
+                    let cell = &mut owner[y * w + x];
+                    if g.clear {
+                        *cell = 0;
+                    } else {
+                        if *cell != 0 && *cell != id {
+                            islands.union(*cell as usize - 1, i);
+                        }
+                        *cell = id;
+                    }
+                });
+            }
+        }
+        // Touching items: four-neighbour adjacency.
+        for y in 0..height {
+            for x in 0..width {
+                let a = grid.owner[y * width + x];
+                if a == 0 {
+                    continue;
+                }
+                if x + 1 < width {
+                    let r = grid.owner[y * width + x + 1];
+                    if r != 0 && r != a {
+                        islands.union(a as usize - 1, r as usize - 1);
+                    }
+                }
+                if y + 1 < height {
+                    let d = grid.owner[(y + 1) * width + x];
+                    if d != 0 && d != a {
+                        islands.union(a as usize - 1, d as usize - 1);
+                    }
+                }
+            }
+        }
+        Some(grid)
+    }
+
+    fn to_px(&self, p: Point) -> (f64, f64) {
+        (
+            (p.x as f64 - self.origin.0) / self.pitch,
+            (p.y as f64 - self.origin.1) / self.pitch,
+        )
+    }
+
+    /// The graphic at `at`, or the nearest one within `radius` (at least one pixel).
+    fn owner_near(&self, at: Point, radius: Coord) -> Option<usize> {
+        let (fx, fy) = self.to_px(at);
+        let (cx, cy) = (fx.floor() as i64, fy.floor() as i64);
+        let r = (radius as f64 / self.pitch).ceil().max(1.0) as i64;
+        let mut best: Option<(i64, u32)> = None;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let d2 = dx * dx + dy * dy;
+                if d2 > r * r || best.is_some_and(|(b, _)| b <= d2) {
+                    continue;
+                }
+                let (x, y) = (cx + dx, cy + dy);
+                if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
+                    continue;
+                }
+                let o = self.owner[y as usize * self.width + x as usize];
+                if o != 0 {
+                    best = Some((d2, o));
+                }
+            }
+        }
+        best.map(|(_, o)| o as usize - 1)
+    }
+}
+
+/// The filled areas a graphic covers, each a list of contours (outline and holes, even-odd).
+fn polygons_of(
+    shape: &Shape,
+    filled: bool,
+    width: Coord,
+    pitch: f64,
+    tolerance: f64,
+) -> Vec<Vec<Vec<Point>>> {
+    if filled {
+        return match shape {
+            Shape::Polygon(p) => vec![
+                std::iter::once(&p.outline)
+                    .chain(&p.holes)
+                    .map(|c| c.flatten(tolerance))
+                    .collect(),
+            ],
+            Shape::Circle { center, radius } => {
+                vec![vec![outline::arc_points(
+                    *center, *radius, 0.0, 360.0, tolerance,
+                )]]
+            }
+            other => {
+                let b = other.bbox();
+                vec![vec![vec![
+                    b.min,
+                    Point::new(b.max.x, b.min.y),
+                    b.max,
+                    Point::new(b.min.x, b.max.y),
+                ]]]
+            }
+        };
+    }
+    if width <= 0 {
+        return Vec::new();
+    }
+    // A stroke thinner than a pixel still has to join what it joins.
+    let half = (width as f64).max(pitch) / 2.0;
+    let path: Vec<Point> = match shape {
+        Shape::Line { start, end } => vec![*start, *end],
+        Shape::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } => outline::arc_points(*center, *radius, *start_angle, *sweep, tolerance),
+        Shape::Circle { center, radius } => {
+            outline::arc_points(*center, *radius, 0.0, 360.0, tolerance)
+        }
+        Shape::Polyline { points } => points.clone(),
+        Shape::Polygon(p) => {
+            let mut v = p.outline.flatten(tolerance);
+            if let Some(&f) = v.first() {
+                v.push(f);
+            }
+            v
+        }
+        other => {
+            let b = other.bbox();
+            vec![b.min, b.max]
+        }
+    };
+    if path.len() == 1 {
+        return vec![vec![capsule(path[0], path[0], half)]];
+    }
+    path.windows(2)
+        .map(|w| vec![capsule(w[0], w[1], half)])
+        .collect()
+}
+
+/// A segment swept by a disc of radius `half`, as a polygon.
+fn capsule(a: Point, b: Point, half: f64) -> Vec<Point> {
+    const STEPS: usize = 12;
+    let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+    let base = if dx == 0.0 && dy == 0.0 {
+        0.0
+    } else {
+        dy.atan2(dx)
+    };
+    let mut out = Vec::with_capacity(2 * STEPS + 2);
+    for (c, from) in [
+        (b, base - std::f64::consts::FRAC_PI_2),
+        (a, base + std::f64::consts::FRAC_PI_2),
+    ] {
+        for k in 0..=STEPS {
+            let t = from + std::f64::consts::PI * k as f64 / STEPS as f64;
+            out.push(Point::from_f64(
+                c.x as f64 + half * t.cos(),
+                c.y as f64 + half * t.sin(),
+            ));
+        }
+    }
+    out
+}
+
+/// Even-odd scanline fill at pixel centres. Calls `f(x, y)` once per covered pixel.
+fn scan_fill(
+    contours: &[Vec<(f64, f64)>],
+    width: usize,
+    height: usize,
+    mut f: impl FnMut(usize, usize),
+) {
+    let mut edges: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for c in contours {
+        if c.len() < 3 {
+            continue;
+        }
+        for k in 0..c.len() {
+            let (p, q) = (c[k], c[(k + 1) % c.len()]);
+            if p.1.total_cmp(&q.1).is_ne() {
+                edges.push((p, q));
+            }
+            ymin = ymin.min(p.1);
+            ymax = ymax.max(p.1);
+        }
+    }
+    if edges.is_empty() {
+        return;
+    }
+    let y0 = ((ymin - 0.5).ceil().max(0.0)) as usize;
+    let y1 = ((ymax - 0.5).floor().min(height as f64 - 1.0)) as i64;
+    // Active edges: sorted by their lower end, added as the scan line reaches them.
+    edges.sort_unstable_by(|a, b| a.0.1.min(a.1.1).total_cmp(&b.0.1.min(b.1.1)));
+    let mut next = 0;
+    let mut active: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let mut xs: Vec<f64> = Vec::new();
+    for y in y0 as i64..=y1 {
+        let yc = y as f64 + 0.5;
+        while next < edges.len() && edges[next].0.1.min(edges[next].1.1) <= yc {
+            active.push(edges[next]);
+            next += 1;
+        }
+        active.retain(|e| e.0.1.max(e.1.1) > yc);
+        xs.clear();
+        for &((ax, ay), (bx, by)) in &active {
+            if (ay <= yc) != (by <= yc) {
+                xs.push(ax + (yc - ay) * (bx - ax) / (by - ay));
+            }
+        }
+        xs.sort_unstable_by(f64::total_cmp);
+        for pair in xs.as_chunks::<2>().0 {
+            let from = (pair[0] - 0.5).ceil().max(0.0) as usize;
+            let to = (pair[1] - 0.5).ceil().min(width as f64);
+            if to <= 0.0 {
+                continue;
+            }
+            for x in from..(to as usize) {
+                f(x, y as usize);
+            }
+        }
+    }
+}

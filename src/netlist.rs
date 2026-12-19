@@ -222,13 +222,12 @@ pub(crate) fn assign(
             }
         }
     }
-    for i in 0..n {
-        let g = &board.graphics[i];
+    for (i, g) in board.graphics.iter_mut().enumerate() {
         if g.net.is_some() || g.clear || !positive.contains(&g.layer) {
             continue;
         }
         if let Some([(net, _)]) = nets_of.get(&islands.find(i)).map(Vec::as_slice) {
-            board.graphics[i].net = Some(*net);
+            g.net = Some(*net);
         }
     }
     if short_count > 0 {
@@ -828,7 +827,7 @@ fn scan_fill(
             }
         }
         xs.sort_unstable_by(f64::total_cmp);
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             let from = (pair[0] - 0.5).ceil().max(0.0) as usize;
             let to = (pair[1] - 0.5).ceil().min(width as f64);
             if to <= 0.0 {

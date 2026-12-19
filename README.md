@@ -30,6 +30,16 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
   with the documents in one group to load its artwork and drills.
 - The outline layer is assembled into board outlines and cut-outs; its drawings stay on the
   board outline layer too. An outline that does not close is reported.
+- IPC-D-356 and IPC-D-356A netlists (`.ipc`, `.d356`, `.356`, or any file that reads as one)
+  give the copper artwork its nets, so net highlighting and the net checks work on a Gerber-only
+  board. The reader joins copper that overlaps or touches on each positive layer (rasterised,
+  so clear items erase), joins layers through plated holes, and seeds the islands with the
+  netlist's pad and via positions (`317`/`327` records, `NNAME` aliases for long names) and
+  conductor vertices (`378`). An island gets a net only when it touches exactly one; more is
+  reported as a short. A netlist that is shifted or mirrored against the artwork is lined up
+  by matching its points to pads and holes, with a note. `BOARD_EDGE` outlines (`389`) supply
+  the board outline when there is no profile layer. `gerber_tools::ipc356::read` gives the
+  records themselves (designators, pins, access side, hole sizes). Negative planes get no nets.
 - Each copper file gets its own layer; negative planes (`FilePolarity`, `.GP<n>`) are listed
   in `Board::negative_planes`.
 

@@ -12,7 +12,9 @@ pub enum FileKind {
         /// Whether the holes are plated.
         plated: Option<bool>,
     },
-    /// Neither.
+    /// An IPC-D-356 netlist: the nets of the copper (see [`crate::ipc356`]).
+    Netlist,
+    /// None of these.
     Unknown,
 }
 
@@ -80,6 +82,9 @@ pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) 
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let head: String = text.chars().take(4096).collect();
     let lower_name = name.to_ascii_lowercase();
+    if crate::ipc356::is_netlist(text) {
+        return FileKind::Netlist;
+    }
     let is_gerber =
         text.contains("%FS") || head.contains("%MO") || head.contains("G04") && head.contains("D0");
     let is_drill = !is_gerber

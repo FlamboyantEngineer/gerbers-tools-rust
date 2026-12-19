@@ -4,7 +4,8 @@
 //!
 //! Each Gerber file becomes the graphics of one board layer, identified from its X2
 //! `FileFunction` attribute or, failing that, its file name. Drill files become holes. The
-//! profile (outline) layer becomes the board outline.
+//! profile (outline) layer becomes the board outline. An IPC-D-356 netlist in the set gives the
+//! copper its nets ([`ipc356`]).
 //!
 //! This is a clean implementation of the published Gerber and Excellon formats, dual-licensed
 //! MIT OR Apache-2.0.
@@ -15,7 +16,9 @@ pub mod aperture;
 pub mod excellon;
 pub mod gerber;
 mod groups;
+pub mod ipc356;
 pub mod layers;
+mod netlist;
 pub mod warning;
 
 use ecad_model::board::{Board, Drill, Graphic, Hole, NetInterner};
@@ -173,6 +176,7 @@ fn read_layers<'a>(
     let mut artwork: Vec<Artwork<'a>> = Vec::new();
     let mut drills: Vec<Drills> = Vec::new();
     let mut drill_files: Vec<(usize, &str)> = Vec::new();
+    let mut netlists: Vec<(&str, ipc356::Netlist)> = Vec::new();
     for (order, (f, job)) in files.into_iter().enumerate() {
         let job_function = job.and_then(|j| j.function.as_deref());
         match layers::identify_with(f.name, f.text, job_function) {
@@ -259,6 +263,11 @@ fn read_layers<'a>(
                     function,
                     image,
                 });
+            }
+            FileKind::Netlist => {
+                let n = ipc356::read(f.text);
+                report(&mut design, f.name, &n.warnings);
+                netlists.push((f.name, n));
             }
             FileKind::Unknown => design.diagnostics.push(Diagnostic::info(
                 "gerber.layers.unknown-file",
@@ -382,6 +391,7 @@ fn read_layers<'a>(
     refit_guessed_formats(&board, &mut drills, &mut design);
     add_holes(&mut board, &drills);
     assemble_outline(&mut board, &regions, &mut design);
+    netlist::assign(&mut board, &netlists, &mut design.diagnostics);
     design.board = Some(board);
     design
 }

@@ -314,6 +314,90 @@ fn a_round_land_keeps_its_radius() {
     );
 }
 
+/// A four-layer copper file: `L<n>` with the given body (flashes and tracks, in mm × 10⁶).
+fn copper(n: u8, body: &str) -> String {
+    let side = match n {
+        1 => "Top",
+        4 => "Bot",
+        _ => "Inr",
+    };
+    format!(
+        "%FSLAX46Y46*%\n%MOMM*%\n%TF.FileFunction,Copper,L{n},{side}*%\n%ADD10C,1.5*%\n\
+         %ADD11C,0.6*%\n%ADD12C,0.2*%\nD10*\nX25400000Y25400000D03*\n{body}M02*\n"
+    )
+}
+
+#[test]
+fn kicad_blind_and_buried_vias_get_their_nets_on_every_layer_they_span() {
+    let text = file("kicad-blind-buried.ipc");
+    let n = ipc356::read(&text);
+    assert!(n.warnings.is_empty(), "{:?}", n.warnings);
+    let spans: Vec<_> = n.points.iter().map(|p| (p.kind, p.span)).collect();
+    assert_eq!(
+        spans,
+        [
+            (317, None),
+            (307, Some((1, 2))),
+            (27, None),
+            (307, Some((2, 3)))
+        ]
+    );
+    assert_eq!(n.nets(), ["GND", "SIG", "BUR"]);
+
+    // SIG: blind via L1-L2 at (50.8, 50.8) with a track on L2. BUR: buried via L2-L3 at
+    // (76.2, 50.8) with a track on L2 and one on L3. No drill file, so only the netlist
+    // can carry the nets inward.
+    let layers = [
+        copper(1, "D11*\nX50800000Y50800000D03*\n"),
+        copper(
+            2,
+            "D11*\nX50800000Y50800000D03*\nX76200000Y50800000D03*\nD12*\n\
+             X50800000Y50800000D02*\nX50800000Y60000000D01*\n\
+             X76200000Y50800000D02*\nX76200000Y60000000D01*\n",
+        ),
+        copper(
+            3,
+            "D11*\nX76200000Y50800000D03*\nD12*\nX76200000Y50800000D02*\nX80000000Y50800000D01*\n",
+        ),
+        copper(4, ""),
+    ];
+    let names = ["b-L1.gbr", "b-L2.gbr", "b-L3.gbr", "b-L4.gbr"];
+    let mut files: Vec<SourceFile> = names
+        .iter()
+        .zip(&layers)
+        .map(|(name, text)| SourceFile { name, text })
+        .collect();
+    files.push(SourceFile {
+        name: "b.ipc",
+        text: &text,
+    });
+    let d = read_set(&files);
+    let codes: Vec<String> = d.diagnostics.iter().map(|d| format!("{d:?}")).collect();
+    let b = d.board.unwrap();
+    assert_eq!(b.copper_layer_count, 4);
+    let net = |layer, x, y| net_at(&b, layer, x, y);
+    assert_eq!(
+        net(Layer::Copper(1), 50.8, 58.0).as_deref(),
+        Some("SIG"),
+        "{codes:#?}"
+    );
+    assert_eq!(
+        net(Layer::Copper(1), 76.2, 58.0).as_deref(),
+        Some("BUR"),
+        "{codes:#?}"
+    );
+    assert_eq!(
+        net(Layer::Copper(2), 79.0, 50.8).as_deref(),
+        Some("BUR"),
+        "{codes:#?}"
+    );
+    assert_eq!(net(Layer::TOP_COPPER, 50.8, 50.8).as_deref(), Some("SIG"));
+    assert_eq!(
+        net(Layer::BOTTOM_COPPER, 25.4, 25.4).as_deref(),
+        Some("GND")
+    );
+}
+
 #[test]
 fn x2_nets_are_kept_and_agree() {
     // The same top copper with X2 net attributes on the R1 pad: the netlist agrees.

@@ -83,7 +83,8 @@ pub struct TestPoint {
     pub access: Option<u8>,
     /// Position.
     pub position: Point,
-    /// Feature (land) size, X then Y; zero when absent. A round land repeats X.
+    /// Feature (land) size, X then Y; zero when absent. A round land repeats X, or has Y 0
+    /// (KiCad).
     pub size: (Coord, Coord),
     /// Rotation in degrees.
     pub rotation: f64,

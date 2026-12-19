@@ -83,7 +83,9 @@ pub(crate) fn assign(
             continue;
         }
         let at = map(p.position);
-        let land = p.size.0.min(p.size.1).max(0) / 2;
+        // A round land is written with Y size 0 (KiCad's rule), so the X size is its diameter.
+        let (sx, sy) = p.size;
+        let land = if sy == 0 { sx } else { sx.min(sy) }.max(0) / 2;
         let first = seeds.len();
         if p.is_through() {
             let radius = land.max(p.hole.map_or(0, |h| h.diameter / 2));

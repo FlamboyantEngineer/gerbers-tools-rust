@@ -294,6 +294,27 @@ fn a_netlist_that_disagrees_with_the_copper_is_reported() {
 }
 
 #[test]
+fn a_round_land_keeps_its_radius() {
+    // KiCad writes round lands with Y size 0 ("round pads have y = 0"). TP1-1 as a round
+    // 1 mm land whose point is 0.1 mm off the copper still finds it.
+    let text = file("board.ipc").replace(
+        "A01X+020000Y+035000X1000Y1000",
+        "A01X+020000Y+035600X1000Y0000",
+    );
+    assert_eq!(ipc356::read(&text).points[6].size, (1_000_000, 0));
+    let (b, diags) = board_with(&text);
+    assert_eq!(
+        net_at(&b, Layer::TOP_COPPER, 20.0, 35.0).as_deref(),
+        Some(LONG),
+        "{diags:#?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.contains("netlist.unplaced")),
+        "{diags:#?}"
+    );
+}
+
+#[test]
 fn x2_nets_are_kept_and_agree() {
     // The same top copper with X2 net attributes on the R1 pad: the netlist agrees.
     let top = file("board-F_Cu.gbr").replace(

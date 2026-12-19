@@ -207,6 +207,56 @@ fn reads_a_file_tree() {
     check_demo(&read_tree(&demo_files()));
 }
 
+/// The demo job with one more drill layer `BD` from the bottom to the plane, as KiCad 11 writes
+/// a backdrill (`ADD_TYPE=BACKDRILL`, a non-plated hole tagged to the via's subnet), or as a
+/// plain drill layer when `add_type` is empty.
+fn with_backdrill(add_type: &str) -> Vec<(String, Vec<u8>)> {
+    let mut files = demo_files();
+    for (path, data) in &mut files {
+        let text = String::from_utf8(data.clone()).unwrap();
+        let text = match path.as_str() {
+            "demo/matrix/matrix" => format!(
+                "{text}\nLAYER {{\n    ROW=20\n    CONTEXT=BOARD\n    TYPE=DRILL\n    NAME=BD\n    \
+                 POLARITY=POSITIVE\n    START_NAME=BOT\n    END_NAME=GND\n    {add_type}\n}}\n"
+            ),
+            "demo/steps/pcb/eda/data" => text
+                .replace("LYR top gnd bot drill\n", "LYR top gnd bot drill bd\n")
+                .replace("FID H 3 0\n", "FID H 3 0\nFID H 4 0\n"),
+            _ => continue,
+        };
+        assert_ne!(text.as_bytes(), &data[..], "{path}");
+        *data = text.into_bytes();
+    }
+    files.push((
+        "demo/steps/pcb/layers/bd/features".to_owned(),
+        b"UNITS=MM\n$0 r500\n@0 .drill\n&0 x\nP 12 5 0 P 0 0 8 0;0=1\n".to_vec(),
+    ));
+    files
+}
+
+#[test]
+fn a_backdrill_is_not_another_via() {
+    let d = read_tree(&with_backdrill("ADD_TYPE=BACKDRILL"));
+    check_demo(&d);
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|x| x.code == "odb.drill.backdrill"),
+        "{:?}",
+        d.diagnostics
+    );
+    let demo = read_tree(&demo_files());
+    let holes = |d: &Design| d.board.as_ref().unwrap().holes.len();
+    assert_eq!(holes(&d), holes(&demo));
+
+    // A non-plated hole tagged to a via on a plain drill layer is a hole, not a via.
+    let d = read_tree(&with_backdrill(""));
+    let b = d.board.as_ref().unwrap();
+    assert_eq!(b.vias.len(), 1);
+    assert_eq!(b.vias[0].drill, 300_000);
+    assert_eq!(holes(&d), holes(&demo) + 1);
+}
+
 #[test]
 fn reads_compressed_feature_files() {
     let mut files = demo_files();

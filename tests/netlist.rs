@@ -221,7 +221,7 @@ fn nets_follow_copper_through_vias_and_clearances() {
 #[test]
 fn without_a_netlist_nothing_changes() {
     let (b, _) = board_with("");
-    assert!(b.nets.is_empty());
+    assert!(b.nets.is_empty(), "{:?}", b.nets);
     assert!(b.graphics.iter().all(|g| g.net.is_none()));
 }
 

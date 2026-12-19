@@ -375,11 +375,12 @@ fn matching_drills<'a>(
 }
 
 /// The netlists in the job's folder that belong to it: those named like the job or its
-/// layers, else the only netlist in the folder.
+/// layers, else the only netlist in the folder when the job is unambiguous.
 fn matching_netlists<'a>(
     job: &str,
     layers: &[&str],
     candidates: impl Iterator<Item = &'a str>,
+    allow_unnamed: bool,
 ) -> Vec<&'a str> {
     let names: BTreeSet<_> = std::iter::once(job)
         .chain(layers.iter().copied())
@@ -393,7 +394,7 @@ fn matching_netlists<'a>(
         .copied()
         .filter(|p| names.contains(&board_name(p).to_lowercase()))
         .collect();
-    if named.is_empty() && here.len() == 1 {
+    if allow_unnamed && named.is_empty() && here.len() == 1 {
         here
     } else {
         named
@@ -412,6 +413,7 @@ pub fn group_files(
     let mut groups = Vec::new();
     let mut claimed = BTreeSet::new();
     let mut jobs = Vec::new();
+    let mut jobs_per_folder = BTreeMap::new();
     for path in paths
         .iter()
         .map(String::as_str)
@@ -422,6 +424,7 @@ pub fn group_files(
             .map(|m| m.paths)
             .unwrap_or_default();
         claimed.extend(layers.iter().copied());
+        *jobs_per_folder.entry(folder(path)).or_insert(0usize) += 1;
         jobs.push((path, layers));
     }
     let mut folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -440,11 +443,13 @@ pub fn group_files(
             let drills = matching_drills(job, &layers, files.iter().copied());
             claimed.extend(drills.iter().copied());
             layers.extend(drills);
-            let netlists = matching_netlists(
-                job,
-                &layers,
-                files.iter().copied().filter(|p| !claimed.contains(p)),
-            );
+            // A fallback must never take a later job's named netlist or
+            // one belonging to loose artwork in the same folder.
+            let only_job = jobs_per_folder[folder(job)] == 1
+                && !files
+                    .iter()
+                    .any(|p| is_gerber_extension(ext(p)) && !is_drill_like(p));
+            let netlists = matching_netlists(job, &layers, files.iter().copied(), only_job);
             claimed.extend(netlists.iter().copied());
             layers.extend(netlists);
         }
@@ -498,7 +503,7 @@ pub fn group_files(
                     s.iter()
                         .any(|p| group_name(p, &artwork).to_lowercase() == name)
                 })
-                .or((sets.len() == 1).then_some(0));
+                .or((sets.len() == 1 && !jobs_per_folder.contains_key(dir)).then_some(0));
             match set {
                 Some(i) => sets[i].push(n),
                 None => sets.push(vec![n]),
@@ -575,6 +580,7 @@ pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, String> {
             .iter()
             .copied()
             .filter(|p| !job.functions.contains_key(p) && !job.paths.contains(p)),
+        true,
     );
     job.paths.extend(netlists);
     let texts: BTreeMap<_, _> = files.iter().map(|f| (f.name, f.text)).collect();

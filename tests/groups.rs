@@ -83,6 +83,37 @@ fn job_preserves_layer_order_and_only_attaches_matching_drills() {
 }
 
 #[test]
+fn a_job_cannot_claim_another_boards_netlist_by_fallback() {
+    let mut paths = names(&["a.gbrjob", "a.gtl", "b.gbrjob", "b.gtl", "b.d356"]);
+    let discover = |paths: &[String]| {
+        group_files(paths, |p| {
+            let layer = p.replace(".gbrjob", ".gtl");
+            Some(Arc::new(
+                format!(r#"{{"FilesAttributes":[{{"Path":"{layer}"}}]}}"#).into_bytes(),
+            ))
+        })
+    };
+    for _ in 0..2 {
+        let sets = discover(&paths);
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].documents, ["a.gbrjob", "a.gtl"]);
+        assert_eq!(sets[1].documents, ["b.gbrjob", "b.gtl", "b.d356"]);
+        paths.reverse();
+    }
+
+    // A loose board can also be the exact match.
+    paths.retain(|p| p != "b.gbrjob");
+    let sets = discover(&paths);
+    assert_eq!(sets[0].documents, ["a.gbrjob", "a.gtl"]);
+    assert_eq!(sets[1].documents, ["b.gtl", "b.d356"]);
+    // The fallback still works if the folder really only has one board.
+    paths.retain(|p| p != "b.gtl");
+    let sets = discover(&paths);
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].documents, ["a.gbrjob", "a.gtl", "b.d356"]);
+}
+
+#[test]
 fn jobs_share_artwork_and_reject_unsafe_or_ambiguous_references() {
     let paths = names(&[
         "jobs/a.gbrjob",

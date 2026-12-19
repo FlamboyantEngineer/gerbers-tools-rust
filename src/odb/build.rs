@@ -165,7 +165,7 @@ fn matrix_layers(blocks: &[Block], board: &mut Board) -> Vec<MLayer> {
             }
             (Class::Paste, Some(s)) if l.board => Some(Layer::SolderPaste(s)),
             (Class::Silk, Some(s)) if l.board => Some(Layer::Silkscreen(s)),
-            (Class::Drill, _) => Some(Layer::Drill),
+            (Class::Drill, _) if l.board => Some(Layer::Drill),
             (Class::Copper | Class::Component | Class::Dielectric, _) => None,
             _ if l.board => Some(next_user()),
             _ => None,
@@ -475,6 +475,15 @@ struct Drilled {
     span: Option<LayerSpan>,
 }
 
+impl Drilled {
+    fn center(&self) -> Point {
+        Point::new(
+            i64::midpoint(self.at.x, self.end.x),
+            i64::midpoint(self.at.y, self.end.y),
+        )
+    }
+}
+
 fn diag(design: &mut Design, code: &str, message: String) {
     design.diagnostics.push(Diagnostic::warning(code, message));
 }
@@ -536,7 +545,11 @@ pub(crate) fn read(
             copper_of(l.start.as_deref()?)?,
             copper_of(l.end.as_deref()?)?,
         );
-        let span = LayerSpan { from: a, to: b };
+        // A drill starting on the bottom face names its lower layer first.
+        let span = LayerSpan {
+            from: a.min(b),
+            to: a.max(b),
+        };
         (span != LayerSpan::THROUGH).then_some(span)
     };
     let mut warnings = Warnings::default();
@@ -600,7 +613,10 @@ pub(crate) fn read(
         .collect();
     // (bottom, index in its file) -> component id.
     let mut comp_ids: HashMap<(bool, usize), usize> = HashMap::new();
-    for l in mlayers.iter().filter(|l| l.class == Class::Component) {
+    for l in mlayers
+        .iter()
+        .filter(|l| l.board && l.class == Class::Component)
+    {
         let bottom = l.side == Some(Side::Bottom) || l.key.contains("bot");
         let Some(text) = job.text(&format!("{sdir}/layers/{}/components", l.key)) else {
             continue;
@@ -620,7 +636,7 @@ pub(crate) fn read(
     }
 
     // What each copper or drill feature is, by (layer key, feature index).
-    let mut tags: HashMap<(String, usize), Tag> = HashMap::new();
+    let mut tags: HashMap<&str, HashMap<usize, Tag>> = HashMap::new();
     let mut via_count = 0usize;
     for (n, net) in eda.nets.iter().enumerate() {
         for s in &net.subnets {
@@ -643,8 +659,8 @@ pub(crate) fn read(
             };
             for fid in &s.fids {
                 if let Some(layer) = eda.layers.get(fid.layer) {
-                    tags.insert(
-                        (layer.clone(), fid.feature),
+                    tags.entry(layer).or_default().insert(
+                        fid.feature,
                         Tag {
                             net: net_ids.get(n).copied().flatten(),
                             role,
@@ -679,6 +695,7 @@ pub(crate) fn read(
         }
         let tools = tool_plating(job, &format!("{sdir}/layers/{}/tools", l.key));
         let span = span_of(l);
+        let layer_tags = tags.get(l.key.as_str());
         for (i, item) in f.items.iter().enumerate() {
             let plated = tools
                 .get(&item.dcode)
@@ -724,7 +741,7 @@ pub(crate) fn read(
                 }
                 continue;
             };
-            match tags.get(&(l.key.clone(), i)) {
+            match layer_tags.and_then(|t| t.get(&i)) {
                 Some(Tag {
                     role: Role::Pin(c, p),
                     ..
@@ -741,7 +758,7 @@ pub(crate) fn read(
 
     // Every drawing layer.
     let mut pin_lands: HashMap<(usize, usize), (Option<NetId>, Vec<Land>)> = HashMap::new();
-    let mut via_lands: HashMap<usize, Vec<Land>> = HashMap::new();
+    let mut via_lands: HashMap<usize, (Option<NetId>, Vec<Land>)> = HashMap::new();
     for l in &mlayers {
         let Some(layer) = l.layer else {
             continue;
@@ -753,9 +770,10 @@ pub(crate) fn read(
             continue;
         };
         let copper = l.class == Class::Copper && !l.negative;
+        let layer_tags = tags.get(l.key.as_str());
         for (i, item) in f.items.iter().enumerate() {
             let tag = if copper {
-                tags.get(&(l.key.clone(), i)).copied()
+                layer_tags.and_then(|t| t.get(&i)).copied()
             } else {
                 None
             };
@@ -771,7 +789,11 @@ pub(crate) fn read(
                     }
                     (Some(Role::Via(v)), Kind::Pad { .. }) => {
                         if let Some(land) = land_of(&mut symbols, f, item, layer) {
-                            via_lands.entry(v).or_default().push(land);
+                            via_lands
+                                .entry(v)
+                                .or_insert_with(|| (net, Vec::new()))
+                                .1
+                                .push(land);
                             continue;
                         }
                     }
@@ -854,14 +876,14 @@ pub(crate) fn read(
     vias.sort_by_key(|(k, _)| *k);
     let mut odd_vias = 0usize;
     for (v, (net, holes)) in vias {
-        let lands = via_lands.remove(&v).unwrap_or_default();
+        let (_, lands) = via_lands.remove(&v).unwrap_or_default();
         odd_vias += add_vias(&mut board, net, &holes, &lands);
     }
     let mut leftover: Vec<_> = via_lands.into_iter().collect();
     leftover.sort_by_key(|(k, _)| *k);
-    for (_, lands) in leftover {
+    for (_, (net, lands)) in leftover {
         for land in lands {
-            land_graphic(&mut board, &land, None);
+            land_graphic(&mut board, &land, net);
         }
     }
     if odd_vias > 0 {
@@ -1272,14 +1294,6 @@ fn add_component(board: &mut Board, eda: &Eda, c: Comp, bottom: bool, units: Uni
     board.components.push(component);
 }
 
-fn copper_rank(board: &Board, layer: Layer) -> usize {
-    board
-        .copper_layers()
-        .iter()
-        .position(|l| *l == layer)
-        .unwrap_or(usize::MAX)
-}
-
 /// The pads of one pin: lands at the same place on several layers make one pad, with the
 /// drill found at that place.
 fn add_pads(
@@ -1296,7 +1310,7 @@ fn add_pads(
         .get(component)
         .and_then(|c| eda.packages.iter().find(|p| p.name == c.footprint))
         .and_then(|p| p.pins.get(pin))
-        .map_or_else(|| (pin + 1).to_string(), |p| p.name.clone());
+        .map_or_else(|| pin.saturating_add(1).to_string(), |p| p.name.clone());
     // Cluster the lands by position (1 um).
     let key = |p: Point| {
         (
@@ -1314,7 +1328,8 @@ fn add_pads(
     }
     let mut holes = holes;
     for (_, mut group) in clusters {
-        group.sort_by_key(|l| copper_rank(board, l.layer));
+        // Copper indices are in stack order, with u8::MAX on the bottom.
+        group.sort_by_key(|l| l.layer);
         let at = group[0].at;
         // The nearest hole within the land.
         let reach = group
@@ -1326,8 +1341,12 @@ fn add_pads(
         let hole = holes
             .iter()
             .enumerate()
-            .filter(|(_, h)| h.at.distance(at) <= reach as f64 + 1_000.0)
-            .min_by(|a, b| a.1.at.distance(at).total_cmp(&b.1.at.distance(at)))
+            .filter(|(_, h)| h.center().distance(at) <= reach as f64 + 1_000.0)
+            .min_by(|a, b| {
+                a.1.center()
+                    .distance(at)
+                    .total_cmp(&b.1.center().distance(at))
+            })
             .map(|(i, _)| i)
             .map(|i| holes.remove(i));
         push_pad(board, component, &number, net, &group, hole.as_ref());
@@ -1345,20 +1364,12 @@ fn push_pad(
     group: &[Land],
     hole: Option<&Drilled>,
 ) {
-    let drill = hole
-        .as_ref()
-        .map(|h| drill_of(h, group.first().map_or(0.0, |l| l.rotation)));
     let (position, rotation) = match (group.first(), &hole) {
         (Some(l), _) => (l.at, l.rotation),
-        (None, Some(h)) => (
-            Point::new(
-                i64::midpoint(h.at.x, h.end.x),
-                i64::midpoint(h.at.y, h.end.y),
-            ),
-            0.0,
-        ),
+        (None, Some(h)) => (h.center(), 0.0),
         (None, None) => return,
     };
+    let drill = hole.map(|h| drill_of(h, position, rotation));
     let copper_span = match (&hole, group.first(), group.last()) {
         (Some(h), _, _) if h.plated => Some(h.span.unwrap_or(LayerSpan::THROUGH)),
         (_, Some(a), Some(b)) => Some(LayerSpan {
@@ -1432,7 +1443,7 @@ fn push_pad(
 }
 
 /// The drill of a pad at `rotation`, with a slot turned into the pad frame.
-fn drill_of(h: &Drilled, rotation: f64) -> Drill {
+fn drill_of(h: &Drilled, position: Point, rotation: f64) -> Drill {
     let (dx, dy) = ((h.end.x - h.at.x) as f64, (h.end.y - h.at.y) as f64);
     let length = dx.hypot(dy);
     Drill {
@@ -1443,20 +1454,16 @@ fn drill_of(h: &Drilled, rotation: f64) -> Drill {
         } else {
             0.0
         },
-        offset: Point::ZERO,
+        offset: (h.center() - position).rotated(Point::ZERO, -rotation),
         plated: h.plated,
     }
 }
 
 fn hole_of(h: &Drilled) -> Hole {
-    let mut drill = drill_of(h, 0.0);
-    drill.offset = Point::ZERO;
+    let position = h.center();
     Hole {
-        position: Point::new(
-            i64::midpoint(h.at.x, h.end.x),
-            i64::midpoint(h.at.y, h.end.y),
-        ),
-        drill,
+        position,
+        drill: drill_of(h, position, 0.0),
         span: h.span,
     }
 }

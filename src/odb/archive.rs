@@ -68,11 +68,12 @@ pub fn decompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     match sniff(bytes) {
         Container::Gzip => gunzip(bytes, limit),
         Container::Compress => uncompress(bytes, limit),
+        _ if bytes.len() > limit => Err(format!("stream unpacks to more than {limit} bytes")),
         _ => Ok(bytes.to_vec()),
     }
 }
 
-/// Unpacks an archive (any nesting of gzip or `compress` around a tar, or a zip) into its
+/// Unpacks an archive (optionally gzip or `compress` around a tar or zip) into its
 /// files: `(path, contents)`, in archive order, directories left out. Bytes that are no
 /// archive give one entry named `name`.
 ///
@@ -91,7 +92,7 @@ pub fn unpack(name: &str, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String
         }
         Container::Zip => unzip(bytes),
         Container::Tar => untar(bytes),
-        Container::Plain => Ok(vec![(name.to_owned(), bytes.to_vec())]),
+        Container::Plain => Ok(vec![(name.to_owned(), decompress(bytes, MAX_UNPACKED)?)]),
     }
 }
 
@@ -252,16 +253,23 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             + 30
             + le16(bytes, local + 26).ok_or_else(lbad)?
             + le16(bytes, local + 28).ok_or_else(lbad)?;
-        let raw = bytes.get(start..start + packed).ok_or_else(lbad)?;
+        let raw = bytes
+            .get(start..)
+            .and_then(|tail| tail.get(..packed))
+            .ok_or_else(lbad)?;
         total = total.saturating_add(size);
         if total > MAX_UNPACKED {
             return Err(format!("archive unpacks to more than {MAX_UNPACKED} bytes"));
         }
         let data = match method {
-            0 => raw.to_vec(),
+            0 if packed == size => raw.to_vec(),
+            0 => return Err(lbad()),
             8 => inflate_raw(raw, size.max(1))?,
             m => return Err(format!("zip: {name} uses compression method {m}")),
         };
+        if data.len() != size {
+            return Err(lbad());
+        }
         if out.len() >= MAX_ENTRIES {
             return Err(format!("archive holds more than {MAX_ENTRIES} files"));
         }
@@ -322,14 +330,17 @@ fn uncompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     let mut suffix: Vec<u8> = (0..1usize << max_bits).map(|i| i as u8).collect();
     let mut next = first_free;
     let mut bits = 9u32;
-    let mut out: Vec<u8> = Vec::with_capacity(data.len() * 3);
+    let mut out: Vec<u8> = Vec::with_capacity(data.len().saturating_mul(3).min(limit));
     let mut stack: Vec<u8> = Vec::new();
     let mut prev: Option<u32> = None;
     let mut first_byte = 0u8;
     // Codes come in groups of 8 of the same width; a width change skips to the next group.
     let mut bit_pos: usize = 0;
     let mut group_start: usize = 0;
-    let total_bits = data.len() * 8;
+    let total_bits = data
+        .len()
+        .checked_mul(8)
+        .ok_or("compress: stream too large")?;
     while bit_pos + bits as usize <= total_bits {
         let mut code: u32 = 0;
         for k in 0..bits as usize {
@@ -354,6 +365,9 @@ fn uncompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
             if code > 255 {
                 return Err("compress: damaged stream".to_owned());
             }
+            if out.len() == limit {
+                return Err(format!("stream unpacks to more than {limit} bytes"));
+            }
             first_byte = code as u8;
             out.push(first_byte);
             prev = Some(code);
@@ -374,10 +388,10 @@ fn uncompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
         }
         first_byte = c as u8;
         stack.push(first_byte);
-        out.extend(stack.drain(..).rev());
-        if out.len() > limit {
+        if stack.len() > limit - out.len() {
             return Err(format!("stream unpacks to more than {limit} bytes"));
         }
+        out.extend(stack.drain(..).rev());
         if next < 1 << max_bits {
             prefix[next] = p;
             suffix[next] = first_byte;
@@ -436,6 +450,15 @@ mod tests {
     }
 
     #[test]
+    fn byte_limits_include_plain_data_and_the_first_lzw_literal() {
+        assert!(decompress(b"abc", 2).is_err());
+        assert_eq!(decompress(b"abc", 3).unwrap(), b"abc");
+        let literal = [0x1f, 0x9d, 0x90, b'A', 0];
+        assert!(decompress(&literal, 0).is_err());
+        assert_eq!(decompress(&literal, 1).unwrap(), b"A");
+    }
+
+    #[test]
     fn compress_decodes_lzw() {
         // `printf 'TOBEORNOTTOBEORTOBEORNOT' | compress -c`, checked with `gzip -dc`.
         let z = [
@@ -447,8 +470,10 @@ mod tests {
             b"TOBEORNOTTOBEORTOBEORNOT".to_vec()
         );
         // Long enough for the code width to grow from 9 to 12 bits.
-        let plain = include_bytes!("../../tests/odb/compress/features");
+        // The compressed stream stores LF. Git may check the text fixture
+        // out with CRLF on Windows. Compare the decoded bytes unchanged.
+        let plain = include_str!("../../tests/odb/compress/features").replace("\r\n", "\n");
         let packed = include_bytes!("../../tests/odb/compress/features.Z");
-        assert_eq!(decompress(packed, 1 << 20).unwrap(), plain.to_vec());
+        assert_eq!(decompress(packed, 1 << 20).unwrap(), plain.as_bytes());
     }
 }

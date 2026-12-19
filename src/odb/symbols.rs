@@ -215,6 +215,7 @@ impl Std {
                 PadShape::Chamfered {
                     chamfer: k,
                     corners,
+                    corner_radius: 0,
                 },
                 Size::new(w, h),
             ),
@@ -223,6 +224,7 @@ impl Std {
                 PadShape::Chamfered {
                     chamfer: r,
                     corners: all,
+                    corner_radius: 0,
                 },
                 Size::new(w, h),
             ),

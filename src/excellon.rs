@@ -409,20 +409,21 @@ impl Reader {
 
     fn unit_line(&mut self, upper: &str) {
         self.set_units(upper.starts_with("METRIC"));
-        if upper.contains(",LZ") {
-            self.declare_zeros(true);
-        } else if upper.contains(",TZ") {
-            self.declare_zeros(false);
-        }
-        // An explicit `000.000` pattern.
-        if let Some(fmt) = upper
-            .split(',')
-            .find(|p| p.contains('.') && p.chars().all(|c| c == '0' || c == '.'))
-        {
-            let (a, b) = fmt.split_once('.').unwrap_or((fmt, ""));
-            self.int_digits = a.len().min(9);
-            self.dec_digits = b.len().min(9);
-            self.digits_declared = true;
+        for field in upper.split(',').skip(1).map(str::trim) {
+            match field {
+                "LZ" => self.declare_zeros(true),
+                "TZ" => self.declare_zeros(false),
+                // An explicit `000.000` pattern.
+                _ => {
+                    if let Some((a, b)) = field.split_once('.')
+                        && a.bytes().chain(b.bytes()).all(|c| c == b'0')
+                    {
+                        self.int_digits = a.len().min(9);
+                        self.dec_digits = b.len().min(9);
+                        self.digits_declared = true;
+                    }
+                }
+            }
         }
     }
 
@@ -799,6 +800,18 @@ mod tests {
         assert_eq!(d.holes[0].start.y, -(0.5 * 25_400_000.0) as Coord);
         let d = read("M48\nMETRIC,TZ\nT1C0.8\n%\nT1\nX1000Y-500\nM30\n");
         assert_eq!(d.holes[0].start.x, 1_000_000);
+    }
+
+    #[test]
+    fn spaces_in_unit_declarations_do_not_trigger_format_guessing() {
+        for (zeros, digits) in [("TZ", "012500"), ("LZ", "125")] {
+            let d = read(&format!(
+                "M48\nMETRIC, {zeros}, 00.0000\nT1C0.6\n%\nT1\nX{digits}Y0\nM30\n"
+            ));
+            assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+            let expected = if zeros == "TZ" { 1.25 } else { 12.5 };
+            assert_eq!(d.holes[0].start, Point::from_mm(expected, 0.0));
+        }
     }
 }
 

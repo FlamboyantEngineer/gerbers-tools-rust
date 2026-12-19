@@ -18,9 +18,9 @@
 //!
 //! Negative planes are left as they are: their items are removed copper.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use ecad_model::board::{Board, NetInterner};
+use ecad_model::board::{Board, Graphic, NetInterner};
 use ecad_model::geometry::{BBox, Coord, Shape};
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::{Diagnostic, Point, outline};
@@ -133,10 +133,11 @@ pub(crate) fn assign(
         .collect();
 
     // 2. Rasterise each layer and answer the seed and hole queries on it.
-    let n = board.graphics.len();
-    let mut islands = UnionFind::new(n);
+    let mut islands = UnionFind::default();
+    // Contiguous entries for each graphic, one per surviving copper island.
+    let mut coverage = Vec::new();
     let mut seed_owner: Vec<Option<usize>> = vec![None; seeds.len()];
-    let mut hole_owners: Vec<Vec<usize>> = vec![Vec::new(); holes.len()];
+    let mut hole_owners = vec![None; holes.len()];
     let pitch = pitch(board, &positive);
     if pitch > COARSE_PITCH {
         diagnostics.push(Diagnostic::info(
@@ -157,29 +158,27 @@ pub(crate) fn assign(
                 seed_owner[k] = grid.owner_near(*at, *r);
             }
         }
+        // 3. Join each plated hole to its first contact as we go, without
+        // retaining a list of all contacts on all layers.
         for (k, (at, r, span)) in holes.iter().enumerate() {
             if span.contains(layer)
                 && let Some(o) = grid.owner_near(*at, *r)
             {
-                hole_owners[k].push(o);
+                if let Some(first) = hole_owners[k] {
+                    islands.union(first, o);
+                } else {
+                    hole_owners[k] = Some(o);
+                }
             }
         }
-    }
-    // 3. Through holes.
-    for owners in &hole_owners {
-        for w in owners.windows(2) {
-            islands.union(w[0], w[1]);
-        }
+        grid.record_coverage(board, layer, &mut islands, &mut coverage);
     }
 
     // 4. Seeds per island.
     let mut nets_of: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (i, g) in board.graphics.iter().enumerate() {
-        if !g.clear
-            && let Some(net) = g.net
-            && positive.contains(&g.layer)
-        {
-            add_net(&mut nets_of, islands.find(i), net);
+    for &(i, island) in &coverage {
+        if let Some(net) = board.graphics[i].net {
+            add_net(&mut nets_of, islands.find(island), net);
         }
     }
     let placed: Vec<_> = seeds
@@ -242,12 +241,24 @@ pub(crate) fn assign(
             }
         }
     }
-    for (i, g) in board.graphics.iter_mut().enumerate() {
-        if g.net.is_some() || g.clear || !positive.contains(&g.layer) {
+    for parts in coverage.chunk_by(|a, b| a.0 == b.0) {
+        let g = &mut board.graphics[parts[0].0];
+        if g.net.is_some() {
             continue;
         }
-        if let Some([net]) = nets_of.get(&islands.find(i)).map(Vec::as_slice) {
-            g.net = Some(*net);
+        // A clearance can cut a single drawing in two. The model has one net
+        // per graphic, so only assign it when all surviving parts agree.
+        let mut nets =
+            parts.iter().map(
+                |&(_, island)| match nets_of.get(&islands.find(island))?.as_slice() {
+                    [net] => Some(*net),
+                    _ => None,
+                },
+            );
+        if let Some(Some(net)) = nets.next()
+            && nets.all(|n| n == Some(net))
+        {
+            g.net = Some(net);
         }
     }
     if short_count > 0 {
@@ -377,14 +388,21 @@ fn copper_layers(board: &Board) -> Vec<Layer> {
 
 /// The raster pitch: fine, but with at most [`MAX_PIXELS`] on the largest layer.
 fn pitch(board: &Board, layers: &[Layer]) -> f64 {
-    let mut biggest = 0.0f64;
+    let mut pitch = MIN_PITCH;
     for &l in layers {
         let b = layer_bbox(board, l);
         if !b.is_empty() {
-            biggest = biggest.max(b.width() as f64 * b.height() as f64);
+            // Each axis needs two margin pixels on each side, one endpoint
+            // and at most one more pixel from rounding. Include all six even
+            // on long, narrow layers where margins dominate the area.
+            // Solve (w / p + 6) * (h / p + 6) <= MAX_PIXELS for p.
+            let (w, h) = (b.width() as f64, b.height() as f64);
+            let a = MAX_PIXELS - 36.0;
+            let b = 3.0 * (w + h);
+            pitch = pitch.max((b + (b * b + a * w * h).sqrt()) / a);
         }
     }
-    (biggest / MAX_PIXELS).sqrt().max(MIN_PITCH)
+    pitch
 }
 
 fn layer_bbox(board: &Board, layer: Layer) -> BBox {
@@ -392,7 +410,7 @@ fn layer_bbox(board: &Board, layer: Layer) -> BBox {
     for g in board
         .graphics
         .iter()
-        .filter(|g| g.layer == layer && !g.clear)
+        .filter(|g| g.layer == layer && !g.clear && (g.filled || g.stroke.width > 0))
     {
         let mut s = g.shape.bbox();
         if !g.filled && g.stroke.width > 0 {
@@ -538,8 +556,16 @@ fn align(
             }
         }
         let mut top: Vec<((i64, i64), u32)> = votes.into_iter().collect();
-        top.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        for ((bx, by), _) in top.into_iter().take(8) {
+        // Only score eight candidates. Keep tie breaks stable without
+        // sorting the potentially million-entry vote table.
+        let by_votes =
+            |a: &((i64, i64), u32), b: &((i64, i64), u32)| b.1.cmp(&a.1).then(a.0.cmp(&b.0));
+        if top.len() > 8 {
+            top.select_nth_unstable_by(8, by_votes);
+            top.truncate(8);
+        }
+        top.sort_unstable_by(by_votes);
+        for ((bx, by), _) in top {
             let t = Transform {
                 shift: Point::new(
                     bx * MATCH_TOLERANCE + MATCH_TOLERANCE / 2,
@@ -646,15 +672,16 @@ fn outline_from_netlist(
     }
 }
 
+#[derive(Default)]
 struct UnionFind {
     parent: Vec<usize>,
 }
 
 impl UnionFind {
-    fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-        }
+    fn add(&mut self) -> usize {
+        let id = self.parent.len();
+        self.parent.push(id);
+        id
     }
 
     fn find(&mut self, mut i: usize) -> usize {
@@ -673,18 +700,20 @@ impl UnionFind {
     }
 }
 
-/// One copper layer as pixels, each holding the graphic that last painted it (plus one), or
-/// zero for no copper.
+/// One copper layer as pixels. Zero is empty. The remaining values are
+/// one-based labels local to this layer, small enough for a single u32.
 struct Grid {
     origin: (f64, f64),
     pitch: f64,
     width: usize,
     height: usize,
     owner: Vec<u32>,
+    base: usize,
 }
 
 impl Grid {
-    /// Paints the graphics of `layer`, joining items that overlap or touch in `islands`.
+    /// Paint before joining. A later clear can erase an overlap, or even
+    /// split one graphic into multiple disconnected pieces.
     fn paint(board: &Board, layer: Layer, pitch: f64, islands: &mut UnionFind) -> Option<Self> {
         let b = layer_bbox(board, layer);
         if b.is_empty() {
@@ -692,64 +721,98 @@ impl Grid {
         }
         let margin = 2.0 * pitch;
         let origin = (b.min.x as f64 - margin, b.min.y as f64 - margin);
-        let width = ((b.width() as f64 + 2.0 * margin) / pitch).ceil() as usize + 1;
-        let height = ((b.height() as f64 + 2.0 * margin) / pitch).ceil() as usize + 1;
+        let width = (b.width() as f64 / pitch).ceil() as usize + 5;
+        let height = (b.height() as f64 / pitch).ceil() as usize + 5;
         let mut grid = Self {
             origin,
             pitch,
             width,
             height,
             owner: vec![0; width * height],
+            base: islands.parent.len(),
         };
-        let tolerance = pitch / 4.0;
-        for (i, g) in board.graphics.iter().enumerate() {
-            if g.layer != layer {
-                continue;
-            }
-            let id = u32::try_from(i + 1).unwrap_or(u32::MAX);
-            let polys = polygons_of(&g.shape, g.filled, g.stroke.width, pitch, tolerance);
-            for contours in polys {
-                let pts: Vec<Vec<(f64, f64)>> = contours
-                    .iter()
-                    .map(|c| c.iter().map(|p| grid.to_px(*p)).collect())
-                    .collect();
-                let owner = &mut grid.owner;
-                let w = grid.width;
-                scan_fill(&pts, grid.width, grid.height, |x, y| {
-                    let cell = &mut owner[y * w + x];
-                    if g.clear {
-                        *cell = 0;
-                    } else {
-                        if *cell != 0 && *cell != id {
-                            islands.union(*cell as usize - 1, i);
-                        }
-                        *cell = id;
-                    }
-                });
-            }
+        for g in board.graphics.iter().filter(|g| g.layer == layer) {
+            grid.visit(g, |run| run.fill(u32::from(!g.clear)));
         }
-        // Touching items: four-neighbour adjacency.
+        // Label the final copper using four-neighbour adjacency. Only a
+        // pixel with neither a left nor an upper neighbour needs a new label.
         for y in 0..height {
             for x in 0..width {
-                let a = grid.owner[y * width + x];
-                if a == 0 {
+                let k = y * width + x;
+                if grid.owner[k] == 0 {
                     continue;
                 }
-                if x + 1 < width {
-                    let r = grid.owner[y * width + x + 1];
-                    if r != 0 && r != a {
-                        islands.union(a as usize - 1, r as usize - 1);
+                let left = if x == 0 { 0 } else { grid.owner[k - 1] };
+                let up = if y == 0 { 0 } else { grid.owner[k - width] };
+                grid.owner[k] = match (left, up) {
+                    (0, 0) => (islands.add() - grid.base + 1) as u32,
+                    (0, id) | (id, 0) => id,
+                    (a, b) => {
+                        if a != b {
+                            islands.union(grid.index(a), grid.index(b));
+                        }
+                        a
                     }
-                }
-                if y + 1 < height {
-                    let d = grid.owner[(y + 1) * width + x];
-                    if d != 0 && d != a {
-                        islands.union(a as usize - 1, d as usize - 1);
-                    }
-                }
+                };
             }
         }
         Some(grid)
+    }
+
+    fn index(&self, label: u32) -> usize {
+        self.base + label as usize - 1
+    }
+
+    fn visit(&mut self, g: &Graphic, mut f: impl FnMut(&mut [u32])) {
+        let polys = polygons_of(
+            &g.shape,
+            g.filled,
+            g.stroke.width,
+            self.pitch,
+            self.pitch / 4.0,
+        );
+        for contours in polys {
+            let pts: Vec<Vec<(f64, f64)>> = contours
+                .iter()
+                .map(|c| c.iter().map(|p| self.to_px(*p)).collect())
+                .collect();
+            scan_fill(&pts, self.width, self.height, |run| {
+                f(&mut self.owner[run]);
+            });
+        }
+    }
+
+    /// Walk backwards to find all the surviving contributors to each
+    /// island, including overlapping dark graphics. A clear hides the
+    /// earlier graphics under it, even where later draws restored copper.
+    fn record_coverage(
+        mut self,
+        board: &Board,
+        layer: Layer,
+        islands: &mut UnionFind,
+        coverage: &mut Vec<(usize, usize)>,
+    ) {
+        let mut labels = HashSet::new();
+        let base = self.base;
+        for (i, g) in board.graphics.iter().enumerate().rev() {
+            if g.layer != layer {
+                continue;
+            }
+            if g.clear {
+                self.visit(g, |run| run.fill(0));
+                continue;
+            }
+            let mut last = 0;
+            self.visit(g, |run| {
+                for &label in run.iter() {
+                    if label != 0 && label != last {
+                        labels.insert(islands.find(base + label as usize - 1));
+                        last = label;
+                    }
+                }
+            });
+            coverage.extend(labels.drain().map(|l| (i, l)));
+        }
     }
 
     fn to_px(&self, p: Point) -> (f64, f64) {
@@ -759,29 +822,34 @@ impl Grid {
         )
     }
 
-    /// The graphic at `at`, or the nearest one within `radius` (at least one pixel).
+    /// The island at `at`, or the nearest one within `radius` (at least one pixel).
     fn owner_near(&self, at: Point, radius: Coord) -> Option<usize> {
         let (fx, fy) = self.to_px(at);
         let (cx, cy) = (fx.floor() as i64, fy.floor() as i64);
         let r = (radius as f64 / self.pitch).ceil().max(1.0) as i64;
+        let (width, height) = (self.width as i64, self.height as i64);
+        if (0..width).contains(&cx) && (0..height).contains(&cy) {
+            let o = self.owner[cy as usize * self.width + cx as usize];
+            if o != 0 {
+                return Some(self.index(o));
+            }
+        }
         let mut best: Option<(i64, u32)> = None;
-        for dy in -r..=r {
-            for dx in -r..=r {
+        // Clip the search to the raster, even for oversized test lands.
+        for dy in (-r).max(-cy)..=r.min(height - 1 - cy) {
+            for dx in (-r).max(-cx)..=r.min(width - 1 - cx) {
                 let d2 = dx * dx + dy * dy;
                 if d2 > r * r || best.is_some_and(|(b, _)| b <= d2) {
                     continue;
                 }
                 let (x, y) = (cx + dx, cy + dy);
-                if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
-                    continue;
-                }
                 let o = self.owner[y as usize * self.width + x as usize];
                 if o != 0 {
                     best = Some((d2, o));
                 }
             }
         }
-        best.map(|(_, o)| o as usize - 1)
+        best.map(|(_, o)| self.index(o))
     }
 }
 
@@ -820,8 +888,6 @@ fn polygons_of(
     if width <= 0 {
         return Vec::new();
     }
-    // A stroke thinner than a pixel still has to join what it joins.
-    let half = (width as f64).max(pitch) / 2.0;
     let path: Vec<Point> = match shape {
         Shape::Line { start, end } => vec![*start, *end],
         Shape::Arc {
@@ -847,15 +913,15 @@ fn polygons_of(
         }
     };
     if path.len() == 1 {
-        return vec![vec![capsule(path[0], path[0], half)]];
+        return vec![vec![capsule(path[0], path[0], width, pitch)]];
     }
     path.windows(2)
-        .map(|w| vec![capsule(w[0], w[1], half)])
+        .map(|w| vec![capsule(w[0], w[1], width, pitch)])
         .collect()
 }
 
-/// A segment swept by a disc of radius `half`, as a polygon.
-fn capsule(a: Point, b: Point, half: f64) -> Vec<Point> {
+/// A segment swept by a disc, as a polygon.
+fn capsule(a: Point, b: Point, width: Coord, pitch: f64) -> Vec<Point> {
     const STEPS: usize = 12;
     let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
     let base = if dx == 0.0 && dy == 0.0 {
@@ -863,6 +929,16 @@ fn capsule(a: Point, b: Point, half: f64) -> Vec<Point> {
     } else {
         dy.atan2(dx)
     };
+    // Project the pixel square onto this stroke's normal. At 45 degrees a
+    // one-pixel stroke would otherwise leave only diagonally adjacent dots.
+    // Keep four-neighbour connectivity for unrelated graphics.
+    let minimum = if dx == 0.0 || dy == 0.0 {
+        pitch
+    } else {
+        let (s, c) = base.sin_cos();
+        pitch * (s.abs() + c.abs()) + 2.0 // one nm per edge for vertex rounding
+    };
+    let half = (width as f64).max(minimum) / 2.0;
     let mut out = Vec::with_capacity(2 * STEPS + 2);
     for (c, from) in [
         (b, base - std::f64::consts::FRAC_PI_2),
@@ -879,12 +955,13 @@ fn capsule(a: Point, b: Point, half: f64) -> Vec<Point> {
     out
 }
 
-/// Even-odd scanline fill at pixel centres. Calls `f(x, y)` once per covered pixel.
+/// Even-odd scanline fill at pixel centres. Visits horizontal spans of
+/// contiguous pixels so broad copper pours can be filled a row at a time.
 fn scan_fill(
     contours: &[Vec<(f64, f64)>],
     width: usize,
     height: usize,
-    mut f: impl FnMut(usize, usize),
+    mut f: impl FnMut(std::ops::Range<usize>),
 ) {
     let mut edges: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -927,13 +1004,44 @@ fn scan_fill(
         xs.sort_unstable_by(f64::total_cmp);
         for pair in xs.as_chunks::<2>().0 {
             let from = (pair[0] - 0.5).ceil().max(0.0) as usize;
-            let to = (pair[1] - 0.5).ceil().min(width as f64);
-            if to <= 0.0 {
-                continue;
-            }
-            for x in from..(to as usize) {
-                f(x, y as usize);
+            let to = (pair[1] - 0.5).ceil().min(width as f64) as usize;
+            if from < to {
+                let start = y as usize * width;
+                f(start + from..start + to);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_narrow_rasters_fit_the_pixel_budget_including_margins() {
+        for end in ["X90000", "Y90000", "X90Y90"] {
+            let text = format!("%FSLAX50Y50*%%MOMM*%%ADD10C,0.00001*%D10*X0Y0D02*{end}D01*M02*");
+            let board = crate::read_file("test.gtl", &text).board.unwrap();
+            let b = layer_bbox(&board, Layer::TOP_COPPER);
+            let p = pitch(&board, &[Layer::TOP_COPPER]);
+            assert!(p > MIN_PITCH);
+            let pixels = |size: Coord| (size as f64 / p).ceil() + 5.0;
+            assert!(pixels(b.width()) * pixels(b.height()) <= MAX_PIXELS);
+        }
+    }
+
+    #[test]
+    fn a_large_search_radius_is_clipped_to_the_grid() {
+        let grid = Grid {
+            origin: (0.0, 0.0),
+            pitch: MIN_PITCH,
+            width: 2,
+            height: 2,
+            owner: vec![0, 0, 0, 1],
+            base: 4,
+        };
+        let limit = crate::warning::COORD_LIMIT;
+        assert_eq!(grid.owner_near(Point::ZERO, limit), Some(4));
+        assert_eq!(grid.owner_near(Point::new(-limit, -limit), limit), None);
     }
 }

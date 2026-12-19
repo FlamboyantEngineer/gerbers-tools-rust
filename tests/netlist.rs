@@ -200,6 +200,128 @@ fn identification() {
     assert!(!ipc356::is_netlist(&file("board-F_Cu.gbr")));
     assert!(!ipc356::is_netlist(&file("board-PTH.drl")));
     assert!(!ipc356::is_netlist("Hello\n317 world\n"));
+    for code in ["307", "007"] {
+        let text = format!(
+            "P  UNITS CUST 0\n{code}SIG              VIA        MD0120PA01X+020000Y+020000               S0L01L02\n999\n"
+        );
+        assert_eq!(
+            gerber_tools::identify("vias.ipc", &text),
+            gerber_tools::FileKind::Netlist
+        );
+        assert_eq!(ipc356::read(&text).points[0].span, Some((1, 2)));
+    }
+    assert!(!ipc356::is_netlist("917 unrelated\n"));
+}
+
+#[test]
+fn a_clearance_separates_the_two_ends_of_a_single_trace() {
+    let ipc = "P  UNITS CUST 1\n\
+        327LEFT             R1    -1          A01X+001000Y+001000X0600Y0600R000 S0\n\
+        327RIGHT            R1    -2          A01X+005000Y+001000X0600Y0600R000 S0\n999\n";
+    let drawing = "%FSLAX33Y33*%%MOMM*%%ADD10C,0.6*%%ADD11C,0.2*%\
+        D10*X1000Y1000D03*X5000Y1000D03*D11*X1000Y1000D02*X5000D01*\
+        %LPC*%D10*X3000Y1000D03*%LPD*%";
+    let read = |body: &str| {
+        read_set(&[
+            SourceFile {
+                name: "b.gtl",
+                text: body,
+            },
+            SourceFile {
+                name: "b.ipc",
+                text: ipc,
+            },
+        ])
+    };
+    let d = read(drawing);
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    let b = d.board.unwrap();
+    let net = |i: usize| b.graphics[i].net.map(|n| b.nets[n].name.as_str());
+    assert_eq!(net(0), Some("LEFT"));
+    assert_eq!(net(1), Some("RIGHT"));
+    assert_eq!(net(2), None); // The trace itself belongs to both.
+    assert_eq!(net(3), None);
+
+    // Drawing a bridge across the gap after the clear really does short the nets.
+    let d = read(&format!("{drawing}D11*X2500Y1000D02*X3500D01*M02*"));
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|d| d.code == "gerber.netlist.short")
+    );
+}
+
+#[test]
+fn a_subpixel_diagonal_trace_is_continuous_but_unrelated_corners_do_not_join() {
+    let ipc = "P  UNITS CUST 1\n\
+        327SIG              R1    -1          A01X+001000Y+001000X0200Y0200R000 S0\n999\n";
+    let top = "%FSLAX33Y33*%%MOMM*%%ADD10C,0.2*%%ADD11C,0.005*%\
+        D10*X1000Y1000D03*X2000Y2000D03*D11*X1000Y1000D02*X2000Y2000D01*M02*";
+    let read = |text: &str| {
+        read_set(&[
+            SourceFile {
+                name: "b.gtl",
+                text,
+            },
+            SourceFile {
+                name: "b.ipc",
+                text: ipc,
+            },
+        ])
+        .board
+        .unwrap()
+    };
+    let b = read(top);
+    let sig = b.net_by_name("SIG").unwrap();
+    assert!(b.graphics.iter().all(|g| g.net == Some(sig)));
+
+    // Each 8 um square covers one pixel. The occupied pixels touch only
+    // at a corner and there is no trace across the physical 2 um gap.
+    let b = read("%FSLAX33Y33*%%MOMM*%%ADD10R,0.008X0.008*%D10*X1000Y1000D03*X1010Y1010D03*M02*");
+    assert_eq!(b.graphics[0].net, Some(sig));
+    assert_eq!(b.graphics[1].net, None);
+}
+
+#[test]
+fn erased_x2_copper_does_not_seed_later_artwork() {
+    let ipc = "P  UNITS CUST 1\n\
+        327NEW              R1    -1          A01X+001000Y+001000X0600Y0600R000 S0\n999\n";
+    let top = "%FSLAX33Y33*%%MOMM*%%ADD10C,0.6*%D10*\
+        %TO.N,OLD*%X1000Y1000D03*%TD*%%LPC*%D03*%LPD*%D03*M02*";
+    let d = read_set(&[
+        SourceFile {
+            name: "b.gtl",
+            text: top,
+        },
+        SourceFile {
+            name: "b.ipc",
+            text: ipc,
+        },
+    ]);
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    let b = d.board.unwrap();
+    assert_eq!(b.graphics[2].net, b.net_by_name("NEW"));
+}
+
+#[test]
+fn shifted_board_edges_use_the_measured_translation() {
+    let ipc = "P  UNITS CUST 1\n\
+        327SIG              R1    -1          A01X+011018Y+011026X0600Y0600R000 S0\n\
+        389BOARD_EDGE        X0100 X10018Y10026 X13018 Y13026 X10018 Y10026\n999\n";
+    let d = read_set(&[
+        SourceFile {
+            name: "b.gtl",
+            text: "%FSLAX33Y33*%%MOMM*%%ADD10C,0.6*%D10*X1000Y1000D03*M02*",
+        },
+        SourceFile {
+            name: "b.ipc",
+            text: ipc,
+        },
+    ]);
+    let b = d.board.unwrap();
+    let bounds = b.outlines[0].bbox();
+    assert_eq!(bounds.min, ecad_model::Point::ZERO);
+    assert_eq!(bounds.max, ecad_model::Point::from_mm(3.0, 3.0));
 }
 
 #[test]

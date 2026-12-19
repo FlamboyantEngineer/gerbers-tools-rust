@@ -220,6 +220,7 @@ fn with_backdrill(add_type: &str) -> Vec<(String, Vec<u8>)> {
                  POLARITY=POSITIVE\n    START_NAME=BOT\n    END_NAME=GND\n    {add_type}\n}}\n"
             ),
             "demo/steps/pcb/eda/data" => text
+                .replace("\r\n", "\n")
                 .replace("LYR top gnd bot drill\n", "LYR top gnd bot drill bd\n")
                 .replace("FID H 3 0\n", "FID H 3 0\nFID H 4 0\n"),
             _ => continue,
@@ -255,6 +256,67 @@ fn a_backdrill_is_not_another_via() {
     assert_eq!(b.vias.len(), 1);
     assert_eq!(b.vias[0].drill, 300_000);
     assert_eq!(holes(&d), holes(&demo) + 1);
+    let bottom_drill = b
+        .holes
+        .iter()
+        .find(|h| h.position == mm(12.0, 5.0))
+        .unwrap();
+    assert_eq!(
+        bottom_drill.span,
+        Some(LayerSpan {
+            from: Layer::Copper(1),
+            to: Layer::BOTTOM_COPPER,
+        })
+    );
+}
+
+#[test]
+fn off_center_drills_stay_in_the_rotated_pad_frame() {
+    for (feature, center, length) in [
+        ("P 2.1 5 0 P 2 0", mm(2.1, 5.0), None),
+        ("L 2 4.95 2 5.15 0 P 2", mm(2.0, 5.05), Some(500_000)),
+    ] {
+        let mut files = demo_files();
+        for (path, data) in &mut files {
+            let text = String::from_utf8_lossy(data);
+            let text = match path.as_str() {
+                "demo/steps/pcb/layers/top/features" => {
+                    text.replace("P 2 5 2 P 0 0", "P 2 5 2 P 0 1")
+                }
+                "demo/steps/pcb/layers/drill/features" => text.replace("P 2 5 0 P 2 0", feature),
+                _ => continue,
+            };
+            *data = text.into_bytes();
+        }
+        let b = read_tree(&files).board.unwrap();
+        let pad = b.pads.iter().find(|p| p.position == mm(2.0, 5.0)).unwrap();
+        assert!((pad.rotation - 270.0).abs() < 1e-9);
+        let drill = pad.drill.unwrap();
+        assert_eq!(drill.center(pad.position, pad.rotation), center);
+        assert_eq!(drill.slot_length, length);
+        if length.is_some() {
+            let bbox = drill.contour(pad.position, pad.rotation).bbox();
+            assert_eq!((bbox.width(), bbox.height()), (300_000, 500_000));
+        }
+    }
+}
+
+#[test]
+fn via_lands_without_drill_features_keep_their_net() {
+    let mut files = demo_files();
+    files.retain(|(p, _)| p != "demo/steps/pcb/layers/drill/features");
+    let b = read_tree(&files).board.unwrap();
+    assert_eq!(b.vias.len(), 0);
+    // The inner negative plane also has an antipad at this position.
+    let sig = b.net_by_name("SIG").unwrap();
+    for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
+        let land = b
+            .graphics
+            .iter()
+            .find(|g| g.layer == layer && g.shape.bbox().center() == mm(12.0, 5.0))
+            .unwrap();
+        assert_eq!(land.net, Some(sig));
+    }
 }
 
 #[test]
@@ -346,6 +408,15 @@ fn reads_a_zip() {
     out.extend(0u16.to_le_bytes());
     let d = odb::read_archive("demo.zip", &out, &Options::default()).unwrap();
     check_demo(&d);
+
+    // A damaged size in the directory must not bypass the unpacked-byte
+    // limit or let a short inflate silently remove part of a layer.
+    let cd = cd_offset as usize;
+    out[cd + 24..cd + 28].copy_from_slice(&(files[0].1.len() as u32 + 1).to_le_bytes());
+    assert!(odb::archive::unpack("bad.zip", &out).is_err());
+    out[cd + 10..cd + 12].copy_from_slice(&0u16.to_le_bytes());
+    out[cd + 24..cd + 28].copy_from_slice(&0u32.to_le_bytes());
+    assert!(odb::archive::unpack("bad.zip", &out).is_err());
 }
 
 #[test]

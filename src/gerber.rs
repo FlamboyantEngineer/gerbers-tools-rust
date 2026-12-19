@@ -659,8 +659,13 @@ impl Plotter {
                 self.last_op = op;
                 Some(op)
             }
-            None if x.is_some() || y.is_some() => {
+            None if x.is_some()
+                || y.is_some()
+                || offset.is_some() && self.interp != Interp::Linear && self.last_op == 1 =>
+            {
                 // Deprecated: coordinates without an operation repeat the last one.
+                // A circular draw can omit both endpoint coordinates, leaving
+                // just the I/J centre offset for a full circle.
                 if self.last_op != 1 {
                     self.warnings.warn(
                         "gerber.gerber.modal-operation",
@@ -1840,6 +1845,23 @@ mod behaviour_tests {
                 .iter()
                 .all(|w| w.code == "gerber.gerber.modal-operation")
         );
+    }
+
+    #[test]
+    fn a_modal_arc_can_return_to_its_start_with_only_center_offsets() {
+        let img =
+            read("%FSLAX33Y33*%%MOMM*%%ADD10C,0.1*%D10*G75*X0Y0D02*X1000D01*G03I1000*J-1000*M02*");
+        assert_eq!(img.items.len(), 3);
+        for (item, expected) in img.items[1..]
+            .iter()
+            .zip([Point::from_mm(2.0, 0.0), Point::from_mm(1.0, -1.0)])
+        {
+            let Shape::Arc { center, sweep, .. } = item.shape else {
+                panic!("{item:?}")
+            };
+            assert_eq!(center, expected);
+            assert!((sweep - 360.0).abs() < 1e-9);
+        }
     }
 
     /// GB11: in single-quadrant mode equal ends are a dot, not a full circle.

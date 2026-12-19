@@ -7,7 +7,7 @@
 //! - `P` parameter records: `UNITS` (`CUST 0`/`CUST`: inches, `CUST 1` or `SI`: millimetres,
 //!   `CUST 2`: inches and radians; no record means inches) and `NNAME<n>` aliases for net names
 //!   longer than the 14-character field.
-//! - Test records `317` (through hole), `327` (surface mount), `367` (tooling hole) and their
+//! - Test records `317` (through hole), `307` (blind or buried via), `327` (surface mount), `367` (tooling hole) and their
 //!   `0xx` forms: net (columns 4–17), reference designator (21–26), pin (28–31), mid-point flag
 //!   (32), then letter-tagged fields: `D` hole diameter with `P`/`U` plating, `A` access side,
 //!   `X`/`Y` position, a second `X`/`Y` pair for the feature size, `R` rotation and `S` solder
@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use ecad_model::Point;
 use ecad_model::geometry::Coord;
 
-use crate::warning::{Warning, Warnings};
+use crate::warning::{Warning, Warnings, to_coord};
 
 /// Net name that IPC-D-356 writers use for a pad on no net.
 pub const NO_CONNECT: &str = "N/C";
@@ -153,11 +153,17 @@ impl Netlist {
     }
 }
 
+fn is_test_record(code: &str) -> bool {
+    matches!(
+        code,
+        "317" | "307" | "327" | "367" | "017" | "007" | "027" | "067"
+    )
+}
+
 /// Whether `text` looks like an IPC-D-356 netlist: its first records are `C` comments, `P`
 /// parameters or three-digit record codes, and at least one is a test or conductor record.
 pub fn is_netlist(text: &str) -> bool {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut records = 0;
     for line in text
         .lines()
         .map(str::trim_end)
@@ -168,14 +174,11 @@ pub fn is_netlist(text: &str) -> bool {
         match b[0] {
             b'C' | b'P' if b.len() == 1 || b[1] == b' ' => {}
             b'0' | b'3' | b'9' if b.len() >= 3 && b[..3].iter().all(u8::is_ascii_digit) => {
-                if matches!(&b[1..3], b"17" | b"27" | b"67" | b"78") {
-                    records += 1;
+                if is_test_record(&line[..3]) || &line[..3] == "378" {
+                    return true;
                 }
             }
             _ => return false,
-        }
-        if records >= 1 {
-            return true;
         }
     }
     false
@@ -275,15 +278,13 @@ pub fn read(text: &str) -> Netlist {
                 .trim()
         };
         match code {
-            "317" | "307" | "327" | "367" | "017" | "007" | "027" | "067" => {
-                match test_point(line, code, scale, units) {
-                    Some(p) => raw.push(Raw::Point(p)),
-                    None => warnings.warn(
-                        "gerber.netlist.bad-record",
-                        "test record without a position skipped",
-                    ),
-                }
-            }
+            code if is_test_record(code) => match test_point(line, code, scale, units) {
+                Some(p) => raw.push(Raw::Point(p)),
+                None => warnings.warn(
+                    "gerber.netlist.bad-record",
+                    "test record without a position skipped",
+                ),
+            },
             "378" | "389" => {
                 let mut paths = Vec::new();
                 modal = (0, 0);
@@ -431,7 +432,7 @@ fn test_point(line: &str, code: &str, scale: f64, units: Units) -> Option<TestPo
             .trim()
             .to_owned()
     };
-    let to_nm = |v: i64| (v as f64 * scale).round() as Coord;
+    let to_nm = |v: i64| to_coord(v as f64 * scale);
     // A reference designator longer than its six columns pushes the rest along: find the
     // dash that ends it.
     let offset = match line.as_bytes().get(26) {
@@ -541,7 +542,7 @@ fn path_data(
     modal: &mut (i64, i64),
     paths: &mut Vec<Vec<Point>>,
 ) -> (u8, Coord) {
-    let to_nm = |v: i64| (v as f64 * scale).round() as Coord;
+    let to_nm = |v: i64| to_coord(v as f64 * scale);
     let mut layer = 0;
     let mut width = 0;
     let mut need_aperture = first;

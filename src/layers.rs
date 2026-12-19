@@ -276,12 +276,55 @@ fn inner_number(number: &str) -> Option<u8> {
     number.parse().ok().filter(|n| (1..=253).contains(n))
 }
 
+/// Altium's descriptive Gerber filenames, also used when the artwork has no
+/// `FileFunction`. Return the board stem as well so discovery uses the same rules.
+pub(crate) fn altium_layer(stem: &str) -> Option<(&str, Layer)> {
+    let lower = stem.to_ascii_lowercase();
+    let (head, last) = lower.rsplit_once('_')?;
+    let (base, layer) = if let Some(base) = head.strip_suffix("_copper_signal") {
+        let layer = match last {
+            "top" => Layer::TOP_COPPER,
+            "bot" | "bottom" => Layer::BOTTOM_COPPER,
+            n => Layer::Copper(inner_number(n)?),
+        };
+        (base, layer)
+    } else if last == "profile" {
+        (head, Layer::BoardOutline)
+    } else {
+        // Repeated outputs can have a numeric suffix, e.g. _Paste_Top_1.
+        let (head, side) = if last.parse::<u32>().is_ok() {
+            head.rsplit_once('_')?
+        } else {
+            (head, last)
+        };
+        let side = match side {
+            "top" => Side::Top,
+            "bot" | "bottom" => Side::Bottom,
+            _ => return None,
+        };
+        let (base, kind) = head.rsplit_once('_')?;
+        let layer = match kind {
+            "legend" => Layer::Silkscreen(side),
+            "paste" => Layer::SolderPaste(side),
+            "soldermask" => Layer::SolderMask(side),
+            _ => return None,
+        };
+        (base, layer)
+    };
+    (!base.is_empty()).then_some((&stem[..base.len()], layer))
+}
+
 /// The layer a file name stands for, from KiCad, Protel/Altium and Eagle naming.
 pub(crate) fn from_name(name: &str) -> Option<Layer> {
     let name = name.to_ascii_lowercase();
     let name = name.as_str();
     let file = name.rsplit(['/', '\\']).next()?;
     let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
+    if ext == "gbr"
+        && let Some((_, layer)) = altium_layer(stem)
+    {
+        return Some(layer);
+    }
     // Both modern and canonical KiCad names use the final two tokens.
     // A matching project name or parent directory is not a layer suffix.
     let mut words = stem.rsplit(['-', '_', '.', ' ']);

@@ -1,0 +1,4 @@
+UNITS=MM
+$0 r150
+L 4 4 8 4 0 P 0
+T 2 9 standard P 0 1 0.8 0.5 'ODB demo' 1

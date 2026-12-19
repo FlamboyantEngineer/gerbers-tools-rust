@@ -43,6 +43,24 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
 - Each copper file gets its own layer; negative planes (`FilePolarity`, `.GP<n>`) are listed
   in `Board::negative_planes`.
 
+- ODB++ jobs (`gerber_tools::odb`): a `.tgz`, `.tar`, `.zip` or an unpacked tree, read from
+  memory only (no file system, so it runs on the web), with feature files compressed by gzip
+  or Unix `compress` (`features.z`). The matrix gives the layers in stack order (copper,
+  mask, paste, silkscreen on the side they lie on, drill and rout layers, documents as user
+  layers; misc-context layers are skipped with a note) and negative copper planes. Every
+  feature is read (lines, arcs, pads, surfaces, text) with the standard symbols (round,
+  square, rectangles with rounded or chamfered corners, ovals, donuts, octagons, hexagons,
+  thermals, moiré and more) and user symbols from `symbols/`. `eda/data` gives the nets and
+  says which copper is a component pin (a pad of that component, with its drill), a via (a
+  via spanning its drill layer), a trace (tracks) or a plane (zones). Components come from
+  `comp_+_top`/`comp_+_bot` with their properties, height and package outlines; the board
+  outline from the step profile; plating from the drill tool tables; the stack-up from the
+  layer attributes. Diagnostics use `odb.<area>.<name>` codes.
+
+```rust
+let design = gerber_tools::odb::read_archive("board.tgz", &bytes, &Default::default())?;
+```
+
 ```rust
 let files = vec![gerber_tools::SourceFile { name: "board-F_Cu.gbr", text: &top }, /* ... */];
 let design = gerber_tools::read_set(&files);

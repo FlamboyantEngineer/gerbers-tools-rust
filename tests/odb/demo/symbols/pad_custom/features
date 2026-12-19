@@ -1,0 +1,7 @@
+UNITS=MM
+S P 0
+OB -0.5 -0.5 I
+OS 0.5 -0.5
+OS 0 0.5
+OE
+SE

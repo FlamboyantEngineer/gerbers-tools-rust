@@ -1,0 +1,11 @@
+UNITS=MM
+@0 .comp_height
+# CMP 0
+CMP 0 6 5 0 N U1 PART-U1 ;0=1.2;ID=10
+PRP Value '10 k'
+PRP Description 'Test part'
+TOP 0 5 5 0 N 1 0 1
+TOP 1 7 5 0 N 0 0 2
+# CMP 1
+CMP 1 2 5 0 N J1 HDR1 ;;ID=11
+TOP 0 2 5 0 N 1 0 1

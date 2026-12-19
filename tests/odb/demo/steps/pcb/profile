@@ -1,0 +1,13 @@
+UNITS=MM
+F 1
+S P 0
+OB 0 0 I
+OS 20 0
+OS 20 10
+OS 0 10
+OS 0 0
+OE
+OB 9 8 H
+OC 9 8 9.5 8 N
+OE
+SE

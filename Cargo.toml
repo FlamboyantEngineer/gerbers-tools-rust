@@ -10,6 +10,7 @@ repository = "https://github.com/FlamboyantEngineer/gerbers-tools-rust"
 [dependencies]
 ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0" }
 i_overlay = { version = "9.3.0", default-features = false }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 serde_json = "1"
 
 [lints.rust]

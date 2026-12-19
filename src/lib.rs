@@ -19,6 +19,7 @@ mod groups;
 pub mod ipc356;
 pub mod layers;
 mod netlist;
+pub mod odb;
 pub mod warning;
 
 use ecad_model::board::{Board, Drill, Graphic, Hole, NetInterner};
@@ -73,7 +74,7 @@ pub fn read_set(files: &[SourceFile<'_>]) -> Design {
 
 /// The first user layer number given to unidentified artwork; lower ones are KiCad's
 /// `Dwgs`, `Cmts`, `Eco1` and `Eco2` layers.
-const FIRST_FREE_USER_LAYER: u8 = 4;
+pub(crate) const FIRST_FREE_USER_LAYER: u8 = 4;
 
 /// One Gerber file after plotting.
 struct Artwork<'a> {

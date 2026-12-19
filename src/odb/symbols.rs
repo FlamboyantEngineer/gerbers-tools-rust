@@ -1,0 +1,563 @@
+//! ODB++ standard symbols: names such as `r10`, `rect20x10xr2`, `donut_r30x20` or
+//! `thr40x30x45x4x5`, turned into geometry and, where the model has one, a pad shape.
+
+use std::f64::consts::PI;
+
+use ecad_model::board::PadShape;
+use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Size};
+
+use super::parse::Units;
+use crate::aperture::{Exposed, Piece, obround, resolve_exposure};
+use crate::warning::point;
+
+/// Corner treatment of a rectangle: which corners, in the model's order top-left, top-right,
+/// bottom-left, bottom-right.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Corners {
+    /// Square corners.
+    Square,
+    /// Rounded corners of this radius.
+    Round(Coord, [bool; 4]),
+    /// Chamfered corners of this leg.
+    Chamfer(Coord, [bool; 4]),
+}
+
+/// A standard symbol, sizes in nanometres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Std {
+    /// `r<d>`.
+    Round(Coord),
+    /// `s<s>`.
+    Square(Coord),
+    /// `rect<w>x<h>[xr<r>|xc<c>[x<corners>]]`.
+    Rect(Coord, Coord, Corners),
+    /// `oval<w>x<h>`.
+    Oval(Coord, Coord),
+    /// `di<w>x<h>`.
+    Diamond(Coord, Coord),
+    /// `oct<w>x<h>x<r>`.
+    Octagon(Coord, Coord, Coord),
+    /// `donut_r<od>x<id>`.
+    DonutRound(Coord, Coord),
+    /// `donut_s<od>x<id>`.
+    DonutSquare(Coord, Coord),
+    /// `donut_rc<w>x<h>x<lw>`: a rectangular ring of line width `lw`.
+    DonutRect(Coord, Coord, Coord),
+    /// `donut_o<w>x<h>x<lw>`: an oval ring.
+    DonutOval(Coord, Coord, Coord),
+    /// `hex_l<w>x<h>x<r>` (points left and right) and `hex_s` (points up and down).
+    Hexagon(Coord, Coord, Coord, bool),
+    /// `bfr<d>` and `bfs<s>`: butterflies (two opposite quarters), round or square.
+    Butterfly(Coord, bool),
+    /// `tri<base>x<h>`.
+    Triangle(Coord, Coord),
+    /// `oval_h<w>x<h>`: half oval (flat left side).
+    HalfOval(Coord, Coord),
+    /// `el<w>x<h>`.
+    Ellipse(Coord, Coord),
+    /// Round thermals `thr`/`ths`: outer and inner diameter, angle, spokes, gap.
+    ThermalRound(Coord, Coord, f64, u32, Coord),
+    /// Square thermals `s_ths`/`s_tho`/`sr_ths`: outer and inner size, angle, spokes, gap.
+    ThermalSquare(Coord, Coord, f64, u32, Coord),
+    /// Rectangular thermals `rc_ths`/`rc_tho`: width, height, angle, spokes, gap, ring width.
+    ThermalRect(Coord, Coord, f64, u32, Coord, Coord),
+    /// `moire<ring w>x<ring gap>x<rings>x<line w>x<line len>x<angle>`.
+    Moire(Coord, Coord, u32, Coord, Coord, f64),
+    /// `hole<d>x...`: a hole symbol, drawn as its diameter.
+    Hole(Coord),
+    /// `null<n>`: draws nothing.
+    Null,
+}
+
+fn numbers(text: &str) -> Option<Vec<f64>> {
+    text.split('x')
+        .map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0))
+        .collect()
+}
+
+/// ODB++ numbers rectangle corners 1 top-right, 2 top-left, 3 bottom-left, 4 bottom-right.
+fn corner_set(digits: Option<&str>) -> Option<[bool; 4]> {
+    let Some(d) = digits else {
+        return Some([true; 4]);
+    };
+    let mut c = [false; 4];
+    for ch in d.chars() {
+        match ch {
+            '1' => c[1] = true,
+            '2' => c[0] = true,
+            '3' => c[2] = true,
+            '4' => c[3] = true,
+            _ => return None,
+        }
+    }
+    Some(c)
+}
+
+impl Std {
+    /// Parses a standard symbol name (lower case). `units` gives the size unit.
+    pub fn parse(name: &str, units: Units) -> Option<Std> {
+        let s = |v: f64| units.size(v);
+        let n = |rest: &str, count: usize| numbers(rest).filter(|v| v.len() == count);
+        let n_at_least = |rest: &str, count: usize| numbers(rest).filter(|v| v.len() >= count);
+        let spokes = |v: f64| (v.round() as u32).min(64);
+        if let Some(rest) = name.strip_prefix("rect") {
+            let parts: Vec<&str> = rest.split('x').collect();
+            if parts.len() < 2 {
+                return None;
+            }
+            let w: f64 = parts[0].parse().ok()?;
+            let h: f64 = parts[1].parse().ok()?;
+            let corners = match parts.get(2) {
+                None => Corners::Square,
+                Some(p) => {
+                    let set = corner_set(parts.get(3).copied())?;
+                    if let Some(r) = p.strip_prefix('r') {
+                        Corners::Round(s(r.parse().ok()?), set)
+                    } else {
+                        Corners::Chamfer(s(p.strip_prefix('c')?.parse().ok()?), set)
+                    }
+                }
+            };
+            return Some(Std::Rect(s(w), s(h), corners));
+        }
+        let table: &[(&str, usize)] = &[
+            ("donut_rc", 3),
+            ("donut_sr", 2),
+            ("donut_r", 2),
+            ("donut_s", 2),
+            ("donut_o", 3),
+            ("oval_h", 2),
+            ("oval", 2),
+            ("rc_ths", 6),
+            ("rc_tho", 6),
+            ("s_ths", 5),
+            ("s_tho", 5),
+            ("sr_ths", 5),
+            ("thr", 5),
+            ("ths", 5),
+            ("hex_l", 3),
+            ("hex_s", 3),
+            ("bfr", 1),
+            ("bfs", 1),
+            ("tri", 2),
+            ("oct", 3),
+            ("moire", 6),
+            ("hole", 1),
+            ("null", 1),
+            ("di", 2),
+            ("el", 2),
+            ("r", 1),
+            ("s", 1),
+        ];
+        for &(prefix, count) in table {
+            let Some(rest) = name.strip_prefix(prefix) else {
+                continue;
+            };
+            let v = if matches!(prefix, "hole" | "null") {
+                n_at_least(rest, count)?
+            } else {
+                n(rest, count)?
+            };
+            return Some(match prefix {
+                "donut_rc" => Std::DonutRect(s(v[0]), s(v[1]), s(v[2])),
+                "donut_sr" | "donut_s" => Std::DonutSquare(s(v[0]), s(v[1])),
+                "donut_r" => Std::DonutRound(s(v[0]), s(v[1])),
+                "donut_o" => Std::DonutOval(s(v[0]), s(v[1]), s(v[2])),
+                "oval_h" => Std::HalfOval(s(v[0]), s(v[1])),
+                "oval" => Std::Oval(s(v[0]), s(v[1])),
+                "rc_ths" | "rc_tho" => {
+                    Std::ThermalRect(s(v[0]), s(v[1]), v[2], spokes(v[3]), s(v[4]), s(v[5]))
+                }
+                "s_ths" | "s_tho" | "sr_ths" => {
+                    Std::ThermalSquare(s(v[0]), s(v[1]), v[2], spokes(v[3]), s(v[4]))
+                }
+                "thr" | "ths" => Std::ThermalRound(s(v[0]), s(v[1]), v[2], spokes(v[3]), s(v[4])),
+                "hex_l" => Std::Hexagon(s(v[0]), s(v[1]), s(v[2]), true),
+                "hex_s" => Std::Hexagon(s(v[0]), s(v[1]), s(v[2]), false),
+                "bfr" => Std::Butterfly(s(v[0]), true),
+                "bfs" => Std::Butterfly(s(v[0]), false),
+                "tri" => Std::Triangle(s(v[0]), s(v[1])),
+                "oct" => Std::Octagon(s(v[0]), s(v[1]), s(v[2])),
+                "moire" => Std::Moire(s(v[0]), s(v[1]), spokes(v[2]), s(v[3]), s(v[4]), v[5]),
+                "hole" => Std::Hole(s(v[0])),
+                "null" => Std::Null,
+                "di" => Std::Diamond(s(v[0]), s(v[1])),
+                "el" => Std::Ellipse(s(v[0]), s(v[1])),
+                "r" => Std::Round(s(v[0])),
+                _ => Std::Square(s(v[0])),
+            });
+        }
+        None
+    }
+
+    /// The width a line drawn with this symbol has, and whether its ends are square: only
+    /// round and square symbols draw lines.
+    pub fn line_width(self) -> Option<(Coord, bool)> {
+        match self {
+            Std::Round(d) | Std::Hole(d) => Some((d, false)),
+            Std::Square(s) => Some((s, true)),
+            _ => None,
+        }
+    }
+
+    /// The pad shape and size of the symbol, when the model has a matching shape (in the
+    /// symbol's own frame; a mirror changes none of these).
+    pub fn pad_shape(self) -> Option<(PadShape, Size)> {
+        let all = [true; 4];
+        Some(match self {
+            Std::Round(d) | Std::Hole(d) => (PadShape::Circle, Size::new(d, d)),
+            Std::Square(s) => (PadShape::Rect, Size::new(s, s)),
+            Std::Rect(w, h, Corners::Square) => (PadShape::Rect, Size::new(w, h)),
+            Std::Rect(w, h, Corners::Round(r, c)) if c == all => {
+                (PadShape::RoundRect { corner_radius: r }, Size::new(w, h))
+            }
+            Std::Rect(w, h, Corners::Chamfer(k, corners)) => (
+                PadShape::Chamfered {
+                    chamfer: k,
+                    corners,
+                },
+                Size::new(w, h),
+            ),
+            Std::Oval(w, h) => (PadShape::Oval, Size::new(w, h)),
+            Std::Octagon(w, h, r) => (
+                PadShape::Chamfered {
+                    chamfer: r,
+                    corners: all,
+                },
+                Size::new(w, h),
+            ),
+            _ => return None,
+        })
+    }
+
+    /// The symbol's geometry around its origin: dark pieces only.
+    pub fn pieces(self) -> Vec<Exposed> {
+        let outline = |c: Contour| {
+            (
+                Piece::Outline {
+                    outline: c,
+                    holes: Vec::new(),
+                },
+                true,
+            )
+        };
+        let ring = |outer: Contour, inner: Contour| {
+            (
+                Piece::Outline {
+                    outline: outer,
+                    holes: vec![inner],
+                },
+                true,
+            )
+        };
+        let rect = |w: Coord, h: Coord| {
+            Contour::rect(Point::new(-w / 2, -h / 2), Point::new(w / 2, h / 2))
+        };
+        match self {
+            Std::Null => Vec::new(),
+            Std::Round(d) | Std::Hole(d) => vec![(
+                Piece::Circle {
+                    center: Point::ZERO,
+                    radius: d / 2,
+                },
+                true,
+            )],
+            Std::Square(s) => vec![outline(rect(s, s))],
+            Std::Rect(w, h, corners) => vec![outline(rect_contour(w, h, corners))],
+            Std::Oval(w, h) => vec![outline(obround(w, h))],
+            Std::Diamond(w, h) => vec![outline(Contour::from_points(&[
+                Point::new(w / 2, 0),
+                Point::new(0, h / 2),
+                Point::new(-w / 2, 0),
+                Point::new(0, -h / 2),
+            ]))],
+            Std::Octagon(w, h, r) => {
+                vec![outline(rect_contour(w, h, Corners::Chamfer(r, [true; 4])))]
+            }
+            Std::DonutRound(od, id) => {
+                if id <= 0 {
+                    Std::Round(od).pieces()
+                } else {
+                    vec![ring(
+                        Contour::circle(Point::ZERO, od / 2),
+                        Contour::circle(Point::ZERO, id / 2),
+                    )]
+                }
+            }
+            Std::DonutSquare(od, id) => vec![ring(rect(od, od), rect(id, id))],
+            Std::DonutRect(w, h, lw) => vec![ring(rect(w, h), rect(w - 2 * lw, h - 2 * lw))],
+            Std::DonutOval(w, h, lw) => vec![ring(obround(w, h), obround(w - 2 * lw, h - 2 * lw))],
+            Std::Hexagon(w, h, r, horizontal) => {
+                let (w, h) = if horizontal { (w, h) } else { (h, w) };
+                let pts = [
+                    Point::new(-w / 2, 0),
+                    Point::new(-w / 2 + r, h / 2),
+                    Point::new(w / 2 - r, h / 2),
+                    Point::new(w / 2, 0),
+                    Point::new(w / 2 - r, -h / 2),
+                    Point::new(-w / 2 + r, -h / 2),
+                ];
+                let pts: Vec<Point> = if horizontal {
+                    pts.to_vec()
+                } else {
+                    pts.iter().map(|p| Point::new(p.y, p.x)).collect()
+                };
+                vec![outline(Contour::from_points(&pts))]
+            }
+            Std::Butterfly(d, round) => {
+                let r = d / 2;
+                // The top-left and bottom-right quarters.
+                [(-1, 1), (1, -1)]
+                    .into_iter()
+                    .map(|(sx, sy)| {
+                        let corner = Point::new(sx * r, sy * r);
+                        let c = if round {
+                            let a = Point::new(sx * r, 0);
+                            Contour {
+                                start: Point::ZERO,
+                                segments: vec![
+                                    PathSegment::Line { to: a },
+                                    PathSegment::Arc {
+                                        center: Point::ZERO,
+                                        to: Point::new(0, sy * r),
+                                        sweep: if sx * sy > 0 { 90.0 } else { -90.0 },
+                                    },
+                                ],
+                            }
+                        } else {
+                            Contour::from_points(&[
+                                Point::ZERO,
+                                Point::new(sx * r, 0),
+                                corner,
+                                Point::new(0, sy * r),
+                            ])
+                        };
+                        outline(c)
+                    })
+                    .collect()
+            }
+            Std::Triangle(b, h) => vec![outline(Contour::from_points(&[
+                Point::new(-b / 2, -h / 2),
+                Point::new(b / 2, -h / 2),
+                Point::new(0, h / 2),
+            ]))],
+            Std::HalfOval(w, h) => {
+                // Flat on the left, round on the right.
+                let r = h / 2;
+                let x = w / 2 - r;
+                vec![outline(Contour {
+                    start: Point::new(-w / 2, -r),
+                    segments: vec![
+                        PathSegment::Line {
+                            to: Point::new(x, -r),
+                        },
+                        PathSegment::Arc {
+                            center: Point::new(x, 0),
+                            to: Point::new(x, r),
+                            sweep: 180.0,
+                        },
+                        PathSegment::Line {
+                            to: Point::new(-w / 2, r),
+                        },
+                    ],
+                })]
+            }
+            Std::Ellipse(w, h) => {
+                let pts: Vec<Point> = (0..72)
+                    .map(|i| {
+                        let a = f64::from(i) * PI / 36.0;
+                        point(w as f64 / 2.0 * a.cos(), h as f64 / 2.0 * a.sin())
+                    })
+                    .collect();
+                vec![outline(Contour::from_points(&pts))]
+            }
+            Std::ThermalRound(od, id, angle, n, gap) => thermal(
+                ring(
+                    Contour::circle(Point::ZERO, od / 2),
+                    Contour::circle(Point::ZERO, id / 2),
+                ),
+                od,
+                angle,
+                n,
+                gap,
+            ),
+            Std::ThermalSquare(os, is, angle, n, gap) => {
+                thermal(ring(rect(os, os), rect(is, is)), os, angle, n, gap)
+            }
+            Std::ThermalRect(w, h, angle, n, gap, air) => thermal(
+                ring(rect(w, h), rect(w - 2 * air, h - 2 * air)),
+                w.max(h),
+                angle,
+                n,
+                gap,
+            ),
+            Std::Moire(rw, rg, rings, lw, ll, angle) => {
+                let mut out = Vec::new();
+                for k in 0..rings {
+                    let k = Coord::from(k);
+                    let outer = ll / 2 - k * (rw + rg);
+                    let inner = outer - rw;
+                    if outer <= 0 {
+                        break;
+                    }
+                    if inner <= 0 {
+                        out.push((
+                            Piece::Circle {
+                                center: Point::ZERO,
+                                radius: outer,
+                            },
+                            true,
+                        ));
+                    } else {
+                        out.push(ring(
+                            Contour::circle(Point::ZERO, outer),
+                            Contour::circle(Point::ZERO, inner),
+                        ));
+                    }
+                }
+                for a in [angle, angle + 90.0] {
+                    let pts: Vec<Point> = rect(ll, lw)
+                        .flatten(1.0)
+                        .into_iter()
+                        .map(|p| p.rotated(Point::ZERO, a))
+                        .collect();
+                    out.push(outline(Contour::from_points(&pts)));
+                }
+                out
+            }
+        }
+    }
+}
+
+/// A ring with `n` straight gaps of width `gap`, the first at `angle` degrees
+/// (counter-clockwise from +X, as ODB++ measures spoke angles).
+fn thermal(ring: Exposed, size: Coord, angle: f64, n: u32, gap: Coord) -> Vec<Exposed> {
+    let mut pieces = vec![ring];
+    if n > 0 && gap > 0 {
+        let len = size;
+        for k in 0..n {
+            let a = angle + 360.0 * f64::from(k) / f64::from(n);
+            let pts: Vec<Point> = [
+                Point::new(0, -gap / 2),
+                Point::new(len, -gap / 2),
+                Point::new(len, gap / 2),
+                Point::new(0, gap / 2),
+            ]
+            .iter()
+            .map(|p| p.rotated(Point::ZERO, a))
+            .collect();
+            pieces.push((
+                Piece::Outline {
+                    outline: Contour::from_points(&pts),
+                    holes: Vec::new(),
+                },
+                false,
+            ));
+        }
+    }
+    resolve_exposure(pieces)
+}
+
+/// A `w` by `h` rectangle around the origin with the given corners.
+fn rect_contour(w: Coord, h: Coord, corners: Corners) -> Contour {
+    let (x, y) = (w / 2, h / 2);
+    let (k, set, round) = match corners {
+        Corners::Square => return Contour::rect(Point::new(-x, -y), Point::new(x, y)),
+        Corners::Round(r, set) => (r.clamp(0, x.min(y)), set, true),
+        Corners::Chamfer(c, set) => (c.clamp(0, x.min(y)), set, false),
+    };
+    if k == 0 {
+        return Contour::rect(Point::new(-x, -y), Point::new(x, y));
+    }
+    let [tl, tr, bl, br] = set;
+    // Counter-clockwise from the bottom-left corner: each corner is (point, cut, incoming
+    // direction, outgoing direction).
+    let list = [
+        (Point::new(-x, -y), bl, (0, -1), (1, 0)),
+        (Point::new(x, -y), br, (1, 0), (0, 1)),
+        (Point::new(x, y), tr, (0, 1), (-1, 0)),
+        (Point::new(-x, y), tl, (-1, 0), (0, -1)),
+    ];
+    let mut pts: Vec<(Point, Option<Point>)> = Vec::new();
+    for (p, cut, (ix, iy), (ox, oy)) in list {
+        if cut {
+            // Back along the incoming edge, then forward along the outgoing one.
+            let a = Point::new(p.x - ix * k, p.y - iy * k);
+            let b = Point::new(p.x + ox * k, p.y + oy * k);
+            let center = round.then(|| Point::new(p.x - ix * k + ox * k, p.y - iy * k + oy * k));
+            pts.push((a, None));
+            pts.push((b, center));
+        } else {
+            pts.push((p, None));
+        }
+    }
+    let mut segments = Vec::new();
+    for &(p, center) in &pts[1..] {
+        segments.push(match center {
+            Some(center) => PathSegment::Arc {
+                center,
+                to: p,
+                sweep: 90.0,
+            },
+            None => PathSegment::Line { to: p },
+        });
+    }
+    let start = pts[0].0;
+    Contour { start, segments }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_parse_in_mils_and_microns() {
+        assert_eq!(Std::parse("r10", Units::Inch), Some(Std::Round(254_000)));
+        assert_eq!(Std::parse("r10", Units::Mm), Some(Std::Round(10_000)));
+        assert_eq!(
+            Std::parse("rect20x10xr2", Units::Mm),
+            Some(Std::Rect(20_000, 10_000, Corners::Round(2_000, [true; 4])))
+        );
+        assert_eq!(
+            Std::parse("rect20x10xc2x12", Units::Mm),
+            Some(Std::Rect(
+                20_000,
+                10_000,
+                Corners::Chamfer(2_000, [true, true, false, false])
+            ))
+        );
+        assert_eq!(
+            Std::parse("donut_r30x20", Units::Mm),
+            Some(Std::DonutRound(30_000, 20_000))
+        );
+        assert!(matches!(
+            Std::parse("thr40x30x45x4x5", Units::Mm),
+            Some(Std::ThermalRound(40_000, 30_000, _, 4, 5_000))
+        ));
+        assert_eq!(Std::parse("special_pad", Units::Mm), None);
+        assert_eq!(Std::parse("s", Units::Mm), None);
+    }
+
+    #[test]
+    fn rounded_corners_close_the_outline() {
+        let c = rect_contour(20, 10, Corners::Round(2, [true; 4]));
+        let pts = c.flatten(0.1);
+        let (mut minx, mut maxx) = (Coord::MAX, Coord::MIN);
+        for p in &pts {
+            minx = minx.min(p.x);
+            maxx = maxx.max(p.x);
+        }
+        assert_eq!((minx, maxx), (-10, 10));
+        assert!(c.signed_area() > 0.0);
+        // Partial chamfer: only the top two corners are cut.
+        let c = rect_contour(20, 10, Corners::Chamfer(2, [true, true, false, false]));
+        assert_eq!(c.flatten(0.1).len(), 6);
+    }
+
+    #[test]
+    fn thermals_have_gaps() {
+        let p = Std::ThermalRound(40_000, 30_000, 45.0, 4, 5_000).pieces();
+        assert_eq!(p.len(), 4);
+        assert!(p.iter().all(|(_, dark)| *dark));
+    }
+}

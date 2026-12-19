@@ -1,0 +1,329 @@
+//! ODB++ jobs: a hand-written two-sided job with a negative plane (tests/odb/demo), read as
+//! a file tree, as a .tgz and as a .zip.
+
+use std::path::Path;
+
+use ecad_model::board::{PadKind, PadShape};
+use ecad_model::geometry::{Point, Shape};
+use ecad_model::layer::{Layer, LayerSpan, Side};
+use ecad_model::{Board, Design, SourceFormat};
+use gerber_tools::odb::{self, OdbFile, Options};
+
+fn demo_files() -> Vec<(String, Vec<u8>)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/odb/demo");
+    let mut out = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((format!("demo/{rel}"), std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn read_tree(files: &[(String, Vec<u8>)]) -> Design {
+    let list: Vec<OdbFile<'_>> = files
+        .iter()
+        .map(|(p, d)| OdbFile { path: p, data: d })
+        .collect();
+    odb::read_files("demo", &list, &Options::default()).unwrap()
+}
+
+fn mm(x: f64, y: f64) -> Point {
+    Point::from_mm(x, y)
+}
+
+fn check_demo(d: &Design) {
+    assert_eq!(d.source.format, SourceFormat::OdbPlusPlus);
+    assert_eq!(d.source.version.as_deref(), Some("8.1"));
+    let errors: Vec<_> = d
+        .diagnostics
+        .iter()
+        .filter(|x| x.severity != ecad_model::Severity::Info)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let b: &Board = d.board.as_ref().unwrap();
+
+    // Layers: three copper, the middle one a negative plane; the misc layer is left out.
+    assert_eq!(b.copper_layer_count, 3);
+    assert_eq!(b.negative_planes, vec![Layer::Copper(1)]);
+    let names: Vec<&str> = b.layers.iter().map(|l| l.name.as_str()).collect();
+    assert!(
+        names.contains(&"SMT") && names.contains(&"GND"),
+        "{names:?}"
+    );
+    assert!(!names.contains(&"NOTES"));
+    assert!(
+        b.layers
+            .iter()
+            .any(|l| l.layer == Layer::SolderMask(Side::Bottom))
+    );
+
+    // Outline with a round cut-out.
+    assert_eq!(b.outlines.len(), 1);
+    assert_eq!(b.cutouts.len(), 1);
+
+    // Nets.
+    let sig = b.net_by_name("SIG").unwrap();
+    let gnd = b.net_by_name("GND").unwrap();
+    assert_eq!(b.nets.len(), 2);
+
+    // Components: value, height, properties, bottom frame.
+    assert_eq!(b.components.len(), 3);
+    let u1 = &b.components[0];
+    assert_eq!((u1.designator.as_str(), u1.value.as_str()), ("U1", "10 k"));
+    assert_eq!(u1.footprint, "SOT2");
+    assert_eq!(u1.height, Some(1_200_000));
+    assert_eq!(
+        u1.properties.get("description").map(String::as_str),
+        Some("Test part")
+    );
+    assert_eq!(
+        u1.properties.get("part_name").map(String::as_str),
+        Some("PART-U1")
+    );
+    let r1 = b.components.iter().find(|c| c.designator == "R1").unwrap();
+    assert_eq!(r1.side, Side::Bottom);
+    assert_eq!(r1.value, "100R");
+    assert!((r1.rotation - 270.0).abs() < 1e-9, "{}", r1.rotation);
+    // The package's pin 1 at (-1, 0) lands on the pad written at (16, 6).
+    assert_eq!(r1.local_to_board(mm(-1.0, 0.0)), mm(16.0, 6.0));
+
+    // Pads: numbers, nets, rotation, the through-hole pin with its drill.
+    assert_eq!(b.pads.len(), 5, "{:#?}", b.pads);
+    let pad = |c: &str, n: &str| {
+        let id = b.components.iter().position(|x| x.designator == c).unwrap();
+        b.pads
+            .iter()
+            .find(|p| p.component == Some(id) && p.number == n)
+            .unwrap_or_else(|| panic!("{c}.{n}"))
+    };
+    let u1_2 = pad("U1", "2");
+    assert_eq!(u1_2.net, Some(sig));
+    assert_eq!(u1_2.position, mm(7.0, 5.0));
+    assert!((u1_2.rotation - 270.0).abs() < 1e-9);
+    assert_eq!(u1_2.shape, PadShape::Rect);
+    assert_eq!(u1_2.kind, PadKind::Smd);
+    assert_eq!(
+        u1_2.copper,
+        Some(LayerSpan {
+            from: Layer::TOP_COPPER,
+            to: Layer::TOP_COPPER
+        })
+    );
+    assert_eq!(pad("U1", "1").net, Some(gnd));
+    let r1_1 = pad("R1", "1");
+    assert_eq!(r1_1.net, Some(sig));
+    assert_eq!(r1_1.copper.unwrap().from, Layer::BOTTOM_COPPER);
+    let j1 = pad("J1", "1");
+    assert_eq!(j1.kind, PadKind::ThroughHole);
+    assert_eq!(j1.copper, Some(LayerSpan::THROUGH));
+    let drill = j1.drill.unwrap();
+    assert!(drill.plated);
+    assert_eq!(drill.diameter, 300_000);
+    // No land on the plane layer.
+    assert!(
+        j1.layer_overrides
+            .iter()
+            .any(|(l, c)| *l == Layer::Copper(1) && c.size.width == 0)
+    );
+
+    // The via spans the drill layer, with no land on the plane.
+    assert_eq!(b.vias.len(), 1);
+    let v = &b.vias[0];
+    assert_eq!(
+        (v.position, v.diameter, v.drill),
+        (mm(12.0, 5.0), 600_000, 300_000)
+    );
+    assert_eq!(v.net, Some(sig));
+    assert_eq!(v.land_on(Layer::Copper(1)), None);
+    assert_eq!(v.land_on(Layer::BOTTOM_COPPER), Some(600_000));
+
+    // Traces: a line on top, an arc on the bottom.
+    assert_eq!(b.tracks.len(), 2);
+    assert!(
+        b.tracks
+            .iter()
+            .all(|t| t.net == Some(sig) && t.width == 250_000)
+    );
+    assert!(
+        b.tracks
+            .iter()
+            .any(|t| matches!(t.shape, Shape::Arc { .. }))
+    );
+
+    // The plane surface becomes a zone of GND.
+    assert_eq!(b.zones.len(), 1);
+    assert_eq!(b.zones[0].net, Some(gnd));
+
+    // Holes not owned by a pin or via: an unplated hole and a plated slot.
+    assert_eq!(b.holes.len(), 2);
+    let npth = b.holes.iter().find(|h| !h.drill.plated).unwrap();
+    assert_eq!(npth.drill.diameter, 1_000_000);
+    let slot = b
+        .holes
+        .iter()
+        .find(|h| h.drill.slot_length.is_some())
+        .unwrap();
+    assert_eq!(slot.drill.slot_length, Some(2_300_000));
+
+    // Graphics: user symbol, square line, negative pad, plane features, mask, silk, outlines.
+    let on = |l: Layer| b.graphics.iter().filter(move |g| g.layer == l);
+    assert_eq!(on(Layer::TOP_COPPER).count(), 3);
+    assert_eq!(on(Layer::TOP_COPPER).filter(|g| g.clear).count(), 1);
+    assert_eq!(
+        on(Layer::Copper(1)).count(),
+        5,
+        "thermal spokes split the ring in four"
+    );
+    assert_eq!(on(Layer::SolderMask(Side::Top)).count(), 2);
+    assert_eq!(on(Layer::Fabrication(Side::Top)).count(), 2);
+    assert_eq!(on(Layer::Fabrication(Side::Bottom)).count(), 1);
+    assert_eq!(b.texts.len(), 1);
+    assert_eq!(b.texts[0].text.text, "ODB demo");
+
+    // Stack-up: the core's 1.5 mm and two 1 oz foils (the plane's foil uses the default).
+    assert!(b.stackup.iter().any(|e| e.thickness == 1_500_000));
+    assert!(
+        b.thickness > 1_500_000 && b.thickness < 1_700_000,
+        "{}",
+        b.thickness
+    );
+}
+
+#[test]
+fn reads_a_file_tree() {
+    check_demo(&read_tree(&demo_files()));
+}
+
+#[test]
+fn reads_compressed_feature_files() {
+    let mut files = demo_files();
+    files.retain(|(p, _)| p != "demo/steps/pcb/layers/sst/features");
+    let packed = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/odb/compress/sst-features.Z"),
+    )
+    .unwrap();
+    files.push(("demo/steps/pcb/layers/sst/features.Z".to_owned(), packed));
+    check_demo(&read_tree(&files));
+}
+
+fn tar(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, data) in files {
+        let mut h = vec![0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..107].copy_from_slice(b"0000644");
+        h[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+        h[156] = b'0';
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        out.extend(h);
+        out.extend(data);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    }
+    out.extend([0u8; 1024]);
+    out
+}
+
+#[test]
+fn reads_a_tgz() {
+    let t = tar(&demo_files());
+    let mut gz = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3];
+    gz.extend(miniz_oxide::deflate::compress_to_vec(&t, 6));
+    gz.extend([0u8; 8]);
+    let d = odb::read_archive("demo.tgz", &gz, &Options::default()).unwrap();
+    check_demo(&d);
+}
+
+#[test]
+fn reads_a_zip() {
+    // Deflated entries, with a central directory.
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    let files = demo_files();
+    for (name, data) in &files {
+        let packed = miniz_oxide::deflate::compress_to_vec(data, 6);
+        let offset = out.len() as u32;
+        let mut local = Vec::new();
+        local.extend(b"PK\x03\x04");
+        local.extend(20u16.to_le_bytes());
+        local.extend(0u16.to_le_bytes());
+        local.extend(8u16.to_le_bytes());
+        local.extend([0u8; 8]); // time, date, crc
+        local.extend((packed.len() as u32).to_le_bytes());
+        local.extend((data.len() as u32).to_le_bytes());
+        local.extend((name.len() as u16).to_le_bytes());
+        local.extend(0u16.to_le_bytes());
+        local.extend(name.as_bytes());
+        out.extend(local);
+        out.extend(&packed);
+        central.extend(b"PK\x01\x02");
+        central.extend(20u16.to_le_bytes());
+        central.extend(20u16.to_le_bytes());
+        central.extend(0u16.to_le_bytes());
+        central.extend(8u16.to_le_bytes());
+        central.extend([0u8; 8]);
+        central.extend((packed.len() as u32).to_le_bytes());
+        central.extend((data.len() as u32).to_le_bytes());
+        central.extend((name.len() as u16).to_le_bytes());
+        central.extend([0u8; 8]); // extra, comment, disk, internal attrs
+        central.extend([0u8; 4]); // external attrs
+        central.extend(offset.to_le_bytes());
+        central.extend(name.as_bytes());
+    }
+    let cd_offset = out.len() as u32;
+    out.extend(&central);
+    out.extend(b"PK\x05\x06");
+    out.extend([0u8; 4]);
+    out.extend((files.len() as u16).to_le_bytes());
+    out.extend((files.len() as u16).to_le_bytes());
+    out.extend((central.len() as u32).to_le_bytes());
+    out.extend(cd_offset.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    let d = odb::read_archive("demo.zip", &out, &Options::default()).unwrap();
+    check_demo(&d);
+}
+
+#[test]
+fn rejects_what_is_not_a_job() {
+    let files = [OdbFile {
+        path: "board.gbr",
+        data: b"G04 x*",
+    }];
+    assert!(odb::read_files("x", &files, &Options::default()).is_err());
+    assert!(!odb::is_odb_tree(["board.gbr"]));
+    assert!(odb::is_odb_tree(["job/MATRIX/MATRIX"]));
+    let mut files = demo_files();
+    files.retain(|(p, _)| !p.contains("eda/data"));
+    let d = read_tree(&files);
+    assert!(d.diagnostics.iter().any(|x| x.code == "odb.eda.missing"));
+    let b = d.board.unwrap();
+    assert!(b.pads.is_empty() && b.nets.is_empty());
+    let list: Vec<OdbFile<'_>> = files
+        .iter()
+        .map(|(p, d)| OdbFile { path: p, data: d })
+        .collect();
+    assert_eq!(odb::steps(&list).unwrap(), vec!["PCB".to_owned()]);
+    let missing = odb::read_files(
+        "x",
+        &list,
+        &Options {
+            step: Some("panel".to_owned()),
+        },
+    );
+    assert!(missing.is_err());
+}

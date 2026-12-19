@@ -1,0 +1,6 @@
+JOB_NAME=demo
+ODB_VERSION_MAJOR=8
+ODB_VERSION_MINOR=1
+ODB_SOURCE=hand-written test job
+SAVE_APP=gerbers-tools-rust tests
+UNITS=MM

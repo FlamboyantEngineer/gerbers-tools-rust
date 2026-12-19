@@ -1,0 +1,3 @@
+UNITS=MM
+.layer_dielectric = 1.5
+.dielectric_constant = 4.5

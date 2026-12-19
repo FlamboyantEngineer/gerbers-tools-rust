@@ -537,6 +537,28 @@ pub fn group_files(
 ///
 /// Returns an error for missing layers, malformed JSON or multiple jobs.
 pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, String> {
+    read_group_into(files, None)
+}
+
+/// Reads a group and returns the IPC-D-356 test points used for this board.
+/// Point positions remain in the input coordinate system. Net names include
+/// both NNAME expansion and unambiguous KiCad X2 matches on the copper.
+///
+/// # Errors
+///
+/// Returns the same group and manifest errors as [`read_group`].
+pub fn read_group_with_test_points(
+    files: &[SourceFile<'_>],
+) -> Result<(Design, Vec<crate::ipc356::TestPoint>), String> {
+    let mut points = Vec::new();
+    let design = read_group_into(files, Some(&mut points))?;
+    Ok((design, points))
+}
+
+fn read_group_into(
+    files: &[SourceFile<'_>],
+    points: Option<&mut Vec<crate::ipc356::TestPoint>>,
+) -> Result<Design, String> {
     let Some(first) = files.first() else {
         return Err("No fabrication files available".to_owned());
     };
@@ -558,6 +580,7 @@ pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, String> {
             name,
             layers,
             &crate::JobSpecs::default(),
+            points,
         ));
     }
     let sources = Sources::new(files.iter().map(|f| f.name));
@@ -592,5 +615,5 @@ pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, String> {
         };
         (layer, job.functions.get(path))
     });
-    Ok(crate::read_layers(name, layers, &job.specs))
+    Ok(crate::read_layers(name, layers, &job.specs, points))
 }

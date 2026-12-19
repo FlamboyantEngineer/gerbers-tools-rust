@@ -30,7 +30,7 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 
 pub use warning::Warning;
 
-pub use groups::{GerberGroup, group_files, read_group};
+pub use groups::{GerberGroup, group_files, read_group, read_group_with_test_points};
 pub use layers::{FileKind, identify};
 
 /// One input file: its name and contents.
@@ -69,6 +69,7 @@ pub fn read_set(files: &[SourceFile<'_>]) -> Design {
         name,
         files.iter().copied().map(|f| (f, None)),
         &JobSpecs::default(),
+        None,
     )
 }
 
@@ -164,6 +165,7 @@ fn read_layers<'a>(
     name: &str,
     files: impl IntoIterator<Item = (SourceFile<'a>, Option<&'a JobEntry>)>,
     specs: &JobSpecs,
+    points: Option<&mut Vec<ipc356::TestPoint>>,
 ) -> Design {
     let mut design = Design::new(SourceFormat::Gerber, name);
     let mut board = Board {
@@ -400,7 +402,19 @@ fn read_layers<'a>(
                 .and_then(|v| v.first())
                 .is_some_and(|vendor| vendor.eq_ignore_ascii_case("KiCad"))
     });
-    netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
+    let aliases = netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
+    if let Some(points) = points {
+        for (_, netlist) in netlists {
+            points.extend(netlist.points.into_iter().map(|mut point| {
+                if let Some(name) = &mut point.net
+                    && let Some(&id) = aliases.get(name)
+                {
+                    name.clone_from(&board.nets[id].name);
+                }
+                point
+            }));
+        }
+    }
     design.board = Some(board);
     design
 }

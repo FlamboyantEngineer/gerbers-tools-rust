@@ -787,7 +787,7 @@ fn kicad_x2_names_need_matching_copper_and_unambiguous_abbreviations() {
         let ipc = format!(
             "P  UNITS CUST 1\n327{short:<17}U1    -1          A01X+001000Y+001000\n{extra}999\n"
         );
-        read_set(&[
+        gerber_tools::read_group_with_test_points(&[
             SourceFile {
                 name: "test.gtl",
                 text: &top,
@@ -797,13 +797,16 @@ fn kicad_x2_names_need_matching_copper_and_unambiguous_abbreviations() {
                 text: &ipc,
             },
         ])
+        .unwrap()
     };
     for (full, short) in [
         ("Net-(D1-K)", "NET-(D1-K)"),
         ("/main/Power_control1", "POWER_CONTROL1"),
         ("unconnected-(J2-Pin-PadMP)", "PIN-PADMP)#1"),
     ] {
-        let d = read(full, short, "");
+        let (d, points) = read(full, short, "");
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].net.as_deref(), Some(full));
         assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
         let b = d.board.unwrap();
         assert_eq!(b.nets.len(), 1);
@@ -814,10 +817,11 @@ fn kicad_x2_names_need_matching_copper_and_unambiguous_abbreviations() {
     }
     // A long KiCad 11 alias can itself be truncated in the parameter field.
     let long = format!("unconnected-{}", "a".repeat(58));
-    let d = read(&long, "M0000", &format!("P  NNAMEM0000 {}\n", &long[12..]));
+    let (d, points) = read(&long, "M0000", &format!("P  NNAMEM0000 {}\n", &long[12..]));
     assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
     assert_eq!(d.board.unwrap().nets.len(), 1);
-    for d in [
+    assert_eq!(points[0].net.as_deref(), Some(long.as_str()));
+    for (d, points) in [
         read("Net-(D1-K)", "OTHER", ""),
         read("/main/Power_control1", "CONTROL1", ""),
         read(
@@ -831,6 +835,10 @@ fn kicad_x2_names_need_matching_copper_and_unambiguous_abbreviations() {
                 .iter()
                 .any(|d| d.code == "gerber.netlist.short")
         );
+        assert!(matches!(
+            points[0].net.as_deref(),
+            Some("OTHER" | "CONTROL1" | "MIXED")
+        ));
         assert_eq!(net_at(&d.board.unwrap(), Layer::TOP_COPPER, 1.8, 1.), None);
     }
 }

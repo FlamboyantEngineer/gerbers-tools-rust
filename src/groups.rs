@@ -37,6 +37,13 @@ fn is_drill_extension(ext: &str) -> bool {
         "drl" | "xln" | "exc" | "drd" | "txt" | "txt_drl" | "nc" | "tap" | "xnc"
     )
 }
+/// IPC-D-356 netlist extensions: KiCad's `.d356`, Altium's `.ipc`, and the generic ones.
+fn is_netlist(path: &str) -> bool {
+    matches!(
+        ext(path).to_ascii_lowercase().as_str(),
+        "ipc" | "d356" | "356" | "ipc356" | "ipcd356"
+    )
+}
 fn valid_path(path: &str) -> bool {
     !path.contains([':', '\\', '\0'])
         && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
@@ -193,6 +200,7 @@ impl<'a> Sources<'a> {
         let is_source = |p: &str| {
             let e = ext(p);
             is_gerber_extension(e)
+                || is_netlist(p)
                 || is_drill_extension(e)
                     && (!e.eq_ignore_ascii_case("txt")
                         || artwork.contains(&(folder(p), group_name(p, &artwork).to_lowercase())))
@@ -323,6 +331,32 @@ fn matching_drills<'a>(
         .collect()
 }
 
+/// The netlists in the job's folder that belong to it: those named like the job or its
+/// layers, else the only netlist in the folder.
+fn matching_netlists<'a>(
+    job: &str,
+    layers: &[&str],
+    candidates: impl Iterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    let names: BTreeSet<_> = std::iter::once(job)
+        .chain(layers.iter().copied())
+        .map(|path| board_name(path).to_lowercase())
+        .collect();
+    let here: Vec<&str> = candidates
+        .filter(|p| folder(p) == folder(job) && is_netlist(p))
+        .collect();
+    let named: Vec<&str> = here
+        .iter()
+        .copied()
+        .filter(|p| names.contains(&board_name(p).to_lowercase()))
+        .collect();
+    if named.is_empty() && here.len() == 1 {
+        here
+    } else {
+        named
+    }
+}
+
 /// Discovers jobs and loose sets from workspace-relative, slash-separated paths.
 /// Only job manifests are fetched. Broken jobs are kept individually, so
 /// [`read_group`] reports their errors when opened. Jobs can share artwork.
@@ -358,6 +392,13 @@ pub fn group_files(
             let drills = matching_drills(job, &layers, files.iter().copied());
             claimed.extend(drills.iter().copied());
             layers.extend(drills);
+            let netlists = matching_netlists(
+                job,
+                &layers,
+                files.iter().copied().filter(|p| !claimed.contains(p)),
+            );
+            claimed.extend(netlists.iter().copied());
+            layers.extend(netlists);
         }
         groups.push(GerberGroup {
             path: job.to_owned(),
@@ -373,6 +414,18 @@ pub fn group_files(
         if loose.is_empty() {
             continue;
         }
+        // Netlists join the set of the same name, or the only set in the folder.
+        let (netlists, files): (Vec<&str>, Vec<&str>) =
+            loose.into_iter().partition(|p| is_netlist(p));
+        let mut loose = files;
+        if loose.is_empty() {
+            loose = netlists.clone();
+        }
+        let netlists = if loose == netlists {
+            Vec::new()
+        } else {
+            netlists
+        };
         let mut stems: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for &path in &loose {
             stems
@@ -384,11 +437,25 @@ pub fn group_files(
         // the exports identify more than one multi-file board.
         let split = stems.values().filter(|g| g.len() > 1).count() > 1;
         let mixed = stems.len() > 1 && !split;
-        let sets = if split {
+        let mut sets: Vec<Vec<&str>> = if split {
             stems.into_values().collect()
         } else {
             vec![loose]
         };
+        for n in netlists {
+            let name = board_name(n).to_lowercase();
+            let set = sets
+                .iter()
+                .position(|s| {
+                    s.iter()
+                        .any(|p| group_name(p, &artwork).to_lowercase() == name)
+                })
+                .or((sets.len() == 1).then_some(0));
+            match set {
+                Some(i) => sets[i].push(n),
+                None => sets.push(vec![n]),
+            }
+        }
         for files in sets {
             let name = if mixed {
                 if dir.is_empty() {
@@ -452,6 +519,16 @@ pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, String> {
             .filter(|p| !job.functions.contains_key(p)),
     );
     job.paths.extend(drills);
+    let netlists = matching_netlists(
+        first.name,
+        &job.paths,
+        sources
+            .paths
+            .iter()
+            .copied()
+            .filter(|p| !job.functions.contains_key(p) && !job.paths.contains(p)),
+    );
+    job.paths.extend(netlists);
     let texts: BTreeMap<_, _> = files.iter().map(|f| (f.name, f.text)).collect();
     let base = first.name.strip_suffix(name).unwrap_or("");
     let layers = job.paths.into_iter().map(|path| {

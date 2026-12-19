@@ -1,0 +1,455 @@
+//! IPC-D-356 netlists: reading, and giving their nets to the copper of a Gerber set.
+//!
+//! `tests/ipc356` holds a synthetic two-layer board written by hand from the Gerber, Excellon
+//! and IPC-D-356A specifications (no CAD export): a signal that changes layer through a via,
+//! a ground pour drawn dark and then cleared around a pad of another net, a net whose name is
+//! longer than the 14-character field (an `NNAME` alias), and a pad on no net.
+
+use ecad_model::Board;
+use ecad_model::geometry::Shape;
+use ecad_model::layer::Layer;
+use gerber_tools::ipc356::{self, Units};
+use gerber_tools::{SourceFile, group_files, read_group, read_set};
+use std::sync::Arc;
+
+const DIR: &str = "tests/ipc356";
+const LONG: &str = "NET_LONG_NAME_EXCEEDING_14";
+
+fn file(name: &str) -> String {
+    std::fs::read_to_string(format!("{DIR}/{name}")).unwrap()
+}
+
+/// The board's three files plus `netlist` as `board.ipc`.
+fn board_with(netlist: &str) -> (Board, Vec<String>) {
+    let top = file("board-F_Cu.gbr");
+    let bottom = file("board-B_Cu.gbr");
+    let drill = file("board-PTH.drl");
+    let d = read_set(&[
+        SourceFile {
+            name: "board-F_Cu.gbr",
+            text: &top,
+        },
+        SourceFile {
+            name: "board-B_Cu.gbr",
+            text: &bottom,
+        },
+        SourceFile {
+            name: "board-PTH.drl",
+            text: &drill,
+        },
+        SourceFile {
+            name: "board.ipc",
+            text: netlist,
+        },
+    ]);
+    let codes = d
+        .diagnostics
+        .iter()
+        .map(|d| format!("{} {}", d.code, d.message))
+        .collect();
+    (d.board.unwrap(), codes)
+}
+
+/// The net name of the copper item drawn on `layer` whose shape contains `at` (mm), topmost.
+fn net_at(board: &Board, layer: Layer, x: f64, y: f64) -> Option<String> {
+    let p = ecad_model::Point::from_mm(x, y);
+    let g = board
+        .graphics
+        .iter()
+        .rev()
+        .find(|g| {
+            g.layer == layer
+                && !g.clear
+                && match &g.shape {
+                    Shape::Circle { center, radius } => center.distance(p) <= *radius as f64,
+                    Shape::Line { start, end } => {
+                        let b = g.shape.bbox();
+                        let w = g.stroke.width / 2;
+                        p.x >= b.min.x - w
+                            && p.x <= b.max.x + w
+                            && p.y >= b.min.y - w
+                            && p.y <= b.max.y + w
+                            && (start.x == end.x || start.y == end.y)
+                    }
+                    other => {
+                        let b = other.bbox();
+                        p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y
+                    }
+                }
+        })
+        .unwrap_or_else(|| panic!("no copper at ({x}, {y}) on {layer:?}"));
+    g.net.map(|n| board.nets[n].name.clone())
+}
+
+fn check_nets(b: &Board) {
+    let top = Layer::TOP_COPPER;
+    let bot = Layer::BOTTOM_COPPER;
+    // The signal: top pad, top track, via on both sides, bottom track, bottom pad.
+    for (layer, x, y) in [
+        (top, 10.0, 10.0),
+        (top, 15.0, 10.0),
+        (top, 20.0, 10.0),
+        (bot, 20.0, 10.0),
+        (bot, 25.0, 10.0),
+        (bot, 30.0, 10.0),
+    ] {
+        assert_eq!(net_at(b, layer, x, y).as_deref(), Some("SIG_A"), "{x},{y}");
+    }
+    // The pour and both connector pads on both sides.
+    for (layer, x, y) in [
+        (top, 2.0, 22.0),
+        (top, 5.0, 25.0),
+        (top, 35.0, 25.0),
+        (bot, 5.0, 25.0),
+        (bot, 35.0, 25.0),
+    ] {
+        assert_eq!(net_at(b, layer, x, y).as_deref(), Some("GND"), "{x},{y}");
+    }
+    // The pad inside the pour's clearance, its track and the test pad: the aliased long name.
+    for (x, y) in [(20.0, 25.0), (20.0, 32.0), (20.0, 35.0)] {
+        assert_eq!(net_at(b, top, x, y).as_deref(), Some(LONG), "{x},{y}");
+    }
+    // `N/C` is no net.
+    assert_eq!(net_at(b, top, 35.0, 5.0), None);
+    assert!(b.nets.iter().all(|n| n.name != "N/C"));
+    // Clear items never get a net.
+    assert!(
+        b.graphics
+            .iter()
+            .filter(|g| g.clear)
+            .all(|g| g.net.is_none())
+    );
+}
+
+#[test]
+fn netlist_reads_from_the_fixed_columns() {
+    let n = ipc356::read(&file("board.ipc"));
+    assert_eq!(n.units, Units::Millimetre);
+    assert!(n.warnings.is_empty(), "{:?}", n.warnings);
+    assert_eq!(n.points.len(), 8);
+    let via = &n.points[1];
+    assert_eq!(via.kind, 317);
+    assert_eq!(via.refdes, "VIA");
+    assert_eq!(via.pin, "");
+    assert!(via.midpoint);
+    assert!(via.is_through());
+    assert_eq!(via.hole.unwrap().diameter, 300_000);
+    assert_eq!(via.hole.unwrap().plated, Some(true));
+    assert_eq!(via.position, ecad_model::Point::from_mm(20.0, 10.0));
+    assert_eq!(via.size, (600_000, 600_000));
+    assert_eq!(via.mask, Some(3));
+    let r2 = &n.points[2];
+    assert_eq!((r2.refdes.as_str(), r2.pin.as_str()), ("R2", "1"));
+    assert_eq!(r2.access, Some(2));
+    assert!(!r2.is_through());
+    assert_eq!(n.points[5].net.as_deref(), Some(LONG));
+    assert_eq!(n.points[7].net, None);
+    assert_eq!(n.nets(), ["SIG_A", "GND", LONG]);
+    // Conductor: modal coordinates, one path.
+    let c = &n.conductors[0];
+    assert_eq!((c.layer, c.width), (1, 200_000));
+    assert_eq!(c.paths.len(), 1);
+    assert_eq!(c.paths[0].len(), 5);
+    assert_eq!(c.paths[0][2], ecad_model::Point::from_mm(40.0, 30.0));
+    // Outline: `*` starts a path, the `089` continuation goes on with it.
+    let o = &n.outlines[0];
+    assert_eq!(o.kind, "BOARD_EDGE");
+    assert_eq!(o.paths.len(), 2);
+    assert_eq!(o.paths[1].len(), 4);
+    assert_eq!(
+        *o.paths[1].last().unwrap(),
+        ecad_model::Point::from_mm(-2.0, -2.0)
+    );
+}
+
+#[test]
+fn units_and_unknown_records() {
+    let inch = "P  UNITS CUST 0\n\
+                327NET1            R1    -1          A01X+010000Y-005000X0100Y0050R090 S0\n\
+                123whatever\n999\n";
+    let n = ipc356::read(inch);
+    assert_eq!(n.units, Units::Inch);
+    let p = &n.points[0];
+    assert_eq!(p.position, ecad_model::Point::new(25_400_000, -12_700_000));
+    assert_eq!(p.size, (254_000, 127_000));
+    assert!((p.rotation - 90.0).abs() < 1e-9);
+    assert!(
+        n.warnings
+            .iter()
+            .any(|w| w.code == "gerber.netlist.unknown-record")
+    );
+    // No UNITS record: inches, with a note.
+    let n =
+        ipc356::read("317GND              J1    -1    D0320PA00X+001000Y+001000X0600Y R000 S0\n");
+    assert_eq!(n.units, Units::Inch);
+    assert_eq!(n.points[0].size, (1_524_000, 1_524_000));
+    assert!(n.warnings.iter().any(|w| w.code == "gerber.netlist.units"));
+    // CUST 2: radians.
+    let n = ipc356::read(
+        "P  UNITS CUST 2\n327A               R1    -1          A01X+000000Y+000000X0010Y0010R003 S0\n",
+    );
+    assert!((n.points[0].rotation - 3f64.to_degrees()).abs() < 1e-9);
+}
+
+#[test]
+fn identification() {
+    assert_eq!(
+        gerber_tools::identify("board.ipc", &file("board.ipc")),
+        gerber_tools::FileKind::Netlist
+    );
+    assert!(!ipc356::is_netlist(&file("board-F_Cu.gbr")));
+    assert!(!ipc356::is_netlist(&file("board-PTH.drl")));
+    assert!(!ipc356::is_netlist("Hello\n317 world\n"));
+}
+
+#[test]
+fn nets_follow_copper_through_vias_and_clearances() {
+    let (b, diags) = board_with(&file("board.ipc"));
+    check_nets(&b);
+    assert!(
+        !diags.iter().any(|d| d.contains("netlist.short")
+            || d.contains("netlist.open")
+            || d.contains("netlist.unplaced")
+            || d.contains("netlist.misaligned")),
+        "{diags:#?}"
+    );
+    // No profile layer: the outline comes from the netlist's BOARD_EDGE.
+    assert_eq!(b.outlines.len(), 1);
+    assert!(diags.iter().any(|d| d.contains("gerber.netlist.outline")));
+}
+
+#[test]
+fn without_a_netlist_nothing_changes() {
+    let (b, _) = board_with("");
+    assert!(b.nets.is_empty(), "{:?}", b.nets);
+    assert!(b.graphics.iter().all(|g| g.net.is_none()));
+}
+
+/// Rewrites the X/Y position fields of the test records (columns 42–57) and the coordinates
+/// of conductor and outline records.
+fn moved(text: &str, f: impl Fn(i64, i64) -> (i64, i64)) -> String {
+    text.lines()
+        .map(|l| {
+            if l.starts_with("317") || l.starts_with("327") {
+                let x: i64 = l[42..49].parse().unwrap();
+                let y: i64 = l[50..57].parse().unwrap();
+                let (x, y) = f(x, y);
+                format!("{}X{x:+07}Y{y:+07}{}", &l[..41], &l[57..])
+            } else if l.starts_with("378") || l.starts_with("389") || l.starts_with("089") {
+                // Leave conductors and outlines out of moved netlists.
+                String::new()
+            } else {
+                l.to_owned()
+            }
+        })
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_shifted_or_mirrored_netlist_is_lined_up() {
+    type Move = fn(i64, i64) -> (i64, i64);
+    let text = file("board.ipc");
+    let moves: [(&str, Move); 3] = [
+        ("shift", |x, y| (x + 100_000, y - 50_000)),
+        ("mirror y", |x, y| (x - 3_000, -y)),
+        ("mirror x", |x, y| (-x, y + 7_500)),
+    ];
+    for (name, f) in moves {
+        let (b, diags) = board_with(&moved(&text, f));
+        check_nets(&b);
+        assert!(
+            diags.iter().any(|d| d.contains("gerber.netlist.aligned")),
+            "{name}: {diags:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_netlist_that_disagrees_with_the_copper_is_reported() {
+    // R2-1 on another net: the signal's copper now touches two nets.
+    let text = file("board.ipc").replace("327SIG_A            R2", "327SIG_B            R2");
+    let (b, diags) = board_with(&text);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.contains("gerber.netlist.short") && d.contains("SIG_A + SIG_B")),
+        "{diags:#?}"
+    );
+    assert_eq!(net_at(&b, Layer::TOP_COPPER, 15.0, 10.0), None);
+    assert_eq!(
+        net_at(&b, Layer::TOP_COPPER, 5.0, 25.0).as_deref(),
+        Some("GND")
+    );
+    // A point off the copper (TP1-1 moved).
+    let text = file("board.ipc").replace("X+020000Y+035000", "X+038000Y+015000");
+    let (_, diags) = board_with(&text);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.contains("gerber.netlist.unplaced") && d.contains("1 of 7")),
+        "{diags:#?}"
+    );
+}
+
+#[test]
+fn x2_nets_are_kept_and_agree() {
+    // The same top copper with X2 net attributes on the R1 pad: the netlist agrees.
+    let top = file("board-F_Cu.gbr").replace(
+        "D10*\nX10000000Y10000000D03*",
+        "D10*\n%TO.N,SIG_A*%\nX10000000Y10000000D03*\n%TD*%",
+    );
+    let bottom = file("board-B_Cu.gbr");
+    let drill = file("board-PTH.drl");
+    let ipc = file("board.ipc");
+    let d = read_set(&[
+        SourceFile {
+            name: "board-F_Cu.gbr",
+            text: &top,
+        },
+        SourceFile {
+            name: "board-B_Cu.gbr",
+            text: &bottom,
+        },
+        SourceFile {
+            name: "board-PTH.drl",
+            text: &drill,
+        },
+        SourceFile {
+            name: "board.ipc",
+            text: &ipc,
+        },
+    ]);
+    assert!(
+        !d.diagnostics
+            .iter()
+            .any(|d| d.code == "gerber.netlist.short"),
+        "{:#?}",
+        d.diagnostics
+    );
+    check_nets(d.board.as_ref().unwrap());
+    assert_eq!(
+        d.board
+            .unwrap()
+            .nets
+            .iter()
+            .filter(|n| n.name == "SIG_A")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn netlists_join_their_board_when_grouped() {
+    let paths: Vec<String> = [
+        "fab/board-F_Cu.gbr",
+        "fab/board-B_Cu.gbr",
+        "fab/board-PTH.drl",
+        "fab/board.d356",
+        "alt/Project.GTL",
+        "alt/Project.GBL",
+        "alt/Project.ipc",
+        "alt/Other Name.IPC",
+        "lone/thing.ipc",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let groups = group_files(&paths, |_| None);
+    let docs = |dir: &str| {
+        groups
+            .iter()
+            .filter(|g| g.path.starts_with(dir))
+            .map(|g| g.documents.clone())
+            .collect::<Vec<_>>()
+    };
+    let fab = docs("fab/");
+    assert_eq!(fab.len(), 1);
+    assert!(fab[0].contains(&"fab/board.d356".to_owned()));
+    // One board in the folder: both netlists join it.
+    let alt = docs("alt/");
+    assert_eq!(alt.len(), 1, "{alt:?}");
+    assert!(alt[0].contains(&"alt/Project.ipc".to_owned()));
+    assert_eq!(docs("lone/"), [["lone/thing.ipc"]]);
+
+    // Through a job: the netlist in the job's folder is read with it.
+    let paths: Vec<String> = [
+        "job/board-job.gbrjob",
+        "job/board-F_Cu.gbr",
+        "job/board-B_Cu.gbr",
+        "job/board-PTH.drl",
+        "job/board.ipc",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let job = r#"{"FilesAttributes":[
+        {"Path":"board-F_Cu.gbr","FileFunction":"Copper,L1,Top"},
+        {"Path":"board-B_Cu.gbr","FileFunction":"Copper,L2,Bot"}]}"#;
+    let groups = group_files(&paths, |_| Some(Arc::new(job.as_bytes().to_vec())));
+    assert_eq!(groups.len(), 1);
+    assert!(groups[0].documents.contains(&"job/board.ipc".to_owned()));
+    let texts = [
+        job.to_owned(),
+        file("board-F_Cu.gbr"),
+        file("board-B_Cu.gbr"),
+        file("board-PTH.drl"),
+        file("board.ipc"),
+    ];
+    let sources: Vec<SourceFile> = paths
+        .iter()
+        .zip(&texts)
+        .map(|(name, text)| SourceFile { name, text })
+        .collect();
+    let d = read_group(&sources).unwrap();
+    check_nets(d.board.as_ref().unwrap());
+}
+
+#[test]
+fn space_padded_fields_and_long_designators() {
+    // Eagle pads numbers with spaces after their letter, writes vias with no pin dash, `+`
+    // and `-` pins, and outlines without an aperture.
+    let text = "C  written in the style of an Eagle 7 export\n\
+P  UNITS CUST 0\n\
+P  NNAME1 A_VERY_LONG_NET_NAME_HERE\n\
+317GND              VIA         D  24PA00X  12000Y   3400X 396Y 396\n\
+327NNAME1           C7    -+          A01X   9700Y  10402X1575Y 630R270\n\
+327GND              C7    --          A01X   9700Y  13198X1575Y 630R 90\n\
+327VCC              CONNECTOR7-1          A01X   1000Y   2000X 100Y 100R  0\n\
+389BOARD_EDGE         X0Y0 X22500 Y15000 X0\n\
+089                   Y0\n\
+999\n";
+    let n = ipc356::read(text);
+    assert!(n.warnings.is_empty(), "{:?}", n.warnings);
+    let via = &n.points[0];
+    assert_eq!(via.refdes, "VIA");
+    assert_eq!(via.pin, "");
+    assert_eq!(via.hole.unwrap().diameter, 24 * 2540);
+    assert!(via.is_through());
+    assert_eq!(
+        via.position,
+        ecad_model::Point::new(12000 * 2540, 3400 * 2540)
+    );
+    assert_eq!(via.size, (396 * 2540, 396 * 2540));
+    let plus = &n.points[1];
+    assert_eq!(plus.net.as_deref(), Some("A_VERY_LONG_NET_NAME_HERE"));
+    assert_eq!((plus.refdes.as_str(), plus.pin.as_str()), ("C7", "+"));
+    assert!((plus.rotation - 270.0).abs() < 1e-9);
+    assert_eq!(n.points[2].pin, "-");
+    assert!((n.points[2].rotation - 90.0).abs() < 1e-9);
+    let long = &n.points[3];
+    assert_eq!(
+        (long.refdes.as_str(), long.pin.as_str()),
+        ("CONNECTOR7", "1")
+    );
+    assert_eq!(
+        long.position,
+        ecad_model::Point::new(1000 * 2540, 2000 * 2540)
+    );
+    let o = &n.outlines[0];
+    assert_eq!(o.paths.len(), 1);
+    assert_eq!(o.paths[0].len(), 5);
+    assert_eq!(o.paths[0][0], ecad_model::Point::ZERO);
+    assert_eq!(o.paths[0][4], ecad_model::Point::ZERO);
+}

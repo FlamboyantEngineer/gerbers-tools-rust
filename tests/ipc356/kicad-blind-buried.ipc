@@ -1,0 +1,7 @@
+C  Blind and buried vias in the exact record formats of KiCad 11 export_d356.cpp
+P  UNITS CUST 0
+317GND              R1    -1    D0320PA00X+010000Y+010000X0600Y0600R000 S0      
+307SIG              VIA        MD0120PA01X+020000Y+020000               S0L01L02
+027SIG              VIA               A01X+020000Y+020000X0240Y0240R000 S0      
+307BUR              VIA        MD0120PA02X+030000Y+020000               S3L02L03
+999

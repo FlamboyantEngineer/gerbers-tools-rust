@@ -62,11 +62,11 @@ pub struct TestHole {
     pub plated: Option<bool>,
 }
 
-/// One test record (`317`, `327`, `367`): a pad or via location on a net.
+/// One test record (`317`, `307`, `327`, `367`): a pad or via location on a net.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestPoint {
-    /// Record kind: 317 (through hole), 327 (surface mount), 367 (tooling hole), or the `0xx`
-    /// forms of these.
+    /// Record kind: 317 (through hole), 307 (blind or buried via), 327 (surface mount), 367
+    /// (tooling hole), or the `0xx` forms of these.
     pub kind: u16,
     /// Net name with `NNAME` aliases resolved; `None` for a blank name or [`NO_CONNECT`].
     pub net: Option<String>,
@@ -83,12 +83,16 @@ pub struct TestPoint {
     pub access: Option<u8>,
     /// Position.
     pub position: Point,
-    /// Feature (land) size, X then Y; zero when absent. A round land repeats X.
+    /// Feature (land) size, X then Y; zero when absent. A round land repeats X, or has Y 0
+    /// (KiCad).
     pub size: (Coord, Coord),
     /// Rotation in degrees.
     pub rotation: f64,
     /// Solder mask code: 0 none, 1 primary side covered, 2 secondary, 3 both.
     pub mask: Option<u8>,
+    /// Copper layers a blind or buried via (`307`) spans, from the top, 1-based: the
+    /// `L<nn>L<nn>` after the mask code (columns 75-80). `None` when the record has none.
+    pub span: Option<(u8, u8)>,
 }
 
 impl TestPoint {
@@ -262,7 +266,7 @@ pub fn read(text: &str) -> Netlist {
                 .trim()
         };
         match code {
-            "317" | "327" | "367" | "017" | "027" | "067" => {
+            "317" | "307" | "327" | "367" | "017" | "007" | "027" | "067" => {
                 match test_point(line, code, scale, units) {
                     Some(p) => raw.push(Raw::Point(p)),
                     None => warnings.warn(
@@ -440,6 +444,8 @@ fn test_point(line: &str, code: &str, scale: f64, units: Units) -> Option<TestPo
     let mut xs = 0;
     let mut ys = 0;
     let mut after_d = false;
+    let mut after_s = false;
+    let mut layers = Vec::new();
     for t in tags(tail) {
         let was_d = std::mem::take(&mut after_d);
         match t.letter {
@@ -483,7 +489,11 @@ fn test_point(line: &str, code: &str, scale: f64, units: Units) -> Option<TestPo
                     };
                 }
             }
-            b'S' => mask = t.value.and_then(|v| u8::try_from(v).ok()),
+            b'S' => {
+                mask = t.value.and_then(|v| u8::try_from(v).ok());
+                after_s = true;
+            }
+            b'L' if after_s => layers.extend(t.value.and_then(|v| u8::try_from(v).ok())),
             _ => {}
         }
     }
@@ -502,6 +512,10 @@ fn test_point(line: &str, code: &str, scale: f64, units: Units) -> Option<TestPo
         size: (to_nm(sx), to_nm(sy.unwrap_or(sx))),
         rotation,
         mask,
+        span: match layers[..] {
+            [a, b] if a > 0 && b > 0 => Some((a.min(b), a.max(b))),
+            _ => None,
+        },
     })
 }
 

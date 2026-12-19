@@ -663,6 +663,20 @@ pub(crate) fn read(
         let Some(f) = features.get(&l.key) else {
             continue;
         };
+        // A backdrill (KiCad 11 writes one drill layer per span) removes the plating of a via
+        // part way down; its holes are tagged to the via but are not vias or board holes.
+        if l.add_type == "BACKDRILL" {
+            if !f.items.is_empty() {
+                warnings.info(
+                    "odb.drill.backdrill",
+                    format!(
+                        "backdrill layer {} is not represented: its operations are left out",
+                        l.name
+                    ),
+                );
+            }
+            continue;
+        }
         let tools = tool_plating(job, &format!("{sdir}/layers/{}/tools", l.key));
         let span = span_of(l);
         for (i, item) in f.items.iter().enumerate() {
@@ -715,10 +729,11 @@ pub(crate) fn read(
                     role: Role::Pin(c, p),
                     ..
                 }) => pin_holes.entry((*c, *p)).or_default().push(d),
+                // A non-plated hole is never a via, even when tagged to one.
                 Some(Tag {
                     role: Role::Via(v),
                     net,
-                }) => via_holes.entry(*v).or_insert((*net, Vec::new())).1.push(d),
+                }) if d.plated => via_holes.entry(*v).or_insert((*net, Vec::new())).1.push(d),
                 _ => free_holes.push(d),
             }
         }

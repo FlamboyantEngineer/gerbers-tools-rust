@@ -243,7 +243,10 @@ impl Reader {
             "M72" => self.set_units(false),
             "G90" => self.incremental = false,
             "G91" => self.incremental = true,
-            "M15" | "M16" | "M17" => {}
+            // Tool down does nothing by itself; tool up (`M16`, `M17`) ends the routed path, so
+            // later bare coordinates are drill hits again (KiCad: `FinishRouteCommand`).
+            "M15" => {}
+            "M16" | "M17" => self.motion = Motion::Drill,
             "M25" => {
                 self.pattern = Some((self.out.holes.len(), None));
                 self.pattern_offset = Point::ZERO;
@@ -869,6 +872,27 @@ mod review_tests {
                 (p(3.0, 2.0), p(3.0, 4.0)),
             ]
         );
+    }
+
+    #[test]
+    fn tool_up_ends_the_routed_path() {
+        for up in ["M16", "M17"] {
+            let d = read(&format!(
+                "M48\nMETRIC\nT1C1.0\nT2C0.5\n%\nG90\nT1\nG00X0.0Y0.0\nM15\nG01X10.0Y0.0\n{up}\n\
+                 T2\nX20.0Y0.0\nX30.0Y0.0\nM30\n"
+            ));
+            let p = Point::from_mm;
+            let spans: Vec<_> = d.holes.iter().map(|h| (h.start, h.end)).collect();
+            assert_eq!(
+                spans,
+                [
+                    (Point::ZERO, p(10.0, 0.0)),
+                    (p(20.0, 0.0), p(20.0, 0.0)),
+                    (p(30.0, 0.0), p(30.0, 0.0)),
+                ],
+                "{up}"
+            );
+        }
     }
 
     #[test]

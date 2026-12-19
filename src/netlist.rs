@@ -83,9 +83,21 @@ pub(crate) fn assign(
             continue;
         }
         let at = map(p.position);
-        let land = p.size.0.min(p.size.1).max(0) / 2;
+        // A round land is written with Y size 0 (KiCad's rule), so the X size is its diameter.
+        let (sx, sy) = p.size;
+        let land = if sy == 0 { sx } else { sx.min(sy) }.max(0) / 2;
         let first = seeds.len();
-        if p.is_through() {
+        let drilled = p.hole.is_some_and(|h| h.plated != Some(false));
+        if let Some((from, to)) = p.span.filter(|_| drilled) {
+            // A blind or buried via: every copper layer it spans.
+            let radius = land.max(p.hole.map_or(0, |h| h.diameter / 2));
+            let mut layers: Vec<Layer> = (from..=to)
+                .map(|n| crate::copper_number(n, count))
+                .filter(|l| positive.contains(l))
+                .collect();
+            layers.dedup();
+            seeds.extend(layers.into_iter().map(|l| (l, at, radius, net)));
+        } else if p.is_through() {
             let radius = land.max(p.hole.map_or(0, |h| h.diameter / 2));
             seeds.extend(positive.iter().map(|&l| (l, at, radius, net)));
         } else {

@@ -714,9 +714,21 @@ pub(crate) fn read(
         let span = span_of(l);
         let layer_tags = tags.get(l.key.as_str());
         for (i, item) in f.items.iter().enumerate() {
+            let symbol_plating = match &item.kind {
+                Kind::Pad { symbol, .. } | Kind::Line { symbol, .. } => f
+                    .symbols
+                    .get(*symbol)
+                    .and_then(|s| Std::parse(&s.name, s.units))
+                    .and_then(|s| match s {
+                        Std::Hole(_, plated) => plated,
+                        _ => None,
+                    }),
+                _ => None,
+            };
             let plated = tools
                 .get(&item.dcode)
                 .copied()
+                .or(symbol_plating)
                 .or_else(|| f.attr_option(item, ".drill").map(|o| o != 1))
                 .unwrap_or(true);
             let width = |symbol: usize| {

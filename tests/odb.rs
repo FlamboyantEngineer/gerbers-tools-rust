@@ -758,6 +758,18 @@ fn check_demo_bottom_part(b: &Board) {
     assert_eq!(r1.local_to_board(mm(-1.0, 0.0)), mm(16.0, 6.0));
 }
 
+/// O6-6: `hole<d>x<p>x<tp>x<tm>` is a hole of diameter `d`, plated unless `p` is `n`.
+#[test]
+fn hole_symbols_with_a_plating_letter_are_drilled() {
+    let files = edited(demo_files(), "steps/pcb/layers/drill/features", |t| {
+        t.replace("$0 r300", "$0 hole300xpx0x0")
+            .replace("$1 r1000", "$1 hole1000xnx50x50")
+            // A tool the tools file does not list: plating from the symbol.
+            .replace("P 18 8 1 P 3 0", "P 18 8 1 P 9 0")
+    });
+    check_demo(&read_tree(&files));
+}
+
 /// O6-9 (a): components are numbered by their position in the file; an unreadable record
 /// keeps its number, so the pins of later components stay theirs.
 #[test]

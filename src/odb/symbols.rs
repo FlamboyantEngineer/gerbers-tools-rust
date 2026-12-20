@@ -41,6 +41,8 @@ pub enum Std {
     DonutRound(Coord, Coord),
     /// `donut_s<od>x<id>`.
     DonutSquare(Coord, Coord),
+    /// `donut_sr<od>x<id>`: a square outside with a round hole.
+    DonutSquareRound(Coord, Coord),
     /// `donut_rc<w>x<h>x<lw>`: a rectangular ring of line width `lw`.
     DonutRect(Coord, Coord, Coord),
     /// `donut_o<w>x<h>x<lw>`: an oval ring.
@@ -63,8 +65,9 @@ pub enum Std {
     ThermalRect(Coord, Coord, f64, u32, Coord, Coord),
     /// `moire<ring w>x<ring gap>x<rings>x<line w>x<line len>x<angle>`.
     Moire(Coord, Coord, u32, Coord, Coord, f64),
-    /// `hole<d>x...`: a hole symbol, drawn as its diameter.
-    Hole(Coord),
+    /// `hole<d>x<p>x<tp>x<tm>`: a hole symbol, drawn as its diameter, with its plating
+    /// letter (`p` plated, `v` via, `n` not plated) when it has one.
+    Hole(Coord, Option<bool>),
     /// `null<n>`: draws nothing.
     Null,
 }
@@ -77,6 +80,27 @@ fn number(text: &str) -> Option<f64> {
 
 fn numbers(text: &str) -> Option<Vec<f64>> {
     text.split('x').map(number).collect()
+}
+
+/// The diameter and plating of a hole symbol after its `hole` prefix: `<d>` alone, or
+/// `<d>x<p>x<tp>x<tm>` with a plating letter (`p`, `v` or `n`) and the plus and minus
+/// tolerances. Older writers put a number in place of the letter.
+fn hole(rest: &str) -> Option<(f64, Option<bool>)> {
+    let mut parts = rest.split('x');
+    let d = number(parts.next()?)?;
+    let plated = match parts.next() {
+        None => None,
+        Some("p" | "v") => Some(true),
+        Some("n") => Some(false),
+        Some(other) => {
+            number(other)?;
+            None
+        }
+    };
+    for tolerance in parts {
+        tolerance.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    }
+    Some((d, plated))
 }
 
 /// ODB++ numbers rectangle corners 1 top-right, 2 top-left, 3 bottom-left, 4 bottom-right.
@@ -124,6 +148,9 @@ impl Std {
             };
             return Some(Std::Rect(s(w), s(h), corners));
         }
+        if let Some(rest) = name.strip_prefix("hole") {
+            return hole(rest).map(|(d, plated)| Std::Hole(s(d), plated));
+        }
         let table: &[(&str, usize)] = &[
             ("donut_rc", 3),
             ("donut_sr", 2),
@@ -146,7 +173,6 @@ impl Std {
             ("tri", 2),
             ("oct", 3),
             ("moire", 6),
-            ("hole", 1),
             ("null", 1),
             ("di", 2),
             ("el", 2),
@@ -157,14 +183,15 @@ impl Std {
             let Some(rest) = name.strip_prefix(prefix) else {
                 continue;
             };
-            let v = if matches!(prefix, "hole" | "null") {
+            let v = if prefix == "null" {
                 n_at_least(rest, count)?
             } else {
                 n(rest, count)?
             };
             return Some(match prefix {
                 "donut_rc" => Std::DonutRect(s(v[0]), s(v[1]), s(v[2])),
-                "donut_sr" | "donut_s" => Std::DonutSquare(s(v[0]), s(v[1])),
+                "donut_sr" => Std::DonutSquareRound(s(v[0]), s(v[1])),
+                "donut_s" => Std::DonutSquare(s(v[0]), s(v[1])),
                 "donut_r" => Std::DonutRound(s(v[0]), s(v[1])),
                 "donut_o" => Std::DonutOval(s(v[0]), s(v[1]), s(v[2])),
                 "oval_h" => Std::HalfOval(s(v[0]), s(v[1])),
@@ -183,7 +210,6 @@ impl Std {
                 "tri" => Std::Triangle(s(v[0]), s(v[1])),
                 "oct" => Std::Octagon(s(v[0]), s(v[1]), s(v[2])),
                 "moire" => Std::Moire(s(v[0]), s(v[1]), spokes(v[2]), s(v[3]), s(v[4]), v[5]),
-                "hole" => Std::Hole(s(v[0])),
                 "null" => Std::Null,
                 "di" => Std::Diamond(s(v[0]), s(v[1])),
                 "el" => Std::Ellipse(s(v[0]), s(v[1])),
@@ -198,7 +224,7 @@ impl Std {
     /// round and square symbols draw lines.
     pub fn line_width(self) -> Option<(Coord, bool)> {
         match self {
-            Std::Round(d) | Std::Hole(d) => Some((d, false)),
+            Std::Round(d) | Std::Hole(d, _) => Some((d, false)),
             Std::Square(s) => Some((s, true)),
             _ => None,
         }
@@ -209,7 +235,7 @@ impl Std {
     pub fn pad_shape(self) -> Option<(PadShape, Size)> {
         let all = [true; 4];
         Some(match self {
-            Std::Round(d) | Std::Hole(d) => (PadShape::Circle, Size::new(d, d)),
+            Std::Round(d) | Std::Hole(d, _) => (PadShape::Circle, Size::new(d, d)),
             Std::Square(s) => (PadShape::Rect, Size::new(s, s)),
             Std::Rect(w, h, Corners::Square) => (PadShape::Rect, Size::new(w, h)),
             Std::Rect(w, h, Corners::Round(r, c)) if c == all => {
@@ -261,7 +287,7 @@ impl Std {
         };
         match self {
             Std::Null => Vec::new(),
-            Std::Round(d) | Std::Hole(d) => vec![(
+            Std::Round(d) | Std::Hole(d, _) => vec![(
                 Piece::Circle {
                     center: Point::ZERO,
                     radius: d / 2,
@@ -291,6 +317,13 @@ impl Std {
                 }
             }
             Std::DonutSquare(od, id) => vec![ring(rect(od, od), rect(id, id))],
+            Std::DonutSquareRound(od, id) => {
+                if id <= 0 {
+                    Std::Square(od).pieces()
+                } else {
+                    vec![ring(rect(od, od), Contour::circle(Point::ZERO, id / 2))]
+                }
+            }
             Std::DonutRect(w, h, lw) => vec![ring(rect(w, h), rect(w - 2 * lw, h - 2 * lw))],
             Std::DonutOval(w, h, lw) => vec![ring(obround(w, h), obround(w - 2 * lw, h - 2 * lw))],
             Std::Hexagon(w, h, r, horizontal) => {
@@ -515,6 +548,7 @@ fn rect_contour(w: Coord, h: Coord, corners: Corners) -> Contour {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ecad_model::geometry::signed_area;
 
     #[test]
     fn names_parse_in_mils_and_microns() {
@@ -540,6 +574,24 @@ mod tests {
             Std::parse("thr40x30x45x4x5", Units::Mm),
             Some(Std::ThermalRound(40_000, 30_000, _, 4, 5_000))
         ));
+        // O6-6: the hole symbol's second field is a plating letter.
+        assert_eq!(
+            Std::parse("hole300xpx0x0", Units::Mm),
+            Some(Std::Hole(300_000, Some(true)))
+        );
+        assert_eq!(
+            Std::parse("hole1000xnx50x50", Units::Inch),
+            Some(Std::Hole(25_400_000, Some(false)))
+        );
+        assert_eq!(
+            Std::parse("hole12xvx1x1", Units::Inch),
+            Some(Std::Hole(304_800, Some(true)))
+        );
+        assert_eq!(
+            Std::parse("hole300", Units::Mm),
+            Some(Std::Hole(300_000, None))
+        );
+        assert_eq!(Std::parse("hole300xq", Units::Mm), None);
         assert_eq!(Std::parse("special_pad", Units::Mm), None);
         assert_eq!(Std::parse("s", Units::Mm), None);
         for bad in [
@@ -566,6 +618,26 @@ mod tests {
         // Partial chamfer: only the top two corners are cut.
         let c = rect_contour(20, 10, Corners::Chamfer(2, [true, true, false, false]));
         assert_eq!(c.flatten(0.1).len(), 6);
+    }
+
+    /// O6-8: `donut_sr` is a square outside with a round hole, `donut_s` square in both.
+    #[test]
+    fn square_donuts_have_their_own_holes() {
+        let hole_area = |name: &str| {
+            let std = Std::parse(name, Units::Mm).unwrap();
+            let pieces = std.pieces();
+            let [(Piece::Outline { outline, holes }, true)] = pieces.as_slice() else {
+                panic!("{pieces:?}")
+            };
+            let area = |c: &Contour| signed_area(&c.flatten(1.0)).abs();
+            assert!((area(outline) - 1e12).abs() < 1.0);
+            area(&holes[0])
+        };
+        let round = hole_area("donut_sr1000x500");
+        let square = hole_area("donut_s1000x500");
+        assert!((square - 2.5e11).abs() < 1.0, "{square}");
+        let circle = PI * 2.5e5 * 2.5e5;
+        assert!((round - circle).abs() < circle * 0.01, "{round}");
     }
 
     #[test]

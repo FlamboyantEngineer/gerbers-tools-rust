@@ -22,7 +22,9 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
 - Excellon drill files: units and zero suppression (with the generator's default and a note
   when undeclared; when such a file's holes fall outside the artwork, the decimal point is
   moved by one or two places to the reading that fits, with a note), tool tables, plating per tool, repeat codes, slots (`G85`), routed lines and
-  arcs, and the layer pair of blind and buried drill files. KiCad suffixes such as
+  arcs, and the layer pair of blind and buried drill files. A pair read only from an
+  Allegro-style name (`board-1-2.drl`) is kept when the set's copper has both layers, so a
+  date or a revision in a name does not add layers. KiCad suffixes such as
   `-front-in1` and `-in2-back` supply the pair when attributes are absent. Gerber X2 drill
   arcs and Excellon routed arcs both become chains of slots. When both files describe
   the same hole or slot on the same copper span, the Excellon entry takes precedence.

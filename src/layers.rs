@@ -189,13 +189,20 @@ pub(crate) fn plating_from_name(name: &str) -> Option<bool> {
 }
 
 /// A layer pair from a name ending in `-<from>-<to>`, as Allegro names blind and buried drill
-/// files (`board-1-2.drl`).
+/// files (`board-1-2.drl`). Layer numbers are written without leading zeros, and a date
+/// (`board_2024-12-19`, `board-2024-05-17`) is not a pair: the part before them must not end
+/// in a four-digit year. The set still has to confirm the pair against its copper layers.
 pub(crate) fn layer_pair_from_name(name: &str) -> Option<(u8, u8)> {
     let stem = stem(name);
     let mut tokens = stem.rsplit('-');
     let b = tokens.next()?;
     let a = tokens.next()?;
-    tokens.next()?;
+    let before = tokens.next()?;
+    let padded = |t: &str| t.len() > 1 && t.starts_with('0');
+    let year = before.bytes().rev().take_while(u8::is_ascii_digit).count() == 4;
+    if padded(a) || padded(b) || year {
+        return None;
+    }
     pair(a, b)
 }
 

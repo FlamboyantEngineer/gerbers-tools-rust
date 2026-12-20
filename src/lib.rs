@@ -96,6 +96,7 @@ struct Artwork<'a> {
 struct Drills<'a> {
     holes: Vec<excellon::Drilled>,
     layers: DrillLayers,
+    name: &'a str,
     /// From a Gerber drill file: dropped where an Excellon file has the same hole.
     from_gerber: bool,
     /// An Excellon file that declares no number format: what is needed to read it again with
@@ -104,18 +105,26 @@ struct Drills<'a> {
 }
 
 /// Numbered drill pairs need the final stack depth to identify bottom
-/// copper. KiCad's named pairs identify bottom copper directly.
+/// copper. KiCad's named pairs identify bottom copper directly. A pair read
+/// only from a file name (`board-1-2.drl`) never sets the stack depth: it is
+/// kept when the copper of the set has both layers, else the file is
+/// through-hole (a date or a revision in the name).
 #[derive(Clone, Copy)]
 enum DrillLayers {
     Through,
     Numbered(u8, u8),
+    FromName(u8, u8),
     Named(LayerSpan),
 }
 
 impl DrillLayers {
-    fn new(pair: Option<(u8, u8)>, name: &str) -> Self {
+    fn new(pair: Option<(u8, u8)>, pair_from_name: bool, name: &str) -> Self {
         if let Some((a, b)) = pair {
-            Self::Numbered(a, b)
+            if pair_from_name {
+                Self::FromName(a, b)
+            } else {
+                Self::Numbered(a, b)
+            }
         } else if let Some(span) = layers::kicad_drill_span(name) {
             Self::Named(span)
         } else {
@@ -125,7 +134,7 @@ impl DrillLayers {
 
     fn minimum_count(self) -> u8 {
         match self {
-            Self::Through => 0,
+            Self::Through | Self::FromName(..) => 0,
             Self::Numbered(_, b) => b,
             Self::Named(span) => [span.from, span.to]
                 .into_iter()
@@ -142,7 +151,7 @@ impl DrillLayers {
     fn span(self, count: u8) -> Option<LayerSpan> {
         let span = match self {
             Self::Through => return None,
-            Self::Numbered(a, b) => LayerSpan {
+            Self::Numbered(a, b) | Self::FromName(a, b) => LayerSpan {
                 from: copper_number(a, count),
                 to: copper_number(b, count),
             },
@@ -184,14 +193,15 @@ fn read_layers<'a>(
         let job_function = job.and_then(|j| j.function.as_deref());
         match layers::identify_with(f.name, f.text, job_function) {
             FileKind::Drill { .. } => {
-                let (d, format) =
+                let (d, format, pair_from_name) =
                     excellon::read_with_format(f.name, f.text.as_bytes(), job_function, None);
                 let first = design.diagnostics.len();
                 report(&mut design, f.name, &d.warnings);
                 drill_files.push((order, f.name));
                 drills.push(Drills {
                     holes: d.holes,
-                    layers: DrillLayers::new(d.layers, f.name),
+                    layers: DrillLayers::new(d.layers, pair_from_name, f.name),
+                    name: f.name,
                     from_gerber: false,
                     guessed: format.map(|format| Guessed {
                         file: f,
@@ -330,8 +340,10 @@ fn read_layers<'a>(
                     art.function
                         .as_deref()
                         .and_then(layers::layer_pair_from_function),
+                    false,
                     art.name,
                 ),
+                name: art.name,
                 from_gerber: true,
                 guessed: None,
             });
@@ -404,7 +416,9 @@ fn read_layers<'a>(
         .max(bottom_count)
         .max(specs.layer_count.unwrap_or(0))
         .max(drill_count);
+    let ignored_pairs = confirm_name_pairs(&mut drills, board.copper_layer_count);
     refit_guessed_formats(&board, &mut drills, &mut design);
+    design.diagnostics.extend(ignored_pairs);
     add_holes(&mut board, &drills);
     assemble_outline(&mut board, &regions, &mut design);
     let aliases = netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
@@ -427,6 +441,31 @@ fn read_layers<'a>(
     }
     design.board = Some(board);
     design
+}
+
+/// Keeps a layer pair read from a drill file's name only when the set's copper (artwork,
+/// job and attribute pairs: `count`) has both layers; otherwise the file is through-hole, with
+/// one note per file.
+fn confirm_name_pairs(drills: &mut [Drills<'_>], count: u8) -> Vec<Diagnostic> {
+    let mut notes = Vec::new();
+    for d in drills {
+        if let DrillLayers::FromName(a, b) = d.layers {
+            if b <= count {
+                d.layers = DrillLayers::Numbered(a, b);
+            } else {
+                d.layers = DrillLayers::Through;
+                notes.push(Diagnostic::info(
+                    "gerber.drill.layer-pair-ignored",
+                    format!(
+                        "{}: the name ends in {a}-{b}, but the set has {count} copper layers; \
+                         read as through holes",
+                        d.name
+                    ),
+                ));
+            }
+        }
+    }
+    notes
 }
 
 /// The area the artwork covers: the board outline layer when there is one, else every
@@ -515,7 +554,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
                 dec_digits,
                 ..f
             };
-            let (read, _) = excellon::read_with_format(
+            let (read, _, _) = excellon::read_with_format(
                 g.file.name,
                 g.file.text.as_bytes(),
                 g.job_function,
@@ -1115,6 +1154,55 @@ mod set_tests {
         assert_eq!(
             b.layers.iter().filter(|l| l.layer == Layer::Drill).count(),
             1
+        );
+    }
+
+    /// G6-3: a pair read only from a drill file's name is kept when the set's copper has both
+    /// layers; a date or a revision in the name never sets the stack.
+    #[test]
+    fn a_date_in_a_drill_name_is_not_a_layer_pair() {
+        let drill = "M48\nMETRIC\nT1C0.3\n%\nT1\nX1.0Y1.0\nM30\n";
+        for (top, bottom, name) in [
+            ("MyBoard.GTL", "MyBoard.GBL", "MyBoard_2024-05-17.drl"),
+            ("board.GTL", "board.GBL", "board-12-19.drl"),
+            ("board.GTL", "board.GBL", "board_2024-12-19.drl"),
+            ("b-F_Cu.gbr", "b-B_Cu.gbr", "b-rev-2-3.drl"),
+        ] {
+            let d = set(&[(top, FLASH), (bottom, FLASH), (name, drill)]);
+            let b = d.board.as_ref().unwrap();
+            assert_eq!(b.copper_layer_count, 2, "{name}");
+            assert_eq!(b.holes.len(), 1, "{name}");
+            assert_eq!(b.holes[0].span, None, "{name}");
+        }
+        let ignored = |d: &Design| {
+            codes(d)
+                .iter()
+                .filter(|c| **c == "gerber.drill.layer-pair-ignored")
+                .count()
+        };
+        let d = set(&[
+            ("board.GTL", FLASH),
+            ("board.GBL", FLASH),
+            ("board-12-19.drl", drill),
+        ]);
+        assert_eq!(ignored(&d), 1, "{:?}", d.diagnostics);
+        // Four copper layers: an Allegro pair keeps its blind span.
+        let d = set(&[
+            ("board.GTL", FLASH),
+            ("board.G1", FLASH),
+            ("board.G2", FLASH),
+            ("board.GBL", FLASH),
+            ("board-1-2.drl", drill),
+        ]);
+        assert_eq!(ignored(&d), 0, "{:?}", d.diagnostics);
+        let b = d.board.unwrap();
+        assert_eq!(b.copper_layer_count, 4);
+        assert_eq!(
+            b.holes[0].span,
+            Some(LayerSpan {
+                from: Layer::TOP_COPPER,
+                to: Layer::Copper(1)
+            })
         );
     }
 

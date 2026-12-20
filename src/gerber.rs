@@ -12,12 +12,25 @@ use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
 /// Most objects one image may hold, counting step-and-repeat copies and aperture block
 /// flashes. More is reported once and dropped.
 pub const MAX_ITEMS: usize = 2_000_000;
+/// Most geometry one image may hold: each object counts one plus the segments of its
+/// outline and holes. Memory follows vertices, not objects, so a step and repeat or a block
+/// flash of a large region is bounded by this. More is reported once and dropped.
+pub const MAX_SEGMENTS: usize = 20_000_000;
+/// Most geometry (pieces plus their outline segments) the macro apertures of one image may
+/// hold: a macro is worked out at every `%AD` that uses it, flashed or not. Past it, further
+/// macro apertures are left undefined, with one warning.
+pub const MAX_MACRO_SEGMENTS: usize = 2_000_000;
+/// Most points one image may sweep for convex aperture pieces (obround, polygon, rectangle
+/// along an arc, octagon macros), counting both end copies of a piece per path segment. Such
+/// a sweep is linear in its input, so the budget is generous; past it, a convex piece sweeps
+/// the hull of its copies at the two ends of the draw, with one warning.
+pub const MAX_CONVEX_SWEEP_POINTS: usize = 50_000_000;
 /// Deepest nesting of aperture blocks (`%AB`).
 pub const MAX_BLOCK_DEPTH: usize = 32;
-/// Most aperture edges one image may sweep along complex aperture draws, counting
-/// the copies of each piece at the points of the flattened path as well as the swept edges.
-/// Past it, the rest of the image's such draws only show the aperture at their two ends, with
-/// one warning.
+/// Most aperture edges one image may sweep for non-convex aperture pieces (macro and block
+/// apertures), counting the copies of each piece at the points of the flattened path as well
+/// as the swept edges. Past it, the rest of the image's such pieces only show the aperture at
+/// the two ends of their draws, with one warning.
 pub const MAX_SWEEP_EDGES: usize = 200_000;
 /// Largest aperture scale (`%LS`) accepted; larger factors are clamped, so that scaled
 /// apertures stay far inside the coordinate range.
@@ -130,6 +143,13 @@ struct Plotter {
     /// Objects produced so far, in all buffers, and the most allowed.
     emitted: usize,
     max_items: usize,
+    /// Geometry the image may still hold (see [`MAX_SEGMENTS`]), and its limit.
+    segments_left: usize,
+    max_segments: usize,
+    /// Geometry macro apertures may still add (see [`MAX_MACRO_SEGMENTS`]).
+    macro_left: usize,
+    /// Points convex sweeps may still use (see [`MAX_CONVEX_SWEEP_POINTS`]).
+    convex_sweep_left: usize,
     image_negative: bool,
     /// The last operation code (1, 2 or 3), repeated by blocks with coordinates only.
     last_op: i32,
@@ -142,6 +162,35 @@ struct Plotter {
     out: Image,
 }
 
+/// The geometry of a shape for [`MAX_SEGMENTS`]: one, plus the segments of a polygon's
+/// outline and holes or the points of a polyline.
+fn shape_cost(shape: &Shape) -> usize {
+    match shape {
+        Shape::Polygon(p) => contours_cost(&p.outline, &p.holes),
+        Shape::Polyline { points } => points.len().saturating_add(1),
+        _ => 1,
+    }
+}
+
+fn contours_cost(outline: &Contour, holes: &[Contour]) -> usize {
+    holes
+        .iter()
+        .map(|h| h.segments.len())
+        .fold(outline.segments.len(), usize::saturating_add)
+        .saturating_add(1)
+}
+
+/// The geometry of aperture pieces for [`MAX_MACRO_SEGMENTS`].
+fn pieces_cost(pieces: &[Exposed]) -> usize {
+    pieces
+        .iter()
+        .map(|(p, _)| match p {
+            Piece::Circle { .. } => 1,
+            Piece::Outline { outline, holes } => contours_cost(outline, holes),
+        })
+        .fold(0, usize::saturating_add)
+}
+
 /// Parses and plots a Gerber file.
 pub fn read(text: &str) -> Image {
     read_bytes(text.as_bytes())
@@ -151,12 +200,38 @@ pub fn read(text: &str) -> Image {
 /// is skipped, attribute values are decoded as UTF-8 (invalid sequences replaced), and other
 /// bytes outside ASCII are ignored with a warning.
 pub fn read_bytes(bytes: &[u8]) -> Image {
-    read_limited(bytes, MAX_ITEMS)
+    read_limited(bytes, Limits::default())
 }
 
-fn read_limited(bytes: &[u8], max_items: usize) -> Image {
+/// The expansion limits of one image.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    items: usize,
+    segments: usize,
+    macro_segments: usize,
+    sweep_edges: usize,
+    convex_sweep_points: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            items: MAX_ITEMS,
+            segments: MAX_SEGMENTS,
+            macro_segments: MAX_MACRO_SEGMENTS,
+            sweep_edges: MAX_SWEEP_EDGES,
+            convex_sweep_points: MAX_CONVEX_SWEEP_POINTS,
+        }
+    }
+}
+
+fn read_limited(bytes: &[u8], limits: Limits) -> Image {
     let mut p = Plotter {
-        max_items,
+        max_items: limits.items,
+        segments_left: limits.segments,
+        max_segments: limits.segments,
+        macro_left: limits.macro_segments,
+        convex_sweep_left: limits.convex_sweep_points,
         to_nm: 25_400_000.0,
         format_x: (2, 4),
         format_y: (2, 4),
@@ -188,7 +263,7 @@ fn read_limited(bytes: &[u8], max_items: usize) -> Image {
         last_op: 1,
         image_scale: (1.0, 1.0),
         image_offset: Point::ZERO,
-        sweep_budget: MAX_SWEEP_EDGES,
+        sweep_budget: limits.sweep_edges,
         warnings: Warnings::default(),
         out: Image::default(),
     };
@@ -466,16 +541,37 @@ impl Plotter {
                     );
                     return;
                 };
+                if self.macro_left == 0 {
+                    self.macro_limit();
+                    return;
+                }
                 let mut problems = Vec::new();
                 let pieces = m.instantiate(&vals, self.to_nm, &mut problems);
                 for p in problems {
                     self.warnings
                         .warn("gerber.gerber.macro", format!("macro {name}: {p}"));
                 }
+                let cost = pieces_cost(&pieces);
+                if cost > self.macro_left {
+                    self.macro_left = 0;
+                    self.macro_limit();
+                    return;
+                }
+                self.macro_left -= cost;
                 Aperture::Macro(pieces)
             }
         };
         self.apertures.insert(d, ap);
+    }
+
+    fn macro_limit(&mut self) {
+        self.warnings.warn(
+            "gerber.gerber.limit",
+            format!(
+                "macro apertures hold more than {MAX_MACRO_SEGMENTS} pieces and segments; the \
+                 rest are left undefined"
+            ),
+        );
     }
 
     fn forget_aperture(&mut self, d: i32) {
@@ -567,7 +663,8 @@ impl Plotter {
         &mut self.stack.last_mut().expect("image buffer").1
     }
 
-    /// Adds an object to the current buffer, unless the image already holds [`MAX_ITEMS`].
+    /// Adds an object to the current buffer, unless the image already holds [`MAX_ITEMS`]
+    /// objects or [`MAX_SEGMENTS`] of geometry.
     fn push_item(&mut self, item: Item) -> bool {
         if self.emitted >= self.max_items {
             self.warnings.warn(
@@ -576,6 +673,19 @@ impl Plotter {
             );
             return false;
         }
+        let cost = shape_cost(&item.shape);
+        if cost > self.segments_left {
+            self.segments_left = 0;
+            self.warnings.warn(
+                "gerber.gerber.limit",
+                format!(
+                    "more than {} vertices; the rest is dropped",
+                    self.max_segments
+                ),
+            );
+            return false;
+        }
+        self.segments_left -= cost;
         self.emitted += 1;
         self.current().push(item);
         true
@@ -991,13 +1101,39 @@ impl Plotter {
             }
             let ring_points: usize = rings.iter().map(Vec::len).sum();
             let convex = matches!(rings.as_slice(), [ring] if is_convex(ring));
-            // A convex piece sweeps the convex hull of its two end copies per segment; another
-            // piece needs a copy at every path point and a quad per edge and segment.
-            let cost = if convex {
-                2 * ring_points * (path.len() - 1)
-            } else {
-                ring_points * (2 * path.len() - 1)
-            };
+            // A convex piece sweeps the convex hull of its two end copies per segment: linear
+            // in the draw, with its own generous budget. Past it, the hull of the copies at the
+            // two ends of the draw still gives the body.
+            if let ([ring], true) = (rings.as_slice(), convex) {
+                let cost = 2 * ring_points * (path.len() - 1);
+                let ends = [path[0], path[path.len() - 1]];
+                let segments: &[Point] = if cost > self.convex_sweep_left {
+                    self.convex_sweep_left = 0;
+                    self.warnings.warn(
+                        "gerber.gerber.limit",
+                        format!(
+                            "convex aperture draws sweep more than {MAX_CONVEX_SWEEP_POINTS} \
+                             points; the rest sweep straight from end to end"
+                        ),
+                    );
+                    &ends
+                } else {
+                    self.convex_sweep_left -= cost;
+                    path
+                };
+                for seg in segments.windows(2) {
+                    let mut pts: Vec<Point> = ring
+                        .iter()
+                        .map(|&v| v + seg[0])
+                        .chain(ring.iter().map(|&v| v + seg[1]))
+                        .collect();
+                    let hull = convex_hull(&mut pts);
+                    subject.push(vec![hull.iter().map(|&v| xy(v)).collect()]);
+                }
+                continue;
+            }
+            // Another piece needs a copy at every path point and a quad per edge and segment.
+            let cost = ring_points * (2 * path.len() - 1);
             if cost > self.sweep_budget {
                 // Out of budget: the aperture at the two ends of the draw only.
                 self.sweep_budget = 0;
@@ -1013,18 +1149,6 @@ impl Plotter {
                 continue;
             }
             self.sweep_budget -= cost;
-            if let ([ring], true) = (rings.as_slice(), convex) {
-                for seg in path.windows(2) {
-                    let mut pts: Vec<Point> = ring
-                        .iter()
-                        .map(|&v| v + seg[0])
-                        .chain(ring.iter().map(|&v| v + seg[1]))
-                        .collect();
-                    let hull = convex_hull(&mut pts);
-                    subject.push(vec![hull.iter().map(|&v| xy(v)).collect()]);
-                }
-                continue;
-            }
             for &p in path {
                 subject.push(
                     rings
@@ -1782,7 +1906,10 @@ mod robustness_tests {
     fn step_repeat_expansion_is_capped() {
         let img = read_limited(
             b"%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*%SRX3000Y3000I1J1*%X0Y0D03*%SR*%M02*",
-            10_000,
+            Limits {
+                items: 10_000,
+                ..Limits::default()
+            },
         );
         assert_eq!(img.items.len(), 10_000);
         assert_eq!(codes(&img), ["gerber.gerber.limit"]);
@@ -1813,6 +1940,90 @@ mod robustness_tests {
             "%FSLIX24Y24*%%MOMM*%%ADD10C,1*%D10*X99999999999999D02*X99999999999999D01*X99999999999999D01*M02*",
         );
         assert_eq!(img.items.len(), 2);
+    }
+
+    /// The geometry an image holds, as [`MAX_SEGMENTS`] counts it.
+    fn geometry(img: &Image) -> usize {
+        img.items.iter().map(|i| shape_cost(&i.shape)).sum()
+    }
+
+    /// G6-1: memory follows vertices, not objects: step and repeat of a large region stops at
+    /// the geometry budget, with one warning.
+    #[test]
+    fn step_repeat_of_a_large_region_is_capped_by_vertices() {
+        let mut text = String::from("%FSLAX46Y46*%%MOMM*%G36*");
+        for k in 0..5000 {
+            let a = std::f64::consts::TAU * f64::from(k) / 5000.0;
+            let (x, y) = (1e6 * a.cos(), 1e6 * a.sin());
+            let op = if k == 0 { "D02" } else { "D01" };
+            write!(text, "X{x:.0}Y{y:.0}{op}*").unwrap();
+        }
+        text.push_str("X1000000Y0D01*G37*");
+        let region = text.clone() + "M02*";
+        let one = read(&region);
+        assert_eq!(one.items.len(), 1);
+        let per_copy = geometry(&one);
+        assert!(per_copy > 5000, "{per_copy}");
+        let repeated = text.replacen("G36*", "%SRX1000Y1000I3J3*%G36*", 1) + "%SR*%M02*";
+        let limit = 1_000_000;
+        let start = std::time::Instant::now();
+        let img = read_limited(
+            repeated.as_bytes(),
+            Limits {
+                segments: limit,
+                ..Limits::default()
+            },
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+        assert!(geometry(&img) <= limit, "{}", geometry(&img));
+        assert_eq!(img.items.len(), limit / per_copy);
+        assert_eq!(codes(&img), ["gerber.gerber.limit"]);
+        assert_eq!(img.warnings[0].count, 1);
+        // Block flashes are copies too.
+        let block = text.replacen("G36*", "%ABD20*%G36*", 1)
+            + "%AB*%%ADD10C,1*%D20*"
+            + &"X0Y0D03*".repeat(1000)
+            + "M02*";
+        let img = read_limited(
+            block.as_bytes(),
+            Limits {
+                segments: limit,
+                ..Limits::default()
+            },
+        );
+        assert!(geometry(&img) <= limit, "{}", geometry(&img));
+        assert_eq!(codes(&img), ["gerber.gerber.limit"]);
+    }
+
+    /// G6-1: a macro is worked out at every `%AD` that names it, used or not; past the macro
+    /// budget, further macro apertures are left undefined, with one warning.
+    #[test]
+    fn many_apertures_of_a_large_macro_are_capped() {
+        let mut text = String::from("%FSLAX46Y46*%%MOMM*%%AMBIG*");
+        for k in 0..1000 {
+            write!(text, "1,1,0.1,{}.{:03},0*", k / 1000, k % 1000).unwrap();
+        }
+        text.push('%');
+        for d in 10..4010 {
+            write!(text, "%ADD{d}BIG*%").unwrap();
+        }
+        text.push_str("D10*X0Y0D03*D4009*X0Y0D03*M02*");
+        let start = std::time::Instant::now();
+        let img = read(&text);
+        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+        let limit: Vec<_> = img
+            .warnings
+            .iter()
+            .filter(|w| w.code == "gerber.gerber.limit")
+            .collect();
+        assert_eq!(limit.len(), 1, "{:?}", img.warnings);
+        // D10 is defined and flashed; D4009 is past the budget.
+        assert!(!img.items.is_empty(), "{:?}", img.warnings);
+        assert!(
+            codes(&img).contains(&"gerber.gerber.undefined-aperture"),
+            "{:?}",
+            img.warnings
+        );
     }
 
     #[test]
@@ -2467,6 +2678,56 @@ mod behaviour_tests {
             read("%FSLAX24Y24*%%MOMM*%%ADD10R,4X1*%D10*X50000Y0D02*G03X0Y50000I-50000J0D01*M02*");
         assert!(covered(&img, mm(6.9, 0.0)));
         assert!(!covered(&img, mm(7.1, 0.0)));
+    }
+
+    /// G6-2: draws with standard apertures (obround, rectangle along an arc) do not use the
+    /// macro sweep budget: thousands of them all keep their bodies.
+    #[test]
+    fn many_obround_draws_keep_their_bodies() {
+        use std::fmt::Write;
+        let mut text = String::from("%FSLAX46Y46*%%MOMM*%%ADD10O,0.5X0.25*%%ADD11R,0.5X0.25*%D10*");
+        for k in 0..6000_i64 {
+            write!(text, "X0Y{}D02*X5000000D01*", k * 500_000).unwrap();
+        }
+        text.push_str("D11*G75*");
+        for k in 0..6000_i64 {
+            let (cx, cy) = (
+                10_000_000 + k % 100 * 2_000_000,
+                -10_000_000 - k / 100 * 2_000_000,
+            );
+            write!(
+                text,
+                "X{}Y{cy}D02*G03X{cx}Y{}I-500000J0D01*",
+                cx + 500_000,
+                cy + 500_000
+            )
+            .unwrap();
+        }
+        text.push_str("M02*");
+        let img = read(&text);
+        assert!(
+            !img.warnings.iter().any(|w| w.code == "gerber.gerber.limit"),
+            "{:?}",
+            img.warnings
+        );
+        assert_eq!(img.items.len(), 12_000);
+        let alone = |i: usize| Image {
+            items: vec![img.items[i].clone()],
+            ..Image::default()
+        };
+        let mid = 0.5 * std::f64::consts::FRAC_1_SQRT_2;
+        for k in (0..6000).step_by(250).chain([5999]) {
+            let y = k as f64 * 0.5;
+            assert!(covered(&alone(k), Point::from_mm(2.5, y)), "line {k}");
+            let (cx, cy) = (
+                10.0 + 2.0 * (k % 100) as f64,
+                -10.0 - 2.0 * (k / 100) as f64,
+            );
+            assert!(
+                covered(&alone(6000 + k), Point::from_mm(cx + mid, cy + mid)),
+                "arc {k}"
+            );
+        }
     }
 
     /// GB1 (round 3): the sweep budget holds for the whole image and counts the copies of a

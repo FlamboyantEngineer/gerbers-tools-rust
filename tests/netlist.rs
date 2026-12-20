@@ -821,6 +821,16 @@ fn kicad_x2_names_need_matching_copper_and_unambiguous_abbreviations() {
     assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
     assert_eq!(d.board.unwrap().nets.len(), 1);
     assert_eq!(points[0].net.as_deref(), Some(long.as_str()));
+    for suffix in ["#0", "#01", "#+1"] {
+        let short = format!("PIN-PADMP){suffix}");
+        let (d, points) = read("unconnected-(J2-Pin-PadMP)", &short, "");
+        assert_eq!(points[0].net.as_deref(), Some(short.as_str()));
+        assert!(
+            d.diagnostics
+                .iter()
+                .any(|d| d.code == "gerber.netlist.short")
+        );
+    }
     for (d, points) in [
         read("Net-(D1-K)", "OTHER", ""),
         read("/main/Power_control1", "CONTROL1", ""),
@@ -841,6 +851,34 @@ fn kicad_x2_names_need_matching_copper_and_unambiguous_abbreviations() {
         ));
         assert_eq!(net_at(&d.board.unwrap(), Layer::TOP_COPPER, 1.8, 1.), None);
     }
+}
+
+#[test]
+fn kicad_header_on_another_layer_does_not_alias_non_kicad_nets() {
+    let top = LAND.replace("D10*", "%TF.GenerationSoftware,KiCad,Pcbnew,10*%D10*%");
+    let bottom = LAND.replace("D10*", "%TF.GenerationSoftware,Other*%D10*%TO.N,Mixed*%");
+    let ipc = "P  UNITS CUST 1\n327MIXED            J1    -1          A02X+001000Y+001000\n999\n";
+    let (d, points) = gerber_tools::read_group_with_test_points(&[
+        SourceFile {
+            name: "test.gtl",
+            text: &top,
+        },
+        SourceFile {
+            name: "test.gbl",
+            text: &bottom,
+        },
+        SourceFile {
+            name: "test.ipc",
+            text: ipc,
+        },
+    ])
+    .unwrap();
+    assert_eq!(points[0].net.as_deref(), Some("MIXED"));
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|d| d.code == "gerber.netlist.short")
+    );
 }
 
 #[test]

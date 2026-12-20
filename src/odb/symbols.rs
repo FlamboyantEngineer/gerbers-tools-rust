@@ -69,10 +69,14 @@ pub enum Std {
     Null,
 }
 
+fn number(text: &str) -> Option<f64> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
 fn numbers(text: &str) -> Option<Vec<f64>> {
-    text.split('x')
-        .map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0))
-        .collect()
+    text.split('x').map(number).collect()
 }
 
 /// ODB++ numbers rectangle corners 1 top-right, 2 top-left, 3 bottom-left, 4 bottom-right.
@@ -105,16 +109,16 @@ impl Std {
             if parts.len() < 2 {
                 return None;
             }
-            let w: f64 = parts[0].parse().ok()?;
-            let h: f64 = parts[1].parse().ok()?;
+            let w = number(parts[0])?;
+            let h = number(parts[1])?;
             let corners = match parts.get(2) {
                 None => Corners::Square,
                 Some(p) => {
                     let set = corner_set(parts.get(3).copied())?;
                     if let Some(r) = p.strip_prefix('r') {
-                        Corners::Round(s(r.parse().ok()?), set)
+                        Corners::Round(s(number(r)?), set)
                     } else {
-                        Corners::Chamfer(s(p.strip_prefix('c')?.parse().ok()?), set)
+                        Corners::Chamfer(s(number(p.strip_prefix('c')?)?), set)
                     }
                 }
             };
@@ -200,8 +204,8 @@ impl Std {
         }
     }
 
-    /// The pad shape and size of the symbol, when the model has a matching shape (in the
-    /// symbol's own frame; a mirror changes none of these).
+    /// The pad shape and size in the symbol's own frame. The caller must
+    /// mirror any asymmetric chamfers when placing the symbol.
     pub fn pad_shape(self) -> Option<(PadShape, Size)> {
         let all = [true; 4];
         Some(match self {
@@ -538,6 +542,14 @@ mod tests {
         ));
         assert_eq!(Std::parse("special_pad", Units::Mm), None);
         assert_eq!(Std::parse("s", Units::Mm), None);
+        for bad in [
+            "rect-1x10xr1",
+            "rect10xNaN",
+            "rect10x10xc-2",
+            "rect10x10xrinf",
+        ] {
+            assert_eq!(Std::parse(bad, Units::Mm), None, "{bad}");
+        }
     }
 
     #[test]

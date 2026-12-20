@@ -958,7 +958,13 @@ fn land_of(
         } => {
             let s = f.symbols.get(*symbol)?;
             let rotation = normalize_degrees(-orient.cw) + 0.0;
-            if let Some((shape, size)) = Std::parse(&s.name, s.units).and_then(Std::pad_shape) {
+            if let Some((mut shape, size)) = Std::parse(&s.name, s.units).and_then(Std::pad_shape) {
+                if orient.mirror
+                    && let PadShape::Chamfered { corners, .. } = &mut shape
+                {
+                    corners.swap(0, 1);
+                    corners.swap(2, 3);
+                }
                 return Some(Land {
                     layer,
                     at: *at,
@@ -1356,6 +1362,44 @@ fn add_pads(
     }
 }
 
+/// Pad overrides share the pad's rotation. Convert each layer's lands into
+/// that frame, preserving coincident pieces as well as rotated outlines.
+fn layer_copper(lands: &[Land], position: Point, rotation: f64) -> PadCopper {
+    let offset = |l: &Land| (l.at - position).rotated(Point::ZERO, -rotation);
+    if let [l] = lands
+        && (matches!(l.shape, PadShape::Circle) || (l.rotation - rotation).abs() < 1e-9)
+    {
+        return PadCopper {
+            shape: l.shape.clone(),
+            size: l.size,
+            offset: offset(l),
+        };
+    }
+    let mut polygons = Vec::new();
+    let mut bounds = BBox::EMPTY;
+    for l in lands {
+        let local = PadCopper {
+            shape: l.shape.clone(),
+            size: l.size,
+            offset: Point::ZERO,
+        };
+        let shift = offset(l);
+        let place = |p: Point| p.rotated(Point::ZERO, l.rotation - rotation) + shift;
+        for mut polygon in local.polygons() {
+            for c in std::iter::once(&mut polygon.outline).chain(&mut polygon.holes) {
+                *c = c.mapped(place, false);
+            }
+            bounds.union(&polygon.outline.bbox());
+            polygons.push(polygon);
+        }
+    }
+    PadCopper {
+        shape: PadShape::Custom { polygons },
+        size: Size::new(bounds.width(), bounds.height()),
+        offset: Point::ZERO,
+    }
+}
+
 fn push_pad(
     board: &mut Board,
     component: usize,
@@ -1395,17 +1439,10 @@ fn push_pad(
             if !span.contains(layer) {
                 continue;
             }
-            match group.iter().find(|l| l.layer == layer) {
-                Some(l) if l.shape == shape && l.size == size => {}
-                Some(l) => overrides.push((
-                    layer,
-                    PadCopper {
-                        shape: l.shape.clone(),
-                        size: l.size,
-                        offset: Point::ZERO,
-                    },
-                )),
-                None if !group.is_empty() => overrides.push((
+            let start = group.partition_point(|l| l.layer < layer);
+            let end = group.partition_point(|l| l.layer <= layer);
+            match &group[start..end] {
+                [] if !group.is_empty() => overrides.push((
                     layer,
                     PadCopper {
                         shape: PadShape::Circle,
@@ -1413,7 +1450,13 @@ fn push_pad(
                         offset: Point::ZERO,
                     },
                 )),
-                None => {}
+                [] => {}
+                [l] if l.shape == shape
+                    && l.size == size
+                    && l.at == position
+                    && (matches!(shape, PadShape::Circle)
+                        || (l.rotation - rotation).abs() < 1e-9) => {}
+                lands => overrides.push((layer, layer_copper(lands, position, rotation))),
             }
         }
     }
@@ -1526,6 +1569,7 @@ fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, desi
     };
     let mut w = Warnings::default();
     let f = parse::features(&text, units, &mut w);
+    crate::report(design, "profile", &w.into_vec());
     for item in &f.items {
         if let Kind::Surface(polys) = &item.kind {
             for p in polys {
@@ -1541,10 +1585,10 @@ fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, desi
             "the step profile holds no outline".to_owned(),
         );
     } else {
-        for c in board.outlines.clone() {
+        for c in board.outlines.iter().chain(&board.cutouts) {
             board.graphics.push(Graphic {
                 layer: Layer::BoardOutline,
-                shape: Shape::Polygon(Polygon::simple(c)),
+                shape: Shape::Polygon(Polygon::simple(c.clone())),
                 stroke: Stroke::default(),
                 filled: false,
                 component: None,
@@ -1567,7 +1611,6 @@ fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, desi
 /// copper weight (`.copper_weight`, ounces), permittivity and loss tangent.
 fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &mut Board) {
     let mut entries = Vec::new();
-    let mut known = false;
     for l in layers.iter().filter(|l| l.board) {
         let material = match l.class {
             Class::Copper => StackMaterial::Copper,
@@ -1591,15 +1634,12 @@ fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &m
                 .filter(|v| v.is_finite() && *v > 0.0)
         };
         let thickness = match material {
-            StackMaterial::Copper => {
-                value(".copper_weight").map(|oz| (oz * COPPER_OZ).round() as Coord)
-            }
+            StackMaterial::Copper => value(".copper_weight")
+                .map(|oz| crate::warning::to_coord(oz * COPPER_OZ))
+                .filter(|&t| t > 0),
             StackMaterial::Silkscreen => None,
             _ => value(".layer_dielectric").map(|t| au.coord(t)),
         };
-        if thickness.is_some() && material != StackMaterial::Copper {
-            known = true;
-        }
         let thickness = thickness.unwrap_or(match material {
             StackMaterial::Copper => COPPER_OZ.round() as Coord,
             _ => 0,
@@ -1623,7 +1663,13 @@ fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &m
                 .flatten(),
         });
     }
-    if known {
+    // Mask thickness alone says nothing about the missing core. Do not let
+    // coatings or a partially specified dielectric stack collapse the board.
+    let mut dielectrics = entries
+        .iter()
+        .filter(|e| e.material == StackMaterial::Dielectric)
+        .peekable();
+    if dielectrics.peek().is_some() && dielectrics.all(|e| e.thickness > 0) {
         board.thickness = entries
             .iter()
             .filter(|e| e.material.structural() || e.material == StackMaterial::SolderMask)
@@ -1632,10 +1678,22 @@ fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &m
         board.stackup = entries;
         return;
     }
-    // No dielectric thickness: a drill tool table may say how thick the board is.
+    // Only full-depth tool tables describe the entire board. Ignore
+    // backdrills and explicit blind/buried pairs, in either direction.
+    let outer = |name: &str| {
+        layers
+            .iter()
+            .find(|l| l.key == name && l.class == Class::Copper)
+            .and_then(|l| l.layer)
+            .and_then(Layer::side)
+    };
     board.thickness = layers
         .iter()
-        .filter(|l| l.class == Class::Drill)
+        .filter(|l| l.board && l.class == Class::Drill && l.add_type != "BACKDRILL")
+        .filter(|l| match (l.start.as_deref(), l.end.as_deref()) {
+            (Some(a), Some(b)) => matches!((outer(a), outer(b)), (Some(a), Some(b)) if a != b),
+            _ => true,
+        })
         .find_map(|l| {
             let text = job.text(&format!("{sdir}/layers/{}/tools", l.key))?;
             let (top, _) = parse::structured(&text);
@@ -1643,7 +1701,9 @@ fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &m
                 .and_then(Units::parse)
                 .unwrap_or(units);
             let t: f64 = parse::get(&top, "THICKNESS")?.parse().ok()?;
-            (t.is_finite() && t > 0.0).then(|| u.size(t))
+            (t.is_finite() && t > 0.0)
+                .then(|| u.size(t))
+                .filter(|&t| t > 0)
         })
         .unwrap_or(ecad_model::layer::DEFAULT_BOARD_THICKNESS);
 }

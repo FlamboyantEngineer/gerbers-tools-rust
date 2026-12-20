@@ -930,7 +930,13 @@ pub struct Comp {
     pub id: Option<String>,
     /// Pins.
     pub pins: Vec<Toeprint>,
+    /// A `CMP` record that could not be read (no placement). It only holds its index, so
+    /// that later components keep the numbers `eda/data` refers to them by; it is not placed.
+    pub unreadable: bool,
 }
+
+/// Component attributes the reader uses that hold numbers, never `&n` string indices.
+const NOT_TEXT_ATTRIBUTES: &[&str] = &[".comp_height"];
 
 /// Reads a component file (`layers/comp_+_top/components`). Returns the components and the
 /// file's units.
@@ -963,6 +969,19 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
             Some("CMP") => {
                 let n = |i: usize| num(w.get(i));
                 let (Some(x), Some(y)) = (n(2), n(3)) else {
+                    out.push(Comp {
+                        package: None,
+                        at: Point::ZERO,
+                        rotation: 0.0,
+                        mirror: false,
+                        name: w.get(6).copied().unwrap_or("").to_owned(),
+                        part: String::new(),
+                        properties: Vec::new(),
+                        attributes: Vec::new(),
+                        id: attrs.id.clone(),
+                        pins: Vec::new(),
+                        unreadable: true,
+                    });
                     continue;
                 };
                 out.push(Comp {
@@ -980,6 +999,7 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
                         .collect(),
                     id: attrs.id.clone(),
                     pins: Vec::new(),
+                    unreadable: false,
                 });
             }
             Some("PRP") => {
@@ -1007,9 +1027,13 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
             _ => {}
         }
     }
-    // Text attribute values are `&n` indices.
+    // Text attribute values are `&n` indices; numeric and option attributes are written as
+    // numbers, which must not be taken for string indices.
     for c in &mut out {
-        for (_, v) in &mut c.attributes {
+        for (name, v) in &mut c.attributes {
+            if NOT_TEXT_ATTRIBUTES.contains(&name.as_str()) {
+                continue;
+            }
             if let Some(s) = v.as_deref().and_then(|s| s.parse::<usize>().ok())
                 && let Some(text) = strings.get(s)
             {

@@ -613,6 +613,8 @@ pub(crate) fn read(
         .collect();
     // (bottom, index in its file) -> component id.
     let mut comp_ids: HashMap<(bool, usize), usize> = HashMap::new();
+    // The package and `TOP` records of each component, by component id.
+    let mut comp_pins: Vec<ComponentPins> = Vec::new();
     for l in mlayers
         .iter()
         .filter(|l| l.board && l.class == Class::Component)
@@ -623,6 +625,17 @@ pub(crate) fn read(
         };
         let (comps, units) = parse::components(&text, job_units);
         for (i, c) in comps.into_iter().enumerate() {
+            if c.unreadable {
+                // It keeps its number, so later components keep theirs; its pins have no part.
+                warnings.warn(
+                    "odb.components.record",
+                    format!(
+                        "component record {i} on {} has no readable position and is left out",
+                        l.name
+                    ),
+                );
+                continue;
+            }
             let id = board.components.len();
             comp_ids.insert((bottom, i), id);
             if c.mirror && !bottom {
@@ -631,7 +644,11 @@ pub(crate) fn read(
                     "mirrored component on the top component layer is placed unmirrored",
                 );
             }
-            add_component(&mut board, &eda, c, bottom, units);
+            comp_pins.push(ComponentPins {
+                package: c.package,
+                toeprints: c.pins.clone(),
+            });
+            add_component(&mut board, &eda, c, bottom, units, &mut warnings);
         }
     }
 
@@ -863,13 +880,15 @@ pub(crate) fn read(
     pins.sort_by_key(|(k, _)| *k);
     for ((c, p), (net, lands)) in pins {
         let holes = pin_holes.remove(&(c, p)).unwrap_or_default();
-        add_pads(&mut board, c, p, net, lands, holes, &eda);
+        let number = pin_number(c, p, &eda, &comp_pins);
+        add_pads(&mut board, c, &number, net, lands, holes);
     }
     // A pin whose drill has no copper (an unplated mounting hole).
     let mut rest: Vec<_> = pin_holes.into_iter().collect();
     rest.sort_by_key(|(k, _)| *k);
     for ((c, p), holes) in rest {
-        add_pads(&mut board, c, p, None, Vec::new(), holes, &eda);
+        let number = pin_number(c, p, &eda, &comp_pins);
+        add_pads(&mut board, c, &number, None, Vec::new(), holes);
     }
     // Vias.
     let mut vias: Vec<_> = via_holes.into_iter().collect();
@@ -1214,13 +1233,63 @@ fn emit(
     }
 }
 
+/// Farthest a `TOP` record may lie from its package pin mapped through a placement frame for
+/// the frame to fit (coordinates are written with a few decimals): 5 um.
+const FRAME_TOLERANCE: f64 = 5_000.0;
+
+/// Whether a bottom-side component's package is written as seen from the top. Writers differ:
+/// Valor-style jobs give the package as seen from below, placed at `at + Rccw(rot) * (-x, y)`
+/// with mirror flag `N`; others (KiCad) give the package as seen from the top, placed at
+/// `at + Rcw(rot) * p` with mirror flag `M`. The component's own `TOP` records decide; when
+/// both frames fit them (one pin, a symmetric part) or none can be checked, the mirror flag
+/// does. When neither fits, one warning, and the mirror flag decides.
+fn bottom_from_top_view(c: &Comp, eda: &Eda, warnings: &mut Warnings) -> bool {
+    let Some(package) = c.package.and_then(|i| eda.packages.get(i)) else {
+        return c.mirror;
+    };
+    let below = |p: Point| c.at + Point::new(-p.x, p.y).rotated(Point::ZERO, c.rotation);
+    let above = |p: Point| c.at + p.rotated(Point::ZERO, -c.rotation);
+    let (mut checked, mut below_fits, mut above_fits) = (false, true, true);
+    for t in &c.pins {
+        let Some(pin) = package.pins.get(t.pin) else {
+            continue;
+        };
+        checked = true;
+        below_fits &= below(pin.center).distance(t.at) <= FRAME_TOLERANCE;
+        above_fits &= above(pin.center).distance(t.at) <= FRAME_TOLERANCE;
+    }
+    match (checked, below_fits, above_fits) {
+        (true, true, false) => false,
+        (true, false, true) => true,
+        (true, false, false) => {
+            warnings.warn(
+                "odb.components.frame",
+                "bottom component whose pins fit its package neither as seen from below nor \
+                 from the top; placed by its mirror flag",
+            );
+            c.mirror
+        }
+        _ => c.mirror,
+    }
+}
+
 /// Adds a component and its package outline.
-fn add_component(board: &mut Board, eda: &Eda, c: Comp, bottom: bool, units: Units) {
+fn add_component(
+    board: &mut Board,
+    eda: &Eda,
+    c: Comp,
+    bottom: bool,
+    units: Units,
+    warnings: &mut Warnings,
+) {
     let package = c.package.and_then(|i| eda.packages.get(i));
     let side = if bottom { Side::Bottom } else { Side::Top };
-    // Top: board = at + Rcw(rot) * p. Bottom: board = at + Rccw(rot) * (-x, y), which is
-    // the model's bottom frame (x, -y) turned by rot + 180.
-    let rotation = normalize_degrees(if bottom {
+    let top_view = bottom && bottom_from_top_view(&c, eda, warnings);
+    // Top: board = at + Rcw(rot) * p. Bottom seen from below: board = at + Rccw(rot) * (-x, y),
+    // which is the model's bottom frame (x, -y) turned by rot + 180. Bottom seen from the top:
+    // board = at + Rcw(rot) * p, the model's bottom frame turned by -rot for the package
+    // point (x, -y).
+    let rotation = normalize_degrees(if bottom && !top_view {
         c.rotation + 180.0
     } else {
         -c.rotation
@@ -1267,9 +1336,11 @@ fn add_component(board: &mut Board, eda: &Eda, c: Comp, bottom: bool, units: Uni
     let id = board.components.len();
     if let Some(p) = package {
         for contour in &p.outline {
-            let shape = Shape::Polygon(Polygon::simple(
-                contour.mapped(|q| component.local_to_board(q), bottom),
-            ));
+            let shape = Shape::Polygon(Polygon::simple(if top_view {
+                contour.mapped(|q| component.local_to_board(Point::new(q.x, -q.y)), false)
+            } else {
+                contour.mapped(|q| component.local_to_board(q), bottom)
+            }));
             board.graphics.push(Graphic {
                 layer: Layer::Fabrication(side),
                 shape,
@@ -1300,23 +1371,42 @@ fn add_component(board: &mut Board, eda: &Eda, c: Comp, bottom: bool, units: Uni
     board.components.push(component);
 }
 
+/// What `eda/data` needs of a placed component to name its pins.
+struct ComponentPins {
+    /// Package index in `eda/data`.
+    package: Option<usize>,
+    /// The `TOP` records in file order: `SNT TOP` refers to them by this position.
+    toeprints: Vec<parse::Toeprint>,
+}
+
+/// The pad number of toeprint `toeprint` of a component. `SNT TOP` counts the component's
+/// `TOP` records, which need not follow the package's pin order: the record names its pin and
+/// gives its package pin index. Without the record, the package pin at that position.
+fn pin_number(component: usize, toeprint: usize, eda: &Eda, comp_pins: &[ComponentPins]) -> String {
+    let comp = comp_pins.get(component);
+    let package = comp
+        .and_then(|c| c.package)
+        .and_then(|i| eda.packages.get(i));
+    let package_pin = |i: usize| package.and_then(|p| p.pins.get(i)).map(|p| p.name.clone());
+    match comp.and_then(|c| c.toeprints.get(toeprint)) {
+        Some(t) if !t.name.is_empty() => Some(t.name.clone()),
+        Some(t) => package_pin(t.pin),
+        None => package_pin(toeprint),
+    }
+    .filter(|n| !n.is_empty())
+    .unwrap_or_else(|| toeprint.saturating_add(1).to_string())
+}
+
 /// The pads of one pin: lands at the same place on several layers make one pad, with the
 /// drill found at that place.
 fn add_pads(
     board: &mut Board,
     component: usize,
-    pin: usize,
+    number: &str,
     net: Option<NetId>,
     lands: Vec<Land>,
     holes: Vec<Drilled>,
-    eda: &Eda,
 ) {
-    let number = board
-        .components
-        .get(component)
-        .and_then(|c| eda.packages.iter().find(|p| p.name == c.footprint))
-        .and_then(|p| p.pins.get(pin))
-        .map_or_else(|| pin.saturating_add(1).to_string(), |p| p.name.clone());
     // Cluster the lands by position (1 um).
     let key = |p: Point| {
         (
@@ -1355,10 +1445,10 @@ fn add_pads(
             })
             .map(|(i, _)| i)
             .map(|i| holes.remove(i));
-        push_pad(board, component, &number, net, &group, hole.as_ref());
+        push_pad(board, component, number, net, &group, hole.as_ref());
     }
     for h in holes {
-        push_pad(board, component, &number, net, &[], Some(&h));
+        push_pad(board, component, number, net, &[], Some(&h));
     }
 }
 

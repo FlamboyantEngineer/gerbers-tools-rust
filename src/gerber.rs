@@ -59,15 +59,24 @@ pub struct Item {
     pub clear: bool,
     /// Net name from an `.N` object attribute. Items of one net share the string.
     pub net: Option<Rc<str>>,
+    /// The drawn centre line or arc of a filled body that an aperture other than a solid
+    /// circle swept, set on the first such body of a draw: the path the board profile is
+    /// built from.
+    pub path: Option<Shape>,
 }
 
 impl Item {
-    /// Copy the attributes without cloning a shape we are about to replace.
-    fn with_shape(&self, shape: Shape) -> Self {
+    /// Copy the attributes without cloning a shape we are about to replace; `map` gives the
+    /// new shape and the new drawn path from the old ones.
+    fn mapped(&self, map: impl Fn(&Shape) -> Shape) -> Self {
         Self {
-            shape,
+            shape: map(&self.shape),
+            width: self.width,
+            filled: self.filled,
+            region: self.region,
+            clear: self.clear,
             net: self.net.clone(),
-            ..*self
+            path: self.path.as_ref().map(map),
         }
     }
 }
@@ -650,7 +659,7 @@ impl Plotter {
                 );
                 for k in sr.start..end {
                     let it = &self.stack[sr.depth].1[k];
-                    let c = it.with_shape(it.shape.translated(d));
+                    let c = it.mapped(|s| s.translated(d));
                     if !self.push_item(c) {
                         break 'copies;
                     }
@@ -673,7 +682,7 @@ impl Plotter {
             );
             return false;
         }
-        let cost = shape_cost(&item.shape);
+        let cost = shape_cost(&item.shape).saturating_add(item.path.as_ref().map_or(0, shape_cost));
         if cost > self.segments_left {
             self.segments_left = 0;
             self.warnings.warn(
@@ -699,6 +708,7 @@ impl Plotter {
             region: false,
             clear: self.clear,
             net: self.net.clone(),
+            path: None,
         };
         self.push_item(item);
     }
@@ -993,11 +1003,18 @@ impl Plotter {
                     let mut pts: Vec<Point> =
                         corners(from).into_iter().chain(corners(to)).collect();
                     let hull = convex_hull(&mut pts);
-                    self.push(
-                        Shape::Polygon(Polygon::simple(Contour::from_points(&hull))),
-                        0,
-                        true,
-                    );
+                    self.push_item(Item {
+                        shape: Shape::Polygon(Polygon::simple(Contour::from_points(&hull))),
+                        width: 0,
+                        filled: true,
+                        region: false,
+                        clear: self.clear,
+                        net: self.net.clone(),
+                        path: Some(Shape::Line {
+                            start: from,
+                            end: to,
+                        }),
+                    });
                 }
                 _ => self.push(
                     Shape::Line {
@@ -1060,6 +1077,7 @@ impl Plotter {
         );
         let xy = |p: Point| [p.x as f64, p.y as f64];
         let mut subject: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+        let mut stroked = false;
         for (piece, _) in pieces.iter() {
             // Rings of the transformed piece at the origin: the outline counter-clockwise,
             // holes clockwise, so that each copy winds exactly once over its own area.
@@ -1073,10 +1091,13 @@ impl Plotter {
                         region: false,
                         clear: self.clear,
                         net: self.net.clone(),
+                        path: None,
                     };
                     if !self.push_item(item) {
                         return;
                     }
+                    // The stroke already carries the drawn path.
+                    stroked = true;
                 }
                 continue;
             }
@@ -1182,6 +1203,8 @@ impl Plotter {
                     .collect::<Vec<_>>(),
             )
         };
+        // The first body keeps the drawn path, unless a stroke of it was pushed already.
+        let mut path = (!stroked).then(|| drawn.clone());
         for shape in subject.simplify_shape(FillRule::NonZero) {
             let Some((outer, holes)) = shape.split_first() else {
                 continue;
@@ -1197,6 +1220,7 @@ impl Plotter {
                 region: false,
                 clear: self.clear,
                 net: self.net.clone(),
+                path: path.take(),
             }) {
                 break;
             }
@@ -1284,6 +1308,7 @@ impl Plotter {
                 region: true,
                 clear: self.clear,
                 net: self.net.clone(),
+                path: None,
             };
             if !self.push_item(item) {
                 break;
@@ -1309,7 +1334,7 @@ impl Plotter {
         if let Aperture::Block(b) = *ap {
             for k in 0..self.blocks[b].len() {
                 let source = &self.blocks[b][k];
-                let mut it = source.with_shape(self.place(&source.shape, at));
+                let mut it = source.mapped(|s| self.place(s, at));
                 if it.width > 0 {
                     it.width = to_coord(it.width as f64 * self.scale);
                 }
@@ -1339,6 +1364,7 @@ impl Plotter {
                 // Only dark pieces remain once exposure is resolved.
                 clear: self.clear ^ !dark,
                 net: self.net.clone(),
+                path: None,
             };
             if !self.push_item(item) {
                 break;
@@ -1834,9 +1860,9 @@ mod guard_tests {
         assert_eq!(
             got,
             vec![
-                0xd08b_f5d5_b840_596e,
-                0x663c_ce6a_d880_d3e6,
-                0x2df9_2cac_b255_c1b0
+                0x48a7_b43a_92d5_27ef,
+                0x14c0_3384_f823_9b91,
+                0xf72e_80da_c30e_c482
             ],
             "{got:#x?}"
         );

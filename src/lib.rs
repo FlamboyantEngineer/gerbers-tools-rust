@@ -300,7 +300,8 @@ fn read_layers<'a>(
     }
 
     let mut interner = NetInterner::new(&board);
-    // Dark regions of the layers the outline comes from: a profile may be written as a region.
+    // Dark regions of the layers the outline comes from (a profile may be written as a region),
+    // and the drawn paths of the bodies that non-circular apertures swept there.
     let mut regions: Vec<(Layer, Shape)> = Vec::new();
     let mut claimed: Vec<(Layer, &str)> = Vec::new();
     // Only infer KiCad abbreviations when every X2 copper name used for
@@ -359,9 +360,13 @@ fn read_layers<'a>(
             .and_then(|v| v.first())
             .is_some_and(|vendor| vendor.eq_ignore_ascii_case("KiCad"));
         for it in items {
-            if it.region && !it.clear && matches!(layer, Layer::BoardOutline | Layer::Mechanical(1))
-            {
-                regions.push((layer, it.shape.clone()));
+            if !it.clear && matches!(layer, Layer::BoardOutline | Layer::Mechanical(1)) {
+                if it.region {
+                    regions.push((layer, it.shape.clone()));
+                } else if let Some(path) = &it.path {
+                    // The centre path of a body that a non-circular aperture swept.
+                    regions.push((layer, path.clone()));
+                }
             }
             let net = it
                 .net
@@ -804,7 +809,8 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
 
 /// Assembles the board outline from the profile layer (or, when that has nothing to build it
 /// from, from mechanical layer 1). Profile drawings stay in `graphics` as well, as the KiCad
-/// reader keeps `Edge.Cuts`. Stroked, dark drawings and dark regions take part; flashes and
+/// reader keeps `Edge.Cuts`. Stroked, dark drawings, dark regions and the drawn paths of dark
+/// draws with a non-circular aperture (passed in `regions`) take part; flashes and
 /// zero-length draws do not. When the profile does not close, closed contours that cover most
 /// of the drawing are kept (the open strokes are notes or dimensions beside the board);
 /// otherwise the bounding box becomes the outline and the closed contours become cut-outs.
@@ -1475,6 +1481,46 @@ mod set_tests {
             X0Y0D03*M02*";
         let b = set(&[("f-Edge_Cuts.gbr", flash)]).board.unwrap();
         assert!(b.outlines.is_empty(), "{:?}", b.outlines);
+    }
+
+    /// G6-4: a profile drawn with a rectangular aperture is the outline, as with a round one.
+    #[test]
+    fn a_profile_drawn_with_a_square_aperture_is_the_outline() {
+        let square = "X0Y0D02*G01X10000000Y0D01*X10000000Y10000000D01*X0Y10000000D01*X0Y0D01*";
+        for aperture in ["R,0.1X0.1", "O,0.2X0.1", "P,0.2X6"] {
+            let gko = format!("%FSLAX46Y46*%%MOMM*%%ADD10{aperture}*%D10*{square}M02*");
+            let d = set(&[("board.GKO", &gko)]);
+            assert!(!codes(&d).contains(&"gerber.layers.open-outline"), "{d:?}");
+            let b = d.board.unwrap();
+            assert_eq!(b.outlines.len(), 1, "{aperture}: {:?}", b.outlines);
+            assert!(b.cutouts.is_empty(), "{:?}", b.cutouts);
+            let bb = b.outlines[0].bbox();
+            assert_eq!(
+                (bb.width(), bb.height()),
+                (10_000_000, 10_000_000),
+                "{aperture}"
+            );
+            // The swept body is still drawn.
+            assert!(b.graphics.iter().all(|g| g.filled), "{:?}", b.graphics);
+        }
+        // Straight sides and half-circle ends (a rectangle swept along an arc).
+        // It is the outline the same path gives with a round aperture.
+        let slot = |aperture: &str| {
+            format!(
+                "%FSLAX46Y46*%%MOMM*%%ADD10{aperture}*%D10*G75*X0Y0D02*G01X10000000Y0D01*\
+                 G03X10000000Y10000000I0J5000000D01*G01X0Y10000000D01*\
+                 G03X0Y0I0J-5000000D01*M02*"
+            )
+        };
+        let round = set(&[("board.GKO", &slot("C,0.1"))]).board.unwrap();
+        let d = set(&[("board.GKO", &slot("R,0.1X0.1"))]);
+        assert!(!codes(&d).contains(&"gerber.layers.open-outline"), "{d:?}");
+        let b = d.board.unwrap();
+        assert_eq!(b.outlines.len(), 1, "{:?}", b.outlines);
+        assert_eq!(b.outlines, round.outlines);
+        let bb = b.outlines[0].bbox();
+        assert!((bb.width() - 20_000_000).abs() < 5_000, "{bb:?}");
+        assert_eq!(bb.height(), 10_000_000);
     }
 
     /// G4-6: an empty profile file does not block the mechanical layer 1 outline.

@@ -322,6 +322,53 @@ fn altium_drills_and_legacy_extensions_join_the_board() {
     assert_eq!(docs.len(), 8);
 }
 
+/// G6-5: an `OrCAD` Layout set (copper, mask, silkscreen, paste and assembly files by
+/// extension, `.tap` drills) is one board, and each file gets its layer.
+#[test]
+fn orcad_layout_sets_are_one_board() {
+    let paths = names(&[
+        "out/board.TOP",
+        "out/board.BOT",
+        "out/board.SMT",
+        "out/board.SMB",
+        "out/board.SST",
+        "out/board.SPT",
+        "out/board.AST",
+        "out/board.tap",
+    ]);
+    let sets = group_files(&paths, |_| None);
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    let mut docs = sets[0].documents.clone();
+    docs.sort();
+    assert_eq!(docs, paths);
+    let plot = "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
+    let drill = "M48\nMETRIC\nT1C0.3\n%\nT1\nX0.0Y0.0\nM30\n";
+    let files: Vec<SourceFile<'_>> = paths
+        .iter()
+        .map(|name| SourceFile {
+            name,
+            text: if name.contains(".tap") { drill } else { plot },
+        })
+        .collect();
+    let board = read_group(&files).unwrap().board.unwrap();
+    for layer in [
+        Layer::TOP_COPPER,
+        Layer::BOTTOM_COPPER,
+        Layer::SolderMask(Side::Top),
+        Layer::SolderMask(Side::Bottom),
+        Layer::Silkscreen(Side::Top),
+        Layer::SolderPaste(Side::Top),
+        Layer::Fabrication(Side::Top),
+    ] {
+        assert!(
+            board.layers.iter().any(|l| l.layer == layer),
+            "{layer:?}: {:?}",
+            board.layers
+        );
+    }
+    assert_eq!(board.holes.len(), 1);
+}
+
 /// GB2 (round 3): KiCad's blind and buried drill files (`-front-in1`, `-in1-in2`,
 /// `-in2-back`) and their maps belong to the board of the job that lists only the Gerbers.
 #[test]

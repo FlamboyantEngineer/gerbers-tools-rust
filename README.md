@@ -28,7 +28,8 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
   `-front-in1` and `-in2-back` supply the pair when attributes are absent. Gerber X2 drill
   arcs and Excellon routed arcs both become chains of slots. When both files describe
   the same hole or slot on the same copper span, the Excellon entry takes precedence.
-- Layer identification from X2 `FileFunction`, then KiCad, Protel/Altium and Eagle file names.
+- Layer identification from X2 `FileFunction`, then KiCad, Protel/Altium, Eagle and OrCAD
+  Layout file names.
   Altium's descriptive `_Copper_Signal_*` files in `Gerber` can be grouped with matching
   drill and testpoint files in the sibling `NC Drill` and `Test Points` directories.
 - Gerber job files (`.gbrjob`) with ordered layer functions and companion drills.

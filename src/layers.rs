@@ -55,6 +55,14 @@ pub fn is_gerber_extension(extension: &str) -> bool {
             | "dim"
             | "top"
             | "bot"
+            | "smt"
+            | "smb"
+            | "sst"
+            | "ssb"
+            | "spt"
+            | "spb"
+            | "ast"
+            | "asb"
             | "cmp"
             | "sol"
             | "stc"
@@ -456,19 +464,23 @@ fn from_words(stem: &str) -> Option<Layer> {
     None
 }
 
-/// Protel / Altium extensions.
+/// Protel / Altium, Eagle and `OrCAD` Layout (`.smt`, `.sst`, `.spt`, `.ast` and their
+/// bottom `b` forms) extensions.
 fn from_extension(ext: &str) -> Option<Layer> {
     let layer = match ext {
         "gtl" | "cmp" | "top" => Layer::Copper(0),
         "gbl" | "sol" | "bot" => Layer::Copper(255),
         "gta" => Layer::Adhesive(Side::Top),
         "gba" => Layer::Adhesive(Side::Bottom),
-        "gto" | "plc" => Layer::Silkscreen(Side::Top),
-        "gbo" | "pls" => Layer::Silkscreen(Side::Bottom),
-        "gts" | "stc" => Layer::SolderMask(Side::Top),
-        "gbs" | "sts" => Layer::SolderMask(Side::Bottom),
-        "gtp" | "crc" => Layer::SolderPaste(Side::Top),
-        "gbp" | "crs" => Layer::SolderPaste(Side::Bottom),
+        "gto" | "plc" | "sst" => Layer::Silkscreen(Side::Top),
+        "gbo" | "pls" | "ssb" => Layer::Silkscreen(Side::Bottom),
+        "gts" | "stc" | "smt" => Layer::SolderMask(Side::Top),
+        "gbs" | "sts" | "smb" => Layer::SolderMask(Side::Bottom),
+        "gtp" | "crc" | "spt" => Layer::SolderPaste(Side::Top),
+        "gbp" | "crs" | "spb" => Layer::SolderPaste(Side::Bottom),
+        // OrCAD Layout: assembly drawing per side.
+        "ast" => Layer::Fabrication(Side::Top),
+        "asb" => Layer::Fabrication(Side::Bottom),
         "gko" | "gml" | "dim" | "gm" => Layer::BoardOutline,
         _ => {
             let numbered = |prefix: &str| {
@@ -567,6 +579,17 @@ mod tests {
             ("solderpaste_top.gbr", Layer::SolderPaste(Side::Top)),
             ("BoardOutline.gbr", Layer::BoardOutline),
             ("top.gto", Layer::Silkscreen(Side::Top)),
+            // OrCAD Layout.
+            ("board.TOP", Layer::TOP_COPPER),
+            ("board.BOT", Layer::BOTTOM_COPPER),
+            ("board.SMT", Layer::SolderMask(Side::Top)),
+            ("board.smb", Layer::SolderMask(Side::Bottom)),
+            ("board.SST", Layer::Silkscreen(Side::Top)),
+            ("board.SSB", Layer::Silkscreen(Side::Bottom)),
+            ("board.SPT", Layer::SolderPaste(Side::Top)),
+            ("board.SPB", Layer::SolderPaste(Side::Bottom)),
+            ("board.AST", Layer::Fabrication(Side::Top)),
+            ("board.ASB", Layer::Fabrication(Side::Bottom)),
         ] {
             assert_eq!(from_name(name), Some(layer), "{name}");
         }

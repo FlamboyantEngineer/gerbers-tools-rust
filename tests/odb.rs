@@ -565,6 +565,7 @@ fn edited(
 const EDA: &str = "steps/pcb/eda/data";
 const TOP_COMPONENTS: &str = "steps/pcb/layers/comp_+_top/components";
 const BOTTOM_COMPONENTS: &str = "steps/pcb/layers/comp_+_bot/components";
+const TOP_FEATURES: &str = "steps/pcb/layers/top/features";
 
 /// O6-1: `SNT TOP` counts a component's `TOP` records, which carry their own package pin index
 /// and pin name; they need not be in pin order.
@@ -582,6 +583,49 @@ fn toeprints_listed_out_of_pin_order_keep_their_pin_names() {
             .replace("SNT TOP T 0 @", "SNT TOP T 0 0")
     });
     check_demo(&read_tree(&files));
+}
+
+/// O6-2: a `;` inside a quoted value is part of the value, not the start of the attributes.
+#[test]
+fn prp_values_keep_semicolons() {
+    let files = edited(demo_files(), TOP_COMPONENTS, |t| {
+        t.replace("PRP Value '10 k'", "PRP Value 'RES; 10K; 1%'")
+    });
+    let b = read_tree(&files).board.unwrap();
+    assert_eq!(b.components[0].value, "RES; 10K; 1%");
+    // The attributes after the record still count.
+    assert_eq!(b.components[0].height, Some(1_200_000));
+}
+
+/// O6-4: the `FID` records of a feature group (`FGR`) belong to no net.
+#[test]
+fn feature_group_fids_do_not_join_the_last_net() {
+    let files = edited(demo_files(), TOP_FEATURES, |t| {
+        format!("{}\nL 1 9 3 9 0 P 0\n", t.trim_end())
+    });
+    let files = edited(files, EDA, |t| {
+        t.replace(
+            "NET $NONE$",
+            "FGR TEXT\nPRP string 'ABC'\nFID C 0 9\nNET $NONE$",
+        )
+    });
+    let b = read_tree(&files).board.unwrap();
+    // Drawn after the demo's negative pad, the line is a graphic (O6-3); either way it has
+    // no net and no component.
+    let at = |s: &Shape| matches!(s, Shape::Line { start, .. } if *start == mm(1.0, 9.0));
+    let found: Vec<_> = b
+        .tracks
+        .iter()
+        .filter(|t| at(&t.shape))
+        .map(|t| (t.net, t.component))
+        .chain(
+            b.graphics
+                .iter()
+                .filter(|g| at(&g.shape))
+                .map(|g| (g.net, g.component)),
+        )
+        .collect();
+    assert_eq!(found, [(None, None)]);
 }
 
 /// The demo job with one more bottom component `D9` at (30, 5), as a writer that gives the

@@ -239,21 +239,21 @@ pub(crate) fn assign<'a>(
     for nets in nets_of.values() {
         if nets.len() > 1 {
             short_count += 1;
-            if shorts.len() < 5 {
-                let mut names: Vec<&str> =
-                    nets.iter().map(|n| board.nets[*n].name.as_str()).collect();
-                names.sort_unstable();
-                let more = names.len().saturating_sub(4);
-                let mut text = names[..names.len().min(4)].join(" + ");
-                if more > 0 {
-                    text.push_str(" + ");
-                    text.push_str(&more.to_string());
-                    text.push_str(" more");
-                }
-                shorts.push(text);
+            let mut names: Vec<&str> = nets.iter().map(|n| board.nets[*n].name.as_str()).collect();
+            names.sort_unstable();
+            let more = names.len().saturating_sub(4);
+            let mut text = names[..names.len().min(4)].join(" + ");
+            if more > 0 {
+                text.push_str(" + ");
+                text.push_str(&more.to_string());
+                text.push_str(" more");
             }
+            shorts.push(text);
         }
     }
+    // The islands come in hash order: name the same five on every read.
+    shorts.sort_unstable();
+    shorts.truncate(5);
     for parts in coverage.chunk_by(|a, b| a.0 == b.0) {
         let g = &mut board.graphics[parts[0].0];
         if g.net.is_some() {

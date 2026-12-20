@@ -1024,3 +1024,53 @@ X2000000Y500000D02*Y3500000D01*M02*";
         Some("VCC")
     );
 }
+
+/// O6-10: the short message names the same islands, in the same order, on every read.
+#[test]
+fn the_short_message_is_the_same_on_every_read() {
+    use std::fmt::Write as _;
+    let mut top = String::from("%FSLAX46Y46*%%MOMM*%%ADD10C,1*%D10*");
+    let mut ipc = String::from("P  UNITS CUST 1\n");
+    for k in 1..=6 {
+        let x = 3 * k;
+        write!(top, "X{x}000000Y1000000D03*").unwrap();
+        for side in ['A', 'B'] {
+            let net = format!("N{k}{side}");
+            writeln!(
+                ipc,
+                "327{net:<17}U{k}    -1          A01X+{:06}Y+001000",
+                x * 1000
+            )
+            .unwrap();
+        }
+    }
+    top.push_str("M02*");
+    ipc.push_str("999\n");
+    let message = || {
+        let d = read_set(&[
+            SourceFile {
+                name: "test.gtl",
+                text: &top,
+            },
+            SourceFile {
+                name: "test.ipc",
+                text: &ipc,
+            },
+        ]);
+        d.diagnostics
+            .iter()
+            .find(|d| d.code == "gerber.netlist.short")
+            .unwrap_or_else(|| panic!("{:?}", d.diagnostics))
+            .message
+            .clone()
+    };
+    let first = message();
+    assert!(first.contains("6 copper island(s)"), "{first}");
+    assert!(
+        first.ends_with("N1A + N1B; N2A + N2B; N3A + N3B; N4A + N4B; N5A + N5B"),
+        "{first}"
+    );
+    for _ in 0..8 {
+        assert_eq!(message(), first);
+    }
+}

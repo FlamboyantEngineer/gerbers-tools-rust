@@ -13,6 +13,14 @@ i_overlay = { version = "9.3.0", default-features = false }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 serde_json = "1"
 
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.test]
+debug = 0
+incremental = false
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

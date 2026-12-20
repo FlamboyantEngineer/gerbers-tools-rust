@@ -194,6 +194,12 @@ fn read_limited(bytes: &[u8], max_items: usize) -> Image {
     };
     p.run(warning::strip_bom(bytes));
     p.finish_step_repeat();
+    if p.region.is_some() {
+        p.warnings.warn(
+            "gerber.gerber.unclosed-region",
+            "region without a closing G37 dropped at the end of the file",
+        );
+    }
     if p.stack.len() > 1 {
         p.warnings.warn(
             "gerber.gerber.unclosed-block",
@@ -393,7 +399,9 @@ impl Plotter {
                 }
                 if let Some((Some(d), items)) = self.stack.pop() {
                     self.blocks.push(items);
-                    self.define(d, Aperture::Block(self.blocks.len() - 1));
+                    self.forget_aperture(d);
+                    self.apertures
+                        .insert(d, Aperture::Block(self.blocks.len() - 1));
                 }
             }
         } else if let Some(d) = rest.strip_prefix('D').and_then(|d| d.parse().ok()) {
@@ -416,9 +424,18 @@ impl Plotter {
         let Ok(d) = rest[..digits].parse::<i32>() else {
             return;
         };
+        // A bad replacement must not leave the previous pad or its cached
+        // sweep active. Items emitted before this point own their geometry.
+        self.forget_aperture(d);
         let def = &rest[digits..];
         let (name, params) = def.split_once(',').unwrap_or((def, ""));
-        let vals: Vec<f64> = params.split(['X', 'x']).filter_map(finite).collect();
+        let Some(vals) = aperture_modifiers(name, params) else {
+            self.warnings.warn(
+                "gerber.gerber.aperture-parameter",
+                format!("missing or invalid numeric modifier in D{d}; aperture left undefined"),
+            );
+            return;
+        };
         let nm = |i: usize| vals.get(i).map(|v| to_coord(v * self.to_nm));
         let ap = match name {
             "C" => Aperture::Circle {
@@ -458,13 +475,13 @@ impl Plotter {
                 Aperture::Macro(pieces)
             }
         };
-        self.define(d, ap);
+        self.apertures.insert(d, ap);
     }
 
-    fn define(&mut self, d: i32, ap: Aperture) {
+    fn forget_aperture(&mut self, d: i32) {
+        self.apertures.remove(&d);
         self.flashes.remove(&d);
         self.swept.remove(&d);
-        self.apertures.insert(d, ap);
     }
 
     fn step_repeat(&mut self, rest: &str) {
@@ -482,8 +499,8 @@ impl Plotter {
         };
         let x = num('X').unwrap_or(1.0) as u32;
         let y = num('Y').unwrap_or(1.0) as u32;
-        let di = to_coord(num('I').unwrap_or(0.0) * self.to_nm);
-        let dj = to_coord(num('J').unwrap_or(0.0) * self.to_nm);
+        let di = to_coord(num('I').unwrap_or(0.0) * self.to_nm * self.image_scale.0);
+        let dj = to_coord(num('J').unwrap_or(0.0) * self.to_nm * self.image_scale.1);
         let start = self.current().len();
         self.step_repeat = Some(StepRepeat {
             nx: x.max(1),
@@ -618,7 +635,12 @@ impl Plotter {
                     2 => self.interp = Interp::Cw,
                     3 => self.interp = Interp::Ccw,
                     36 => {
-                        self.region = Some(Vec::new());
+                        if self.region.replace(Vec::new()).is_some() {
+                            self.warnings.warn(
+                                "gerber.gerber.unclosed-region",
+                                "region without a closing G37 dropped before the next G36",
+                            );
+                        }
                         self.contour = None;
                     }
                     37 => self.end_region(),
@@ -648,16 +670,15 @@ impl Plotter {
                 clamp(self.pos.y + y.unwrap_or(0)),
             )
         } else {
-            Point::new(
-                x.map_or(self.pos.x, |x| clamp(x + self.image_offset.x)),
-                y.map_or(self.pos.y, |y| clamp(y + self.image_offset.y)),
-            )
+            Point::new(x.unwrap_or(self.pos.x), y.unwrap_or(self.pos.y))
         };
         let offset =
             (i.is_some() || j.is_some()).then(|| Point::new(i.unwrap_or(0), j.unwrap_or(0)));
         let d = match d {
             Some(op @ 1..=3) => {
-                self.last_op = op;
+                if op != 3 || self.region.is_none() {
+                    self.last_op = op;
+                }
                 Some(op)
             }
             None if x.is_some()
@@ -691,9 +712,16 @@ impl Plotter {
                 }
                 self.pos = target;
             }
+            Some(3) if self.region.is_some() => {
+                // Never add a pad or move the pending contour's endpoint.
+                self.warnings.warn(
+                    "gerber.gerber.region-flash",
+                    "flash inside a region ignored",
+                );
+            }
             Some(3) => {
                 self.pos = target;
-                self.flash(target);
+                self.flash(self.image_point(target));
             }
             Some(n) if n >= 10 => self.aperture = Some(n),
             _ => {}
@@ -714,11 +742,24 @@ impl Plotter {
         to_coord(nm)
     }
 
+    /// Keep modal positions in scaled file coordinates. Apply the image origin
+    /// once, when placing a top-level object. Block contents are aperture-local.
+    fn image_point(&self, p: Point) -> Point {
+        if self.stack.len() > 1 {
+            return p;
+        }
+        Point::new(
+            clamp(p.x + self.image_offset.x),
+            clamp(p.y + self.image_offset.y),
+        )
+    }
+
     /// A D01 draw to `to`. `offset` is the `(I, J)` of the block, `None` when it has neither:
     /// an arc mode block without them is drawn straight.
     fn interpolate(&mut self, to: Point, offset: Option<Point>) {
-        let from = self.pos;
+        let from = self.image_point(self.pos);
         self.pos = to;
+        let to = self.image_point(to);
         let arc = match (self.interp, offset) {
             (Interp::Linear, _) | (_, None) => None,
             // In single-quadrant mode an arc is at most 90 degrees: equal ends are a
@@ -871,10 +912,13 @@ impl Plotter {
             return Some(Rc::clone(p));
         }
         let pieces = match self.apertures.get(&d)? {
-            Aperture::Block(b) => self.blocks[*b]
-                .iter()
-                .filter_map(|it| item_piece(it).map(|p| (p, !it.clear)))
-                .collect(),
+            Aperture::Block(b) => {
+                let mut pieces = Vec::with_capacity(self.blocks[*b].len());
+                for it in &self.blocks[*b] {
+                    append_item_pieces(it, &mut pieces);
+                }
+                pieces
+            }
             ap => ap.pieces(),
         };
         let pieces: Rc<[Exposed]> = aperture::resolve_exposure(pieces).into();
@@ -1097,6 +1141,10 @@ impl Plotter {
 
     fn end_region(&mut self) {
         let Some(mut contours) = self.region.take() else {
+            self.warnings.warn(
+                "gerber.gerber.unmatched-region-end",
+                "G37 without a matching G36 ignored",
+            );
             return;
         };
         if let Some(c) = self.contour.take()
@@ -1241,12 +1289,11 @@ fn piece_shape(piece: &Piece) -> Shape {
     }
 }
 
-/// The area an object of an aperture block covers, as a piece: flashes and regions as they
-/// are, a stroked line as a stadium, a stroked arc as a band with round ends. Objects that
-/// cover nothing (paths that are not stroked) give `None`.
-fn item_piece(it: &Item) -> Option<Piece> {
+/// Append the filled areas of one block object in exposure order. A stroked
+/// line becomes a stadium and a stroked arc a band with round ends.
+fn append_item_pieces(it: &Item, pieces: &mut Vec<Exposed>) {
     let h = it.width / 2;
-    match &it.shape {
+    let piece = match &it.shape {
         Shape::Circle { center, radius } if it.filled => Some(Piece::Circle {
             center: *center,
             radius: *radius,
@@ -1291,6 +1338,26 @@ fn item_piece(it: &Item) -> Option<Piece> {
         &Shape::Arc {
             center,
             radius,
+            sweep,
+            ..
+        } if sweep.abs() >= 360.0 => {
+            // A closed stroke has no caps. Keep the hole separate, otherwise
+            // the chord joining the two loops can contribute to the sweep.
+            if radius <= h {
+                Some(Piece::Circle {
+                    center,
+                    radius: radius + h,
+                })
+            } else {
+                Some(Piece::Outline {
+                    outline: Contour::circle(center, radius + h),
+                    holes: vec![Contour::circle(center, radius - h)],
+                })
+            }
+        }
+        &Shape::Arc {
+            center,
+            radius,
             start_angle,
             sweep,
         } => {
@@ -1302,6 +1369,47 @@ fn item_piece(it: &Item) -> Option<Piece> {
                 )
             };
             let end_angle = start_angle + sweep;
+            let start = at(radius, start_angle);
+            let end = at(radius, end_angle);
+            if radius <= h || (sweep.abs() > 180.0 && start.distance(end) <= 2.0 * h as f64) {
+                // Negative inner radii and overlapping end caps would create
+                // a self-intersecting outline. Use a sector and two discs of
+                // the same polarity so either a dark or a clear arc composes.
+                for center in [start, end] {
+                    pieces.push((Piece::Circle { center, radius: h }, !it.clear));
+                }
+                let inner = (radius - h).max(0);
+                let outer_start = at(radius + h, start_angle);
+                let mut segments = vec![
+                    PathSegment::Arc {
+                        center,
+                        to: at(radius + h, end_angle),
+                        sweep,
+                    },
+                    PathSegment::Line {
+                        to: at(inner, end_angle),
+                    },
+                ];
+                if inner > 0 {
+                    segments.push(PathSegment::Arc {
+                        center,
+                        to: at(inner, start_angle),
+                        sweep: -sweep,
+                    });
+                }
+                segments.push(PathSegment::Line { to: outer_start });
+                pieces.push((
+                    Piece::Outline {
+                        outline: Contour {
+                            start: outer_start,
+                            segments,
+                        },
+                        holes: Vec::new(),
+                    },
+                    !it.clear,
+                ));
+                return;
+            }
             let cap = 180.0_f64.copysign(sweep);
             let outline = Contour {
                 start: at(radius + h, start_angle),
@@ -1312,7 +1420,7 @@ fn item_piece(it: &Item) -> Option<Piece> {
                         sweep,
                     },
                     PathSegment::Arc {
-                        center: at(radius, end_angle),
+                        center: end,
                         to: at(radius - h, end_angle),
                         sweep: cap,
                     },
@@ -1322,7 +1430,7 @@ fn item_piece(it: &Item) -> Option<Piece> {
                         sweep: -sweep,
                     },
                     PathSegment::Arc {
-                        center: at(radius, start_angle),
+                        center: start,
                         to: at(radius + h, start_angle),
                         sweep: cap,
                     },
@@ -1334,6 +1442,9 @@ fn item_piece(it: &Item) -> Option<Piece> {
             })
         }
         _ => None,
+    };
+    if let Some(piece) = piece {
+        pieces.push((piece, !it.clear));
     }
 }
 
@@ -1348,6 +1459,31 @@ fn ab(rest: &str) -> (Option<f64>, Option<f64>) {
         finite(&s)
     };
     (value('A'), value('B'))
+}
+
+/// Standard templates require a diameter, two dimensions or a diameter
+/// and a vertex count. Internal optional slots (polygon rotation or macro
+/// variables) default to zero. Trailing empty slots are absent: a single
+/// hole diameter followed by an X still describes a round hole.
+fn aperture_modifiers(name: &str, params: &str) -> Option<Vec<f64>> {
+    let required = match name {
+        "C" => 1,
+        "R" | "O" | "P" => 2,
+        _ => 0,
+    };
+    let params = params.trim_end_matches(|c: char| matches!(c, 'X' | 'x') || c.is_whitespace());
+    let mut values = Vec::new();
+    if !params.is_empty() {
+        for (i, param) in params.split(['X', 'x']).enumerate() {
+            let value = if i >= required && param.trim().is_empty() {
+                0.0
+            } else {
+                finite(param)?
+            };
+            values.push(value);
+        }
+    }
+    (values.len() >= required).then_some(values)
 }
 
 /// Parses a finite number.
@@ -1938,6 +2074,159 @@ mod behaviour_tests {
         assert!(sweep.abs() < 100.0, "{sweep}");
     }
 
+    #[test]
+    fn aperture_modifiers_do_not_shift_across_missing_or_bad_fields() {
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%ADD10R,2XbadX1*%%ADD11P,4X6XX1*%\
+             D10*X0Y0D03*D11*X50000Y0D03*M02*",
+        );
+        assert!(
+            img.warnings
+                .iter()
+                .any(|w| w.code == "gerber.gerber.aperture-parameter")
+        );
+        assert_eq!(img.items.len(), 1);
+        assert!(!covered(&img, Point::from_mm(5.0, 0.0)));
+        assert!(covered(&img, Point::from_mm(6.0, 0.0)));
+    }
+
+    #[test]
+    fn trailing_empty_modifiers_leave_round_holes_and_optional_slots_intact() {
+        for template in ["C,4X1X", "R,4X3X1XX", "O,4X3X1x", "P,4X6XX1X"] {
+            let img = read(&format!(
+                "%FSLAX24Y24*%%MOMM*%%ADD10{template}*%D10*X0Y0D03*M02*"
+            ));
+            assert!(img.warnings.is_empty(), "{template}: {:?}", img.warnings);
+            assert_eq!(img.items.len(), 1, "{template}");
+            assert!(!covered(&img, Point::ZERO), "{template}");
+            assert!(covered(&img, Point::from_mm(1., 0.)), "{template}");
+        }
+        let img =
+            read("%FSLAX24Y24*%%MOMM*%%AMDISC*1,1,$3,$1,$2*%%ADD10DISC,1XX2X*%D10*X0Y0D03*M02*");
+        assert!(img.warnings.is_empty(), "{:?}", img.warnings);
+        assert_eq!(img.items[0].shape.bbox().center(), Point::from_mm(1., 0.));
+        assert_eq!(img.items[0].shape.bbox().width(), 2_000_000);
+    }
+
+    #[test]
+    fn invalid_redefinition_drops_both_caches_but_keeps_previous_artwork() {
+        for bad in [
+            "R,2XbadX1",
+            "R,2XX1",
+            "O,3X",
+            "C,X1",
+            "C",
+            "P,3XX45",
+            "UNKNOWN",
+        ] {
+            let img = read(&format!(
+                "%FSLAX24Y24*%%MOMM*%%ADD10O,2X1*%D10*X0Y0D03*X20000Y0D01*\
+                 %ADD10{bad}*%X60000Y0D03*X80000Y0D01*\
+                 %ADD10O,4X1*%X120000Y0D03*X140000Y0D01*M02*"
+            ));
+            assert!(
+                img.warnings
+                    .iter()
+                    .any(|w| w.code == "gerber.gerber.undefined-aperture"),
+                "{bad}"
+            );
+            assert_eq!(img.items.len(), 4, "{bad}");
+            for (x, expected) in [
+                (-0.8, true),
+                (2.8, true),
+                (6., false),
+                (7.5, false),
+                (10.25, true),
+                (15.75, true),
+            ] {
+                assert_eq!(
+                    covered(&img, Point::from_mm(x, 0.)),
+                    expected,
+                    "{bad} at {x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_regions_warn_and_do_not_flash_or_move_the_pending_path() {
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*G37*G36*G36*\
+             X0Y0D02*X10000Y0D01*X90000Y90000D03*X10000Y10000*X0Y0D01*G37*\
+             G36*X0Y0D02*X10000Y0D01*M02*",
+        );
+        assert_eq!(img.items.len(), 1);
+        assert!(img.items[0].region);
+        assert!(covered(&img, Point::from_mm(0.75, 0.25)));
+        assert!(!covered(&img, Point::from_mm(9.0, 9.0)));
+        for code in [
+            "gerber.gerber.unmatched-region-end",
+            "gerber.gerber.unclosed-region",
+            "gerber.gerber.region-flash",
+        ] {
+            assert!(img.warnings.iter().any(|w| w.code == code), "{code}");
+        }
+    }
+
+    #[test]
+    fn image_offset_applies_once_to_omitted_axes_and_incremental_draws() {
+        let img =
+            read("%FSLAX24Y24*%%MOMM*%%OFA1B2*%%ADD10C,0.1*%D10*X30000D03*G91*Y40000D03*M02*");
+        for (item, y) in img.items.iter().zip([2.0, 6.0]) {
+            let Shape::Circle { center, .. } = item.shape else {
+                panic!()
+            };
+            assert_eq!(center, Point::from_mm(4.0, y));
+        }
+        assert_eq!(img.items.len(), 2);
+        let img = read(
+            "%FSLIX24Y24*%%MOMM*%%OFA1B2*%%ADD10C,0.1*%D10*X10000Y0D01*\
+             G75*G03X-10000Y10000I-10000J0D01*M02*",
+        );
+        let Shape::Line { start, end } = img.items[0].shape else {
+            panic!()
+        };
+        assert_eq!(start, Point::from_mm(1.0, 2.0));
+        assert_eq!(end, Point::from_mm(2.0, 2.0));
+        let Shape::Arc {
+            center,
+            radius,
+            sweep,
+            ..
+        } = img.items[1].shape
+        else {
+            panic!()
+        };
+        assert_eq!(center, start);
+        assert_eq!(radius, 1_000_000);
+        assert!((sweep - 90.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scaled_repeated_blocks_keep_their_local_origin() {
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%OFA1B2*%%SFA2B0.5*%%ADD10C,0.1*%\
+             %ABD20*%D10*X10000Y20000D03*%AB*%D20*%SRX2Y2I4J6*%X30000Y40000D03*%SR*%M02*",
+        );
+        let centers: Vec<_> = img
+            .items
+            .iter()
+            .map(|item| match item.shape {
+                Shape::Circle { center, .. } => center,
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(
+            centers,
+            [
+                Point::from_mm(9.0, 5.0),
+                Point::from_mm(9.0, 8.0),
+                Point::from_mm(17.0, 5.0),
+                Point::from_mm(17.0, 8.0),
+            ]
+        );
+    }
+
     /// GB18: `%SF%` and `%OF%` move coordinates; other image transforms are reported.
     #[test]
     fn deprecated_image_transforms() {
@@ -2040,6 +2329,44 @@ mod behaviour_tests {
         assert_eq!(img.warnings[0].code, "gerber.gerber.zero-size-draw");
         assert_eq!(img.warnings[0].count, 4);
         assert_eq!(img.warnings[0].severity, ecad_model::Severity::Info);
+    }
+
+    #[test]
+    fn swept_block_full_turn_is_an_annulus_or_disc_without_caps() {
+        for op in ["G02", "G03"] {
+            let draw = |diameter| {
+                read(&format!(
+                    "%FSLAX24Y24*%%MOMM*%%ADD10C,{diameter}*%%ABD20*%D10*\
+                 X10000Y0D02*G75*{op}I-10000J0D01*%AB*%D20*G01*X0Y0D02*X1000Y0D01*M02*"
+                ))
+            };
+            let ring = draw(0.4);
+            assert!(!covered(&ring, Point::ZERO));
+            for (x, y) in [(1.0, 0.0), (0.0, 1.0), (1.25, 0.0), (-1.0, 0.0)] {
+                assert!(covered(&ring, Point::from_mm(x, y)));
+            }
+            assert!(!covered(&ring, Point::from_mm(1.35, 0.0)));
+            let disc = draw(3.0);
+            assert_eq!(disc.items.len(), 1);
+            assert!(matches!(disc.items[0].shape, Shape::Line { .. }));
+            assert_eq!(disc.items[0].width, 5_000_000);
+            assert!(covered(&disc, Point::ZERO));
+            assert!(covered(&disc, Point::from_mm(2.55, 0.0)));
+            assert!(!covered(&disc, Point::from_mm(2.65, 0.0)));
+        }
+    }
+
+    #[test]
+    fn swept_block_wide_arc_covers_center_sector_and_both_round_ends() {
+        let img = read(
+            "%FSLAX24Y24*%%MOMM*%%ADD10C,4*%%ABD20*%D10*X10000Y0D02*\
+             G75*G03X0Y10000I-10000J0D01*%AB*%D20*G01*X0Y0D02*X1000Y0D01*M02*",
+        );
+        for (x, y) in [(0.0, 0.0), (1.0, -1.8), (-1.8, 1.0), (2.05, 2.05)] {
+            assert!(covered(&img, Point::from_mm(x, y)));
+        }
+        assert!(!covered(&img, Point::from_mm(-1.0, -1.0)));
+        assert!(!covered(&img, Point::from_mm(2.3, 2.3)));
     }
 
     /// GB19 (R16): a draw with a macro or block aperture shows the area the aperture sweeps,

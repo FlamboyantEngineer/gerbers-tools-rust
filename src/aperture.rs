@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use ecad_model::geometry::{Contour, Coord, PathSegment, Point};
+use ecad_model::geometry::{Contour, Coord, PathSegment, Point, signed_area};
 
 use crate::warning::{point, to_coord};
 
@@ -485,15 +485,14 @@ fn resolve(pieces: Vec<Exposed>, merge: bool) -> Vec<Exposed> {
     // Arcs are flattened to 1 um. Outlines wind counter-clockwise and holes clockwise, so
     // that under the non-zero rule each piece covers exactly its own area.
     let ring = |c: &Contour, outer: bool| {
-        let mut points: Vec<[f64; 2]> = c
-            .flatten(1_000.0)
-            .into_iter()
-            .map(|p| [p.x as f64, p.y as f64])
-            .collect();
-        if (c.signed_area() > 0.0) != outer {
+        let mut points = c.flatten(1_000.0);
+        if (signed_area(&points) > 0.0) != outer {
             points.reverse();
         }
         points
+            .into_iter()
+            .map(|p| [p.x as f64, p.y as f64])
+            .collect::<Vec<_>>()
     };
     let shape = |piece: &Piece| -> Vec<Vec<[f64; 2]>> {
         match piece {

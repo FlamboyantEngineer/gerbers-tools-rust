@@ -597,6 +597,42 @@ fn prp_values_keep_semicolons() {
     assert_eq!(b.components[0].height, Some(1_200_000));
 }
 
+/// O6-3: a negative feature erases only what the file draws before it, so copper drawn after
+/// it stays an ordered graphic that the consumer draws after the clearance.
+#[test]
+fn a_trace_drawn_after_a_negative_clearance_is_not_erased() {
+    let files = edited(demo_files(), TOP_FEATURES, |t| {
+        format!("{}\nL 9 2 11 2 0 P 0\n", t.trim_end())
+    });
+    let files = edited(files, EDA, |t| {
+        t.replace("FID C 0 2\n", "FID C 0 2\nFID C 0 9\n")
+    });
+    let d = read_tree(&files);
+    let b = d.board.as_ref().unwrap();
+    let sig = b.net_by_name("SIG").unwrap();
+    let late = |s: &Shape| matches!(s, Shape::Line { start, end } if *start == mm(9.0, 2.0) && *end == mm(11.0, 2.0));
+    assert!(!b.tracks.iter().any(|t| late(&t.shape)), "{:?}", b.tracks);
+    assert_eq!(b.tracks.len(), 2);
+    let on_top: Vec<_> = b
+        .graphics
+        .iter()
+        .filter(|g| g.layer == Layer::TOP_COPPER)
+        .collect();
+    let clear = on_top.iter().position(|g| g.clear).unwrap();
+    let trace = on_top.iter().position(|g| late(&g.shape)).unwrap();
+    assert!(trace > clear, "{on_top:?}");
+    assert_eq!(on_top[trace].net, Some(sig));
+    assert!(!on_top[trace].clear);
+    assert_eq!(on_top[trace].stroke.width, 250_000);
+    let notes: Vec<_> = d
+        .diagnostics
+        .iter()
+        .filter(|x| x.code == "odb.layer.negative-order")
+        .collect();
+    assert_eq!(notes.len(), 1, "{:?}", d.diagnostics);
+    assert_eq!(notes[0].severity, ecad_model::Severity::Info);
+}
+
 /// O6-4: the `FID` records of a feature group (`FGR`) belong to no net.
 #[test]
 fn feature_group_fids_do_not_join_the_last_net() {

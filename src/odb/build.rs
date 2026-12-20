@@ -776,6 +776,7 @@ pub(crate) fn read(
     // Every drawing layer.
     let mut pin_lands: HashMap<(usize, usize), (Option<NetId>, Vec<Land>)> = HashMap::new();
     let mut via_lands: HashMap<usize, (Option<NetId>, Vec<Land>)> = HashMap::new();
+    let mut late_copper: Vec<String> = Vec::new();
     for l in &mlayers {
         let Some(layer) = l.layer else {
             continue;
@@ -788,6 +789,15 @@ pub(crate) fn read(
         };
         let copper = l.class == Class::Copper && !l.negative;
         let layer_tags = tags.get(l.key.as_str());
+        // A negative feature erases only what comes before it in the file. Tracks and zones
+        // are drawn before every graphic, so copper after the first negative feature stays an
+        // ordered graphic (with its net) to be drawn after the clearance.
+        let first_negative = if copper {
+            f.items.iter().position(|it| it.negative)
+        } else {
+            None
+        };
+        let mut late_on_layer = 0usize;
         for (i, item) in f.items.iter().enumerate() {
             let tag = if copper {
                 layer_tags.and_then(|t| t.get(&i)).copied()
@@ -795,6 +805,22 @@ pub(crate) fn read(
                 None
             };
             let net = tag.and_then(|t| t.net);
+            let late = first_negative.is_some_and(|k| i > k);
+            if late && !item.negative {
+                // What would have been a track or a zone.
+                let round = |symbol: usize| {
+                    matches!(
+                        Symbols::std(f, symbol).and_then(Std::line_width),
+                        Some((_, false))
+                    )
+                };
+                let pin = matches!(tag.map(|t| t.role), Some(Role::Pin(..)));
+                late_on_layer += usize::from(match &item.kind {
+                    Kind::Line { symbol, .. } | Kind::Arc { symbol, .. } => round(*symbol),
+                    Kind::Surface(_) => net.is_some() && !pin,
+                    _ => false,
+                });
+            }
             if copper && !item.negative {
                 match (tag.map(|t| t.role), &item.kind) {
                     (Some(Role::Pin(c, p)), Kind::Pad { .. } | Kind::Surface(_)) => {
@@ -814,7 +840,7 @@ pub(crate) fn read(
                             continue;
                         }
                     }
-                    (_, Kind::Line { start, end, symbol }) => {
+                    (_, Kind::Line { start, end, symbol }) if !late => {
                         if let Some((w, false)) = Symbols::std(f, *symbol).and_then(Std::line_width)
                         {
                             board.tracks.push(Track {
@@ -839,7 +865,7 @@ pub(crate) fn read(
                             symbol,
                             cw,
                         },
-                    ) => {
+                    ) if !late => {
                         if let Some((w, false)) = Symbols::std(f, *symbol).and_then(Std::line_width)
                         {
                             board.tracks.push(Track {
@@ -852,7 +878,7 @@ pub(crate) fn read(
                             continue;
                         }
                     }
-                    (_, Kind::Surface(polys)) if net.is_some() => {
+                    (_, Kind::Surface(polys)) if net.is_some() && !late => {
                         for p in polys {
                             board.zones.push(Zone {
                                 layer,
@@ -873,6 +899,19 @@ pub(crate) fn read(
             }
             emit(&mut board, &mut symbols, &mut warnings, f, item, layer, net);
         }
+        if late_on_layer > 0 {
+            late_copper.push(format!("{} ({late_on_layer})", l.name));
+        }
+    }
+    if !late_copper.is_empty() {
+        design.diagnostics.push(Diagnostic::info(
+            "odb.layer.negative-order",
+            format!(
+                "copper drawn after a negative feature stays in file order as graphics, not \
+                 tracks or zones, so the clearance does not erase it: {}",
+                late_copper.join(", ")
+            ),
+        ));
     }
 
     // Pins become pads.

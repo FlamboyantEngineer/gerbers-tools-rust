@@ -58,6 +58,11 @@ pub fn read_named(name: &str, bytes: &[u8], job_function: Option<&str>) -> Drill
     read_with_format(name, bytes, job_function, None).0
 }
 
+/// A drill file as [`read_with_format`] gives it: the file, the number format that was
+/// assumed or forced, and whether its layer pair comes from its name only (which a set must
+/// confirm, since a date or a revision can look like one).
+pub(crate) type ReadDrill = (DrillFile, Option<Format>, bool);
+
 /// The number format of integer coordinates in a drill file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Format {
@@ -97,7 +102,7 @@ pub(crate) fn read_with_format(
     bytes: &[u8],
     job_function: Option<&str>,
     forced: Option<Format>,
-) -> (DrillFile, Option<Format>) {
+) -> ReadDrill {
     let text = String::from_utf8_lossy(warning::strip_bom(bytes));
     let mut r = Reader::new(&text);
     r.forced = forced;
@@ -107,7 +112,8 @@ pub(crate) fn read_with_format(
         }
     }
     let assumed = r.assumed;
-    (r.finish(name, job_function), assumed)
+    let (file, pair_from_name) = r.finish(name, job_function);
+    (file, assumed, pair_from_name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -768,18 +774,20 @@ impl Reader {
         }
     }
 
-    fn finish(mut self, name: &str, job_function: Option<&str>) -> DrillFile {
+    /// The file, and whether its layer pair comes from its name.
+    fn finish(mut self, name: &str, job_function: Option<&str>) -> (DrillFile, bool) {
         let functions = [self.file_function.as_deref(), job_function];
         self.out.plated = functions
             .iter()
             .flatten()
             .find_map(|f| layers::plating_from_function(f))
             .or_else(|| layers::plating_from_name(name));
-        self.out.layers = functions
+        let from_function = functions
             .iter()
             .flatten()
-            .find_map(|f| layers::layer_pair_from_function(f))
-            .or_else(|| layers::layer_pair_from_name(name));
+            .find_map(|f| layers::layer_pair_from_function(f));
+        self.out.layers = from_function.or_else(|| layers::layer_pair_from_name(name));
+        let pair_from_name = from_function.is_none() && self.out.layers.is_some();
         let file = self.out.plated;
         for h in &mut self.out.holes {
             h.plated = h.plated.or(file);
@@ -789,7 +797,7 @@ impl Reader {
                 .warn("gerber.drill.no-tools", "no tool definitions found");
         }
         self.out.warnings = self.warnings.into_vec();
-        self.out
+        (self.out, pair_from_name)
     }
 }
 

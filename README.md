@@ -10,21 +10,26 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
   and object attributes (layer function, net names, file polarity), also written as
   `G04 #@!` comments. Draws with obround, polygonal, holed, macro and block apertures
   and arcs with rectangular apertures show the area swept by the transformed aperture.
-  The reader reports when the sweep budget limits a draw to its endpoints.
+  The reader reports when the sweep budget of macro and block apertures limits a draw to
+  its endpoints.
   A draw with a zero-size aperture carries no image: its path is stored
   not stroked (negative `Stroke.width`), never as a hairline.
 - Input is read as bytes: a byte order mark is skipped and nothing outside ASCII can make the
-  reader fail. Expansion is bounded (step and repeat, nested blocks, macro expressions), with a
-  diagnostic when a limit is hit. Diagnostics use `gerber.<gerber|drill|layers|group>.<name>`
-  codes, one per kind with a count.
+  reader fail. Expansion is bounded (step and repeat, nested blocks, macro expressions, and the
+  vertices an image and its macro apertures hold), with a diagnostic when a limit is hit.
+  Diagnostics use `gerber.<gerber|drill|layers|group>.<name>` codes, one per kind with a
+  count.
 - Excellon drill files: units and zero suppression (with the generator's default and a note
   when undeclared; when such a file's holes fall outside the artwork, the decimal point is
   moved by one or two places to the reading that fits, with a note), tool tables, plating per tool, repeat codes, slots (`G85`), routed lines and
-  arcs, and the layer pair of blind and buried drill files. KiCad suffixes such as
+  arcs, and the layer pair of blind and buried drill files. A pair read only from an
+  Allegro-style name (`board-1-2.drl`) is kept when the set's copper has both layers, so a
+  date or a revision in a name does not add layers. KiCad suffixes such as
   `-front-in1` and `-in2-back` supply the pair when attributes are absent. Gerber X2 drill
   arcs and Excellon routed arcs both become chains of slots. When both files describe
   the same hole or slot on the same copper span, the Excellon entry takes precedence.
-- Layer identification from X2 `FileFunction`, then KiCad, Protel/Altium and Eagle file names.
+- Layer identification from X2 `FileFunction`, then KiCad, Protel/Altium, Eagle and OrCAD
+  Layout file names.
   Altium's descriptive `_Copper_Signal_*` files in `Gerber` can be grouped with matching
   drill and testpoint files in the sibling `NC Drill` and `Test Points` directories.
 - Gerber job files (`.gbrjob`) with ordered layer functions and companion drills.

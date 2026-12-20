@@ -55,6 +55,14 @@ pub fn is_gerber_extension(extension: &str) -> bool {
             | "dim"
             | "top"
             | "bot"
+            | "smt"
+            | "smb"
+            | "sst"
+            | "ssb"
+            | "spt"
+            | "spb"
+            | "ast"
+            | "asb"
             | "cmp"
             | "sol"
             | "stc"
@@ -189,13 +197,20 @@ pub(crate) fn plating_from_name(name: &str) -> Option<bool> {
 }
 
 /// A layer pair from a name ending in `-<from>-<to>`, as Allegro names blind and buried drill
-/// files (`board-1-2.drl`).
+/// files (`board-1-2.drl`). Layer numbers are written without leading zeros, and a date
+/// (`board_2024-12-19`, `board-2024-05-17`) is not a pair: the part before them must not end
+/// in a four-digit year. The set still has to confirm the pair against its copper layers.
 pub(crate) fn layer_pair_from_name(name: &str) -> Option<(u8, u8)> {
     let stem = stem(name);
     let mut tokens = stem.rsplit('-');
     let b = tokens.next()?;
     let a = tokens.next()?;
-    tokens.next()?;
+    let before = tokens.next()?;
+    let padded = |t: &str| t.len() > 1 && t.starts_with('0');
+    let year = before.bytes().rev().take_while(u8::is_ascii_digit).count() == 4;
+    if padded(a) || padded(b) || year {
+        return None;
+    }
     pair(a, b)
 }
 
@@ -449,19 +464,23 @@ fn from_words(stem: &str) -> Option<Layer> {
     None
 }
 
-/// Protel / Altium extensions.
+/// Protel / Altium, Eagle and `OrCAD` Layout (`.smt`, `.sst`, `.spt`, `.ast` and their
+/// bottom `b` forms) extensions.
 fn from_extension(ext: &str) -> Option<Layer> {
     let layer = match ext {
         "gtl" | "cmp" | "top" => Layer::Copper(0),
         "gbl" | "sol" | "bot" => Layer::Copper(255),
         "gta" => Layer::Adhesive(Side::Top),
         "gba" => Layer::Adhesive(Side::Bottom),
-        "gto" | "plc" => Layer::Silkscreen(Side::Top),
-        "gbo" | "pls" => Layer::Silkscreen(Side::Bottom),
-        "gts" | "stc" => Layer::SolderMask(Side::Top),
-        "gbs" | "sts" => Layer::SolderMask(Side::Bottom),
-        "gtp" | "crc" => Layer::SolderPaste(Side::Top),
-        "gbp" | "crs" => Layer::SolderPaste(Side::Bottom),
+        "gto" | "plc" | "sst" => Layer::Silkscreen(Side::Top),
+        "gbo" | "pls" | "ssb" => Layer::Silkscreen(Side::Bottom),
+        "gts" | "stc" | "smt" => Layer::SolderMask(Side::Top),
+        "gbs" | "sts" | "smb" => Layer::SolderMask(Side::Bottom),
+        "gtp" | "crc" | "spt" => Layer::SolderPaste(Side::Top),
+        "gbp" | "crs" | "spb" => Layer::SolderPaste(Side::Bottom),
+        // OrCAD Layout: assembly drawing per side.
+        "ast" => Layer::Fabrication(Side::Top),
+        "asb" => Layer::Fabrication(Side::Bottom),
         "gko" | "gml" | "dim" | "gm" => Layer::BoardOutline,
         _ => {
             let numbered = |prefix: &str| {
@@ -560,6 +579,17 @@ mod tests {
             ("solderpaste_top.gbr", Layer::SolderPaste(Side::Top)),
             ("BoardOutline.gbr", Layer::BoardOutline),
             ("top.gto", Layer::Silkscreen(Side::Top)),
+            // OrCAD Layout.
+            ("board.TOP", Layer::TOP_COPPER),
+            ("board.BOT", Layer::BOTTOM_COPPER),
+            ("board.SMT", Layer::SolderMask(Side::Top)),
+            ("board.smb", Layer::SolderMask(Side::Bottom)),
+            ("board.SST", Layer::Silkscreen(Side::Top)),
+            ("board.SSB", Layer::Silkscreen(Side::Bottom)),
+            ("board.SPT", Layer::SolderPaste(Side::Top)),
+            ("board.SPB", Layer::SolderPaste(Side::Bottom)),
+            ("board.AST", Layer::Fabrication(Side::Top)),
+            ("board.ASB", Layer::Fabrication(Side::Bottom)),
         ] {
             assert_eq!(from_name(name), Some(layer), "{name}");
         }

@@ -22,6 +22,13 @@ use crate::warning::Warnings;
 
 /// Deepest nesting of user symbols inside user symbols.
 const MAX_SYMBOL_DEPTH: usize = 8;
+/// Most geometry (pieces plus their outline segments) one expanded user symbol may hold:
+/// nesting multiplies the pieces at every level, so a few kilobytes could make millions.
+const MAX_SYMBOL_SEGMENTS: usize = 100_000;
+/// Most geometry (pieces plus their outline segments) the user symbols placed on one board
+/// may add, so that many placements of a large symbol stay bounded too. A standard symbol has
+/// a bounded size, so its placements are linear in the input and not counted.
+const MAX_PLACED_SEGMENTS: usize = 5_000_000;
 /// Line width of the ODB++ standard font at width factor 1: 12 mil.
 const FONT_LINE: Coord = 304_800;
 /// Copper thickness for one ounce per square foot.
@@ -236,9 +243,51 @@ struct Symbols<'j, 'a> {
     busy: HashSet<String>,
     unknown: BTreeMap<String, usize>,
     warnings: Warnings,
+    /// Geometry that placed user symbols may still add (see [`MAX_PLACED_SEGMENTS`]).
+    placed_left: usize,
+    /// The user symbols read so far.
+    user: HashSet<String>,
+}
+
+/// The geometry of pieces: one per piece plus its outline and hole segments.
+fn pieces_cost(pieces: &[Exposed]) -> usize {
+    pieces
+        .iter()
+        .map(|(p, _)| match p {
+            Piece::Circle { .. } => 1,
+            Piece::Outline { outline, holes } => holes
+                .iter()
+                .map(|h| h.segments.len())
+                .sum::<usize>()
+                .saturating_add(outline.segments.len())
+                .saturating_add(1),
+        })
+        .fold(0, usize::saturating_add)
 }
 
 impl Symbols<'_, '_> {
+    /// Takes the geometry of one placement of symbol `name` (`pieces`) from the board's
+    /// budget when it is a user symbol; false, with one warning, once it is spent.
+    fn charge(&mut self, name: &str, pieces: &[Exposed]) -> bool {
+        if !self.user.contains(name) {
+            return true;
+        }
+        let cost = pieces_cost(pieces);
+        if cost > self.placed_left {
+            self.placed_left = 0;
+            self.warnings.warn(
+                "odb.symbols.too-large",
+                format!(
+                    "symbols placed on the board add more than {MAX_PLACED_SEGMENTS} pieces and \
+                     segments; the rest are not drawn"
+                ),
+            );
+            return false;
+        }
+        self.placed_left -= cost;
+        true
+    }
+
     /// The geometry of a symbol around its origin (dark pieces), `None` when unknown.
     fn pieces(&mut self, name: &str, units: Units) -> Option<Rc<[Exposed]>> {
         let key = (name.to_owned(), units);
@@ -254,14 +303,34 @@ impl Symbols<'_, '_> {
                 );
                 None
             } else {
+                self.user.insert(name.to_owned());
                 let text = self.job.text(&user).unwrap_or_default();
                 let f = parse::features(&text, Units::Inch, &mut self.warnings);
                 let mut out = Vec::new();
+                let mut cost = 0usize;
+                let mut too_large = false;
                 for item in &f.items {
-                    out.extend(self.feature_pieces(&f, item));
+                    let more = self.feature_pieces(&f, item);
+                    cost = cost.saturating_add(pieces_cost(&more));
+                    if cost > MAX_SYMBOL_SEGMENTS {
+                        too_large = true;
+                        break;
+                    }
+                    out.extend(more);
                 }
                 self.busy.remove(name);
-                Some(crate::aperture::resolve_exposure(out).into())
+                if too_large {
+                    self.warnings.warn(
+                        "odb.symbols.too-large",
+                        format!(
+                            "symbol {name} expands to more than {MAX_SYMBOL_SEGMENTS} pieces and \
+                             segments; it is not drawn"
+                        ),
+                    );
+                    None
+                } else {
+                    Some(crate::aperture::resolve_exposure(out).into())
+                }
             }
         } else if let Some(std) = Std::parse(name, units) {
             Some(std.pieces().into())
@@ -559,6 +628,8 @@ pub(crate) fn read(
         busy: HashSet::new(),
         unknown: BTreeMap::new(),
         warnings: Warnings::default(),
+        placed_left: MAX_PLACED_SEGMENTS,
+        user: HashSet::new(),
     };
 
     // Feature files of every layer.
@@ -613,6 +684,8 @@ pub(crate) fn read(
         .collect();
     // (bottom, index in its file) -> component id.
     let mut comp_ids: HashMap<(bool, usize), usize> = HashMap::new();
+    // The package and `TOP` records of each component, by component id.
+    let mut comp_pins: Vec<ComponentPins> = Vec::new();
     for l in mlayers
         .iter()
         .filter(|l| l.board && l.class == Class::Component)
@@ -623,6 +696,17 @@ pub(crate) fn read(
         };
         let (comps, units) = parse::components(&text, job_units);
         for (i, c) in comps.into_iter().enumerate() {
+            if c.unreadable {
+                // It keeps its number, so later components keep theirs; its pins have no part.
+                warnings.warn(
+                    "odb.components.record",
+                    format!(
+                        "component record {i} on {} has no readable position and is left out",
+                        l.name
+                    ),
+                );
+                continue;
+            }
             let id = board.components.len();
             comp_ids.insert((bottom, i), id);
             if c.mirror && !bottom {
@@ -631,7 +715,11 @@ pub(crate) fn read(
                     "mirrored component on the top component layer is placed unmirrored",
                 );
             }
-            add_component(&mut board, &eda, c, bottom, units);
+            comp_pins.push(ComponentPins {
+                package: c.package,
+                toeprints: c.pins.clone(),
+            });
+            add_component(&mut board, &eda, c, bottom, units, &mut warnings);
         }
     }
 
@@ -697,9 +785,21 @@ pub(crate) fn read(
         let span = span_of(l);
         let layer_tags = tags.get(l.key.as_str());
         for (i, item) in f.items.iter().enumerate() {
+            let symbol_plating = match &item.kind {
+                Kind::Pad { symbol, .. } | Kind::Line { symbol, .. } => f
+                    .symbols
+                    .get(*symbol)
+                    .and_then(|s| Std::parse(&s.name, s.units))
+                    .and_then(|s| match s {
+                        Std::Hole(_, plated) => plated,
+                        _ => None,
+                    }),
+                _ => None,
+            };
             let plated = tools
                 .get(&item.dcode)
                 .copied()
+                .or(symbol_plating)
                 .or_else(|| f.attr_option(item, ".drill").map(|o| o != 1))
                 .unwrap_or(true);
             let width = |symbol: usize| {
@@ -759,6 +859,7 @@ pub(crate) fn read(
     // Every drawing layer.
     let mut pin_lands: HashMap<(usize, usize), (Option<NetId>, Vec<Land>)> = HashMap::new();
     let mut via_lands: HashMap<usize, (Option<NetId>, Vec<Land>)> = HashMap::new();
+    let mut late_copper: Vec<String> = Vec::new();
     for l in &mlayers {
         let Some(layer) = l.layer else {
             continue;
@@ -771,6 +872,15 @@ pub(crate) fn read(
         };
         let copper = l.class == Class::Copper && !l.negative;
         let layer_tags = tags.get(l.key.as_str());
+        // A negative feature erases only what comes before it in the file. Tracks and zones
+        // are drawn before every graphic, so copper after the first negative feature stays an
+        // ordered graphic (with its net) to be drawn after the clearance.
+        let first_negative = if copper {
+            f.items.iter().position(|it| it.negative)
+        } else {
+            None
+        };
+        let mut late_on_layer = 0usize;
         for (i, item) in f.items.iter().enumerate() {
             let tag = if copper {
                 layer_tags.and_then(|t| t.get(&i)).copied()
@@ -778,6 +888,22 @@ pub(crate) fn read(
                 None
             };
             let net = tag.and_then(|t| t.net);
+            let late = first_negative.is_some_and(|k| i > k);
+            if late && !item.negative {
+                // What would have been a track or a zone.
+                let round = |symbol: usize| {
+                    matches!(
+                        Symbols::std(f, symbol).and_then(Std::line_width),
+                        Some((_, false))
+                    )
+                };
+                let pin = matches!(tag.map(|t| t.role), Some(Role::Pin(..)));
+                late_on_layer += usize::from(match &item.kind {
+                    Kind::Line { symbol, .. } | Kind::Arc { symbol, .. } => round(*symbol),
+                    Kind::Surface(_) => net.is_some() && !pin,
+                    _ => false,
+                });
+            }
             if copper && !item.negative {
                 match (tag.map(|t| t.role), &item.kind) {
                     (Some(Role::Pin(c, p)), Kind::Pad { .. } | Kind::Surface(_)) => {
@@ -797,7 +923,7 @@ pub(crate) fn read(
                             continue;
                         }
                     }
-                    (_, Kind::Line { start, end, symbol }) => {
+                    (_, Kind::Line { start, end, symbol }) if !late => {
                         if let Some((w, false)) = Symbols::std(f, *symbol).and_then(Std::line_width)
                         {
                             board.tracks.push(Track {
@@ -822,7 +948,7 @@ pub(crate) fn read(
                             symbol,
                             cw,
                         },
-                    ) => {
+                    ) if !late => {
                         if let Some((w, false)) = Symbols::std(f, *symbol).and_then(Std::line_width)
                         {
                             board.tracks.push(Track {
@@ -835,7 +961,7 @@ pub(crate) fn read(
                             continue;
                         }
                     }
-                    (_, Kind::Surface(polys)) if net.is_some() => {
+                    (_, Kind::Surface(polys)) if net.is_some() && !late => {
                         for p in polys {
                             board.zones.push(Zone {
                                 layer,
@@ -856,6 +982,19 @@ pub(crate) fn read(
             }
             emit(&mut board, &mut symbols, &mut warnings, f, item, layer, net);
         }
+        if late_on_layer > 0 {
+            late_copper.push(format!("{} ({late_on_layer})", l.name));
+        }
+    }
+    if !late_copper.is_empty() {
+        design.diagnostics.push(Diagnostic::info(
+            "odb.layer.negative-order",
+            format!(
+                "copper drawn after a negative feature stays in file order as graphics, not \
+                 tracks or zones, so the clearance does not erase it: {}",
+                late_copper.join(", ")
+            ),
+        ));
     }
 
     // Pins become pads.
@@ -863,13 +1002,15 @@ pub(crate) fn read(
     pins.sort_by_key(|(k, _)| *k);
     for ((c, p), (net, lands)) in pins {
         let holes = pin_holes.remove(&(c, p)).unwrap_or_default();
-        add_pads(&mut board, c, p, net, lands, holes, &eda);
+        let number = pin_number(c, p, &eda, &comp_pins);
+        add_pads(&mut board, c, &number, net, lands, holes);
     }
     // A pin whose drill has no copper (an unplated mounting hole).
     let mut rest: Vec<_> = pin_holes.into_iter().collect();
     rest.sort_by_key(|(k, _)| *k);
     for ((c, p), holes) in rest {
-        add_pads(&mut board, c, p, None, Vec::new(), holes, &eda);
+        let number = pin_number(c, p, &eda, &comp_pins);
+        add_pads(&mut board, c, &number, None, Vec::new(), holes);
     }
     // Vias.
     let mut vias: Vec<_> = via_holes.into_iter().collect();
@@ -976,6 +1117,9 @@ fn land_of(
             // Free-form: the pieces in the pad's own frame (mirror only; the rotation is the
             // pad's).
             let pieces = symbols.pieces(&s.name, s.units)?;
+            if !symbols.charge(&s.name, &pieces) {
+                return None;
+            }
             let frame = Orient {
                 cw: 0.0,
                 mirror: orient.mirror,
@@ -1164,6 +1308,9 @@ fn emit(
             let Some(pieces) = symbols.pieces(&s.name, s.units) else {
                 return;
             };
+            if !symbols.charge(&s.name, &pieces) {
+                return;
+            }
             for (piece, _) in pieces.iter() {
                 let shape = match place(piece, *at, *orient) {
                     Piece::Circle { center, radius } => Shape::Circle { center, radius },
@@ -1214,13 +1361,63 @@ fn emit(
     }
 }
 
+/// Farthest a `TOP` record may lie from its package pin mapped through a placement frame for
+/// the frame to fit (coordinates are written with a few decimals): 5 um.
+const FRAME_TOLERANCE: f64 = 5_000.0;
+
+/// Whether a bottom-side component's package is written as seen from the top. Writers differ:
+/// Valor-style jobs give the package as seen from below, placed at `at + Rccw(rot) * (-x, y)`
+/// with mirror flag `N`; others (KiCad) give the package as seen from the top, placed at
+/// `at + Rcw(rot) * p` with mirror flag `M`. The component's own `TOP` records decide; when
+/// both frames fit them (one pin, a symmetric part) or none can be checked, the mirror flag
+/// does. When neither fits, one warning, and the mirror flag decides.
+fn bottom_from_top_view(c: &Comp, eda: &Eda, warnings: &mut Warnings) -> bool {
+    let Some(package) = c.package.and_then(|i| eda.packages.get(i)) else {
+        return c.mirror;
+    };
+    let below = |p: Point| c.at + Point::new(-p.x, p.y).rotated(Point::ZERO, c.rotation);
+    let above = |p: Point| c.at + p.rotated(Point::ZERO, -c.rotation);
+    let (mut checked, mut below_fits, mut above_fits) = (false, true, true);
+    for t in &c.pins {
+        let Some(pin) = package.pins.get(t.pin) else {
+            continue;
+        };
+        checked = true;
+        below_fits &= below(pin.center).distance(t.at) <= FRAME_TOLERANCE;
+        above_fits &= above(pin.center).distance(t.at) <= FRAME_TOLERANCE;
+    }
+    match (checked, below_fits, above_fits) {
+        (true, true, false) => false,
+        (true, false, true) => true,
+        (true, false, false) => {
+            warnings.warn(
+                "odb.components.frame",
+                "bottom component whose pins fit its package neither as seen from below nor \
+                 from the top; placed by its mirror flag",
+            );
+            c.mirror
+        }
+        _ => c.mirror,
+    }
+}
+
 /// Adds a component and its package outline.
-fn add_component(board: &mut Board, eda: &Eda, c: Comp, bottom: bool, units: Units) {
+fn add_component(
+    board: &mut Board,
+    eda: &Eda,
+    c: Comp,
+    bottom: bool,
+    units: Units,
+    warnings: &mut Warnings,
+) {
     let package = c.package.and_then(|i| eda.packages.get(i));
     let side = if bottom { Side::Bottom } else { Side::Top };
-    // Top: board = at + Rcw(rot) * p. Bottom: board = at + Rccw(rot) * (-x, y), which is
-    // the model's bottom frame (x, -y) turned by rot + 180.
-    let rotation = normalize_degrees(if bottom {
+    let top_view = bottom && bottom_from_top_view(&c, eda, warnings);
+    // Top: board = at + Rcw(rot) * p. Bottom seen from below: board = at + Rccw(rot) * (-x, y),
+    // which is the model's bottom frame (x, -y) turned by rot + 180. Bottom seen from the top:
+    // board = at + Rcw(rot) * p, the model's bottom frame turned by -rot for the package
+    // point (x, -y).
+    let rotation = normalize_degrees(if bottom && !top_view {
         c.rotation + 180.0
     } else {
         -c.rotation
@@ -1267,9 +1464,11 @@ fn add_component(board: &mut Board, eda: &Eda, c: Comp, bottom: bool, units: Uni
     let id = board.components.len();
     if let Some(p) = package {
         for contour in &p.outline {
-            let shape = Shape::Polygon(Polygon::simple(
-                contour.mapped(|q| component.local_to_board(q), bottom),
-            ));
+            let shape = Shape::Polygon(Polygon::simple(if top_view {
+                contour.mapped(|q| component.local_to_board(Point::new(q.x, -q.y)), false)
+            } else {
+                contour.mapped(|q| component.local_to_board(q), bottom)
+            }));
             board.graphics.push(Graphic {
                 layer: Layer::Fabrication(side),
                 shape,
@@ -1300,23 +1499,42 @@ fn add_component(board: &mut Board, eda: &Eda, c: Comp, bottom: bool, units: Uni
     board.components.push(component);
 }
 
+/// What `eda/data` needs of a placed component to name its pins.
+struct ComponentPins {
+    /// Package index in `eda/data`.
+    package: Option<usize>,
+    /// The `TOP` records in file order: `SNT TOP` refers to them by this position.
+    toeprints: Vec<parse::Toeprint>,
+}
+
+/// The pad number of toeprint `toeprint` of a component. `SNT TOP` counts the component's
+/// `TOP` records, which need not follow the package's pin order: the record names its pin and
+/// gives its package pin index. Without the record, the package pin at that position.
+fn pin_number(component: usize, toeprint: usize, eda: &Eda, comp_pins: &[ComponentPins]) -> String {
+    let comp = comp_pins.get(component);
+    let package = comp
+        .and_then(|c| c.package)
+        .and_then(|i| eda.packages.get(i));
+    let package_pin = |i: usize| package.and_then(|p| p.pins.get(i)).map(|p| p.name.clone());
+    match comp.and_then(|c| c.toeprints.get(toeprint)) {
+        Some(t) if !t.name.is_empty() => Some(t.name.clone()),
+        Some(t) => package_pin(t.pin),
+        None => package_pin(toeprint),
+    }
+    .filter(|n| !n.is_empty())
+    .unwrap_or_else(|| toeprint.saturating_add(1).to_string())
+}
+
 /// The pads of one pin: lands at the same place on several layers make one pad, with the
 /// drill found at that place.
 fn add_pads(
     board: &mut Board,
     component: usize,
-    pin: usize,
+    number: &str,
     net: Option<NetId>,
     lands: Vec<Land>,
     holes: Vec<Drilled>,
-    eda: &Eda,
 ) {
-    let number = board
-        .components
-        .get(component)
-        .and_then(|c| eda.packages.iter().find(|p| p.name == c.footprint))
-        .and_then(|p| p.pins.get(pin))
-        .map_or_else(|| pin.saturating_add(1).to_string(), |p| p.name.clone());
     // Cluster the lands by position (1 um).
     let key = |p: Point| {
         (
@@ -1355,10 +1573,10 @@ fn add_pads(
             })
             .map(|(i, _)| i)
             .map(|i| holes.remove(i));
-        push_pad(board, component, &number, net, &group, hole.as_ref());
+        push_pad(board, component, number, net, &group, hole.as_ref());
     }
     for h in holes {
-        push_pad(board, component, &number, net, &[], Some(&h));
+        push_pad(board, component, number, net, &[], Some(&h));
     }
 }
 

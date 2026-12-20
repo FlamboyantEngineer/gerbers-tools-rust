@@ -1,6 +1,7 @@
 //! ODB++ jobs: a hand-written two-sided job with a negative plane (tests/odb/demo), read as
 //! a file tree, as a .tgz and as a .zip.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use ecad_model::board::{PadKind, PadShape};
@@ -540,4 +541,340 @@ fn rejects_what_is_not_a_job() {
         },
     );
     assert!(missing.is_err());
+}
+
+/// The demo job with `edit` applied to the text of the file at `path` (under `demo/`).
+fn edited(
+    mut files: Vec<(String, Vec<u8>)>,
+    path: &str,
+    edit: impl Fn(&str) -> String,
+) -> Vec<(String, Vec<u8>)> {
+    let full = format!("demo/{path}");
+    let (_, data) = files
+        .iter_mut()
+        .find(|(p, _)| *p == full)
+        .unwrap_or_else(|| panic!("{full}"));
+    let text = String::from_utf8(data.clone())
+        .unwrap()
+        .replace("\r\n", "\n");
+    let changed = edit(&text);
+    assert_ne!(changed, text, "{full}");
+    *data = changed.into_bytes();
+    files
+}
+
+const EDA: &str = "steps/pcb/eda/data";
+const TOP_COMPONENTS: &str = "steps/pcb/layers/comp_+_top/components";
+const BOTTOM_COMPONENTS: &str = "steps/pcb/layers/comp_+_bot/components";
+const TOP_FEATURES: &str = "steps/pcb/layers/top/features";
+
+/// O6-1: `SNT TOP` counts a component's `TOP` records, which carry their own package pin index
+/// and pin name; they need not be in pin order.
+#[test]
+fn toeprints_listed_out_of_pin_order_keep_their_pin_names() {
+    let files = edited(demo_files(), TOP_COMPONENTS, |t| {
+        t.replace(
+            "TOP 0 5 5 0 N 1 0 1\nTOP 1 7 5 0 N 0 0 2\n",
+            "TOP 1 7 5 0 N 0 0 2\nTOP 0 5 5 0 N 1 0 1\n",
+        )
+    });
+    let files = edited(files, EDA, |t| {
+        t.replace("SNT TOP T 0 1", "SNT TOP T 0 @")
+            .replace("SNT TOP T 0 0", "SNT TOP T 0 1")
+            .replace("SNT TOP T 0 @", "SNT TOP T 0 0")
+    });
+    check_demo(&read_tree(&files));
+}
+
+/// O6-2: a `;` inside a quoted value is part of the value, not the start of the attributes.
+#[test]
+fn prp_values_keep_semicolons() {
+    let files = edited(demo_files(), TOP_COMPONENTS, |t| {
+        t.replace("PRP Value '10 k'", "PRP Value 'RES; 10K; 1%'")
+    });
+    let b = read_tree(&files).board.unwrap();
+    assert_eq!(b.components[0].value, "RES; 10K; 1%");
+    // The attributes after the record still count.
+    assert_eq!(b.components[0].height, Some(1_200_000));
+}
+
+/// O6-3: a negative feature erases only what the file draws before it, so copper drawn after
+/// it stays an ordered graphic that the consumer draws after the clearance.
+#[test]
+fn a_trace_drawn_after_a_negative_clearance_is_not_erased() {
+    let files = edited(demo_files(), TOP_FEATURES, |t| {
+        format!("{}\nL 9 2 11 2 0 P 0\n", t.trim_end())
+    });
+    let files = edited(files, EDA, |t| {
+        t.replace("FID C 0 2\n", "FID C 0 2\nFID C 0 9\n")
+    });
+    let d = read_tree(&files);
+    let b = d.board.as_ref().unwrap();
+    let sig = b.net_by_name("SIG").unwrap();
+    let late = |s: &Shape| matches!(s, Shape::Line { start, end } if *start == mm(9.0, 2.0) && *end == mm(11.0, 2.0));
+    assert!(!b.tracks.iter().any(|t| late(&t.shape)), "{:?}", b.tracks);
+    assert_eq!(b.tracks.len(), 2);
+    let on_top: Vec<_> = b
+        .graphics
+        .iter()
+        .filter(|g| g.layer == Layer::TOP_COPPER)
+        .collect();
+    let clear = on_top.iter().position(|g| g.clear).unwrap();
+    let trace = on_top.iter().position(|g| late(&g.shape)).unwrap();
+    assert!(trace > clear, "{on_top:?}");
+    assert_eq!(on_top[trace].net, Some(sig));
+    assert!(!on_top[trace].clear);
+    assert_eq!(on_top[trace].stroke.width, 250_000);
+    let notes: Vec<_> = d
+        .diagnostics
+        .iter()
+        .filter(|x| x.code == "odb.layer.negative-order")
+        .collect();
+    assert_eq!(notes.len(), 1, "{:?}", d.diagnostics);
+    assert_eq!(notes[0].severity, ecad_model::Severity::Info);
+}
+
+/// O6-4: the `FID` records of a feature group (`FGR`) belong to no net.
+#[test]
+fn feature_group_fids_do_not_join_the_last_net() {
+    let files = edited(demo_files(), TOP_FEATURES, |t| {
+        format!("{}\nL 1 9 3 9 0 P 0\n", t.trim_end())
+    });
+    let files = edited(files, EDA, |t| {
+        t.replace(
+            "NET $NONE$",
+            "FGR TEXT\nPRP string 'ABC'\nFID C 0 9\nNET $NONE$",
+        )
+    });
+    let b = read_tree(&files).board.unwrap();
+    // Drawn after the demo's negative pad, the line is a graphic (O6-3); either way it has
+    // no net and no component.
+    let at = |s: &Shape| matches!(s, Shape::Line { start, .. } if *start == mm(1.0, 9.0));
+    let found: Vec<_> = b
+        .tracks
+        .iter()
+        .filter(|t| at(&t.shape))
+        .map(|t| (t.net, t.component))
+        .chain(
+            b.graphics
+                .iter()
+                .filter(|g| at(&g.shape))
+                .map(|g| (g.net, g.component)),
+        )
+        .collect();
+    assert_eq!(found, [(None, None)]);
+}
+
+/// The demo job with one more bottom component `D9` at (30, 5), as a writer that gives the
+/// package of a flipped part as seen from the top (mirror flag `M`, rotation `360 - θ`) writes
+/// it: an asymmetric two-pin package, pins at (-1, 0) and (2, 0).
+fn with_top_view_bottom_part(rotation: f64, pins: [(f64, f64); 2]) -> Vec<(String, Vec<u8>)> {
+    let files = edited(demo_files(), EDA, |t| {
+        format!(
+            "{}\nPKG ASYM 3 -1.5 -0.5 2.5 0.5;;ID=28\nRC -1.5 -0.5 4 1\n\
+             PIN 1 S -1 0 0 U U ID=29\nPIN 2 S 2 0 0 U U ID=30\n",
+            t.trim_end()
+        )
+    });
+    let [(x1, y1), (x2, y2)] = pins;
+    edited(files, BOTTOM_COMPONENTS, |t| {
+        format!(
+            "{}\nCMP 3 30 5 {rotation} M D9 ASYM ;;ID=13\nTOP 0 {x1} {y1} {rotation} M 2 0 1\n\
+             TOP 1 {x2} {y2} {rotation} M 2 0 2\n",
+            t.trim_end()
+        )
+    })
+}
+
+/// O6-5: a bottom part whose package is written as seen from the top keeps its rotation and
+/// its outline; the Valor-style parts of the demo keep theirs (`check_demo`).
+#[test]
+fn a_mirrored_bottom_part_written_from_the_top_view_keeps_its_rotation() {
+    // θ = 0 (written 0) and θ = 90 (written 270): pins at at + Rccw(θ) * p.
+    for (written, theta, pins) in [
+        (0.0, 0.0, [(29.0, 5.0), (32.0, 5.0)]),
+        (270.0, 90.0, [(30.0, 4.0), (30.0, 7.0)]),
+    ] {
+        let d = read_tree(&with_top_view_bottom_part(written, pins));
+        assert!(
+            !d.diagnostics
+                .iter()
+                .any(|x| x.code == "odb.components.frame"),
+            "{:?}",
+            d.diagnostics
+        );
+        let b = d.board.as_ref().unwrap();
+        let (id, c) = b
+            .components
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.designator == "D9")
+            .unwrap();
+        assert_eq!(c.side, Side::Bottom);
+        assert!((c.rotation - theta).abs() < 1e-9, "{}", c.rotation);
+        // The package pins, as the model's footprint frame (x, -y), land on the pins.
+        assert_eq!(c.local_to_board(mm(-1.0, 0.0)), mm(pins[0].0, pins[0].1));
+        assert_eq!(c.local_to_board(mm(2.0, 0.0)), mm(pins[1].0, pins[1].1));
+        // The outline is not mirrored: it reaches 2.5 mm past the centre towards pin 2.
+        let outline = b
+            .graphics
+            .iter()
+            .find(|g| g.component == Some(id))
+            .unwrap()
+            .shape
+            .bbox();
+        let far = c.local_to_board(mm(2.5, 0.0));
+        let near = |a: i64, b: i64| (a - b).abs() <= 1_000;
+        assert!(
+            [outline.min.x, outline.max.x]
+                .iter()
+                .any(|&x| near(x, far.x))
+                || [outline.min.y, outline.max.y]
+                    .iter()
+                    .any(|&y| near(y, far.y)),
+            "{outline:?} {far:?}"
+        );
+        let near_side = c.local_to_board(mm(-2.5, 0.0));
+        assert!(
+            !(outline.min.x - 1_000..=outline.max.x + 1_000).contains(&near_side.x)
+                || !(outline.min.y - 1_000..=outline.max.y + 1_000).contains(&near_side.y),
+            "{outline:?} {near_side:?}"
+        );
+        check_demo_bottom_part(b);
+    }
+    // Pins that fit neither frame: one warning, placed by the mirror flag.
+    let d = read_tree(&with_top_view_bottom_part(0.0, [(40.0, 5.0), (45.0, 9.0)]));
+    let frame: Vec<_> = d
+        .diagnostics
+        .iter()
+        .filter(|x| x.code == "odb.components.frame")
+        .collect();
+    assert_eq!(frame.len(), 1, "{:?}", d.diagnostics);
+}
+
+/// The demo's Valor-style bottom part R1 is placed as before next to a top-view part.
+fn check_demo_bottom_part(b: &Board) {
+    let r1 = b.components.iter().find(|c| c.designator == "R1").unwrap();
+    assert!((r1.rotation - 270.0).abs() < 1e-9, "{}", r1.rotation);
+    assert_eq!(r1.local_to_board(mm(-1.0, 0.0)), mm(16.0, 6.0));
+}
+
+/// O6-6: `hole<d>x<p>x<tp>x<tm>` is a hole of diameter `d`, plated unless `p` is `n`.
+#[test]
+fn hole_symbols_with_a_plating_letter_are_drilled() {
+    let files = edited(demo_files(), "steps/pcb/layers/drill/features", |t| {
+        t.replace("$0 r300", "$0 hole300xpx0x0")
+            .replace("$1 r1000", "$1 hole1000xnx50x50")
+            // A tool the tools file does not list: plating from the symbol.
+            .replace("P 18 8 1 P 3 0", "P 18 8 1 P 9 0")
+    });
+    check_demo(&read_tree(&files));
+}
+
+/// O6-7: user symbols nested in user symbols multiply their pieces; one that expands past the
+/// limit is not drawn, with one warning.
+#[test]
+fn nested_symbols_stop_at_the_piece_limit() {
+    let files = edited(with_nested_symbols(4), TOP_FEATURES, |t| {
+        format!(
+            "{}\nP 30 30 5 P 0 0\n",
+            t.replace("$4 s200", "$4 s200\n$5 nest4").trim_end()
+        )
+    });
+    let start = std::time::Instant::now();
+    let d = read_tree(&files);
+    assert!(start.elapsed() < std::time::Duration::from_secs(60));
+    let b = d.board.unwrap();
+    assert!(b.graphics.len() < 1_000, "{}", b.graphics.len());
+    let limit: Vec<_> = d
+        .diagnostics
+        .iter()
+        .filter(|x| x.code == "odb.symbols.too-large")
+        .collect();
+    assert_eq!(limit.len(), 1, "{:?}", d.diagnostics);
+    // One level less is drawn in full: 40^3 discs.
+    let files = edited(with_nested_symbols(3), TOP_FEATURES, |t| {
+        format!(
+            "{}\nP 30 30 5 P 0 0\n",
+            t.replace("$4 s200", "$4 s200\n$5 nest3").trim_end()
+        )
+    });
+    let d = read_tree(&files);
+    assert!(
+        !d.diagnostics
+            .iter()
+            .any(|x| x.code == "odb.symbols.too-large"),
+        "{:?}",
+        d.diagnostics
+    );
+    let b = d.board.unwrap();
+    let discs = b
+        .graphics
+        .iter()
+        .filter(|g| {
+            g.layer == Layer::TOP_COPPER && !g.clear && matches!(g.shape, Shape::Circle { .. })
+        })
+        .count();
+    assert_eq!(discs, 64_000);
+}
+
+/// The demo job with user symbols `nest1` (40 discs) to `nest<levels>`, each placing the one
+/// below 40 times.
+fn with_nested_symbols(levels: usize) -> Vec<(String, Vec<u8>)> {
+    let mut files = demo_files();
+    for level in 1..=levels {
+        let inner = if level == 1 {
+            "r100".to_owned()
+        } else {
+            format!("nest{}", level - 1)
+        };
+        let mut text = format!("UNITS=MM\n$0 {inner}\n");
+        for k in 0..40 {
+            writeln!(text, "P {} {} 0 P 0 0", k % 8, k / 8).unwrap();
+        }
+        files.push((
+            format!("demo/symbols/nest{level}/features"),
+            text.into_bytes(),
+        ));
+    }
+    files
+}
+
+/// O6-9 (a): components are numbered by their position in the file; an unreadable record
+/// keeps its number, so the pins of later components stay theirs.
+#[test]
+fn an_unreadable_cmp_line_keeps_later_component_numbers() {
+    let files = edited(demo_files(), TOP_COMPONENTS, |t| {
+        t.replace("CMP 0 6 5 0 N U1", "CMP 0 abc 5 0 N U1")
+    });
+    let d = read_tree(&files);
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|x| x.code == "odb.components.record"),
+        "{:?}",
+        d.diagnostics
+    );
+    let b = d.board.unwrap();
+    assert!(!b.components.iter().any(|c| c.designator == "U1"));
+    let j1 = b
+        .components
+        .iter()
+        .position(|c| c.designator == "J1")
+        .unwrap();
+    let pads: Vec<_> = b.pads.iter().filter(|p| p.component == Some(j1)).collect();
+    assert_eq!(pads.len(), 1, "{pads:?}");
+    assert_eq!(pads[0].position, mm(2.0, 5.0));
+    assert_eq!(pads[0].kind, PadKind::ThroughHole);
+}
+
+/// O6-9 (b): a whole-number height is a number, not a reference into the `&n` strings.
+#[test]
+fn a_whole_number_height_is_not_a_string_reference() {
+    let files = edited(demo_files(), TOP_COMPONENTS, |t| {
+        t.replace("@0 .comp_height", "@0 .comp_height\n&0 a\n&1 b\n&2 c")
+            .replace(";0=1.2;", ";0=2;")
+    });
+    let b = read_tree(&files).board.unwrap();
+    assert_eq!(b.components[0].height, Some(2_000_000));
 }

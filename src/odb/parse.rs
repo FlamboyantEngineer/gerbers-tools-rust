@@ -164,9 +164,28 @@ impl Attrs {
     }
 }
 
-/// Splits a record at its first `;` into the words before it and its attributes.
+/// Splits a record at its first `;` outside single quotes into the words before it and its
+/// attributes: a quoted value (a `PRP` value, the text of a `T` record) may hold `;`. A line
+/// whose quotes do not close is split at its first `;`, as if it had none.
 pub fn split_attrs(line: &str) -> (&str, Attrs) {
-    let Some((head, tail)) = line.split_once(';') else {
+    let mut quoted = false;
+    let mut split = None;
+    for (i, b) in line.bytes().enumerate() {
+        match b {
+            b'\'' => quoted = !quoted,
+            b';' if !quoted => {
+                split = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let split = match split {
+        Some(i) => Some(i),
+        None if quoted => line.find(';'),
+        None => None,
+    };
+    let Some((head, tail)) = split.map(|i| (&line[..i], &line[i + 1..])) else {
         return (line, Attrs::default());
     };
     let mut attrs = Attrs::default();
@@ -803,6 +822,10 @@ pub fn eda(text: &str, default_units: Units) -> Eda {
     let mut out = Eda::default();
     let mut in_pin = false;
     let mut contour: Option<ContourBuilder> = None;
+    // Whether the last `SNT` record still owns the `FID` lines that follow. A record that
+    // starts another section (`NET`, `PKG`, a feature group `FGR`, ...) ends it, so that the
+    // features of a group that belongs to no net do not join the last net.
+    let mut in_subnet = false;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -813,6 +836,9 @@ pub fn eda(text: &str, default_units: Units) -> Eda {
         let Some(&tag) = w.first() else {
             continue;
         };
+        if !matches!(tag, "SNT" | "FID") {
+            in_subnet = false;
+        }
         match tag {
             "LYR" => out
                 .layers
@@ -847,11 +873,13 @@ pub fn eda(text: &str, default_units: Units) -> Eda {
                         kind,
                         fids: Vec::new(),
                     });
+                    in_subnet = true;
                 }
             }
             "FID" => {
                 let idx = |i: usize| w.get(i).and_then(|s| s.parse::<usize>().ok());
-                if let (Some(k), Some(layer), Some(feature)) = (w.get(1), idx(2), idx(3))
+                if in_subnet
+                    && let (Some(k), Some(layer), Some(feature)) = (w.get(1), idx(2), idx(3))
                     && let Some(s) = out.nets.last_mut().and_then(|n| n.subnets.last_mut())
                 {
                     s.fids.push(Fid {
@@ -930,7 +958,13 @@ pub struct Comp {
     pub id: Option<String>,
     /// Pins.
     pub pins: Vec<Toeprint>,
+    /// A `CMP` record that could not be read (no placement). It only holds its index, so
+    /// that later components keep the numbers `eda/data` refers to them by; it is not placed.
+    pub unreadable: bool,
 }
+
+/// Component attributes the reader uses that hold numbers, never `&n` string indices.
+const NOT_TEXT_ATTRIBUTES: &[&str] = &[".comp_height"];
 
 /// Reads a component file (`layers/comp_+_top/components`). Returns the components and the
 /// file's units.
@@ -963,6 +997,19 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
             Some("CMP") => {
                 let n = |i: usize| num(w.get(i));
                 let (Some(x), Some(y)) = (n(2), n(3)) else {
+                    out.push(Comp {
+                        package: None,
+                        at: Point::ZERO,
+                        rotation: 0.0,
+                        mirror: false,
+                        name: w.get(6).copied().unwrap_or("").to_owned(),
+                        part: String::new(),
+                        properties: Vec::new(),
+                        attributes: Vec::new(),
+                        id: attrs.id.clone(),
+                        pins: Vec::new(),
+                        unreadable: true,
+                    });
                     continue;
                 };
                 out.push(Comp {
@@ -980,6 +1027,7 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
                         .collect(),
                     id: attrs.id.clone(),
                     pins: Vec::new(),
+                    unreadable: false,
                 });
             }
             Some("PRP") => {
@@ -1007,9 +1055,13 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
             _ => {}
         }
     }
-    // Text attribute values are `&n` indices.
+    // Text attribute values are `&n` indices; numeric and option attributes are written as
+    // numbers, which must not be taken for string indices.
     for c in &mut out {
-        for (_, v) in &mut c.attributes {
+        for (name, v) in &mut c.attributes {
+            if NOT_TEXT_ATTRIBUTES.contains(&name.as_str()) {
+                continue;
+            }
             if let Some(s) = v.as_deref().and_then(|s| s.parse::<usize>().ok())
                 && let Some(text) = strings.get(s)
             {
@@ -1082,6 +1134,39 @@ mod tests {
         assert!((sweep(a, b, c, false) - 90.0).abs() < 1e-9);
         assert!((sweep(a, b, c, true) + 270.0).abs() < 1e-9);
         assert!((sweep(a, a, c, true) + 360.0).abs() < 1e-9);
+    }
+
+    /// O6-2: a `;` inside quotes belongs to the text; the attributes start at the first one
+    /// outside.
+    #[test]
+    fn prp_values_and_text_keep_semicolons() {
+        let mut w = Warnings::default();
+        let f = features(
+            "UNITS=MM\n@0 .a\n@1 .b\nT 1 2 standard P 0 2 2 1 'A;B' 1;0=1,1\n",
+            Units::Mm,
+            &mut w,
+        );
+        let w = w.into_vec();
+        assert!(w.is_empty(), "{w:?}");
+        let Kind::Text { text, .. } = &f.items[0].kind else {
+            panic!("{:?}", f.items)
+        };
+        assert_eq!(text, "A;B");
+        assert_eq!(
+            f.items[0].attrs.list,
+            vec![(0, Some("1".to_owned())), (1, None)]
+        );
+        let (comps, _) = components(
+            "UNITS=MM\nCMP 0 1 1 0 N U1 P1 ;;ID=4\nPRP VALUE 'RES; 10K; 1%'\n",
+            Units::Mm,
+        );
+        assert_eq!(comps[0].id.as_deref(), Some("4"));
+        assert_eq!(
+            comps[0].properties[0],
+            ("VALUE".to_owned(), "RES; 10K; 1%".to_owned())
+        );
+        // An unclosed quote: split at the first `;` as before.
+        assert_eq!(split_attrs("PRP X 'a;0=1").0, "PRP X 'a");
     }
 
     #[test]

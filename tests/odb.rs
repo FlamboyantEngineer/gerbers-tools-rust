@@ -1,6 +1,7 @@
 //! ODB++ jobs: a hand-written two-sided job with a negative plane (tests/odb/demo), read as
 //! a file tree, as a .tgz and as a .zip.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use ecad_model::board::{PadKind, PadShape};
@@ -768,6 +769,75 @@ fn hole_symbols_with_a_plating_letter_are_drilled() {
             .replace("P 18 8 1 P 3 0", "P 18 8 1 P 9 0")
     });
     check_demo(&read_tree(&files));
+}
+
+/// O6-7: user symbols nested in user symbols multiply their pieces; one that expands past the
+/// limit is not drawn, with one warning.
+#[test]
+fn nested_symbols_stop_at_the_piece_limit() {
+    let files = edited(with_nested_symbols(4), TOP_FEATURES, |t| {
+        format!(
+            "{}\nP 30 30 5 P 0 0\n",
+            t.replace("$4 s200", "$4 s200\n$5 nest4").trim_end()
+        )
+    });
+    let start = std::time::Instant::now();
+    let d = read_tree(&files);
+    assert!(start.elapsed() < std::time::Duration::from_secs(60));
+    let b = d.board.unwrap();
+    assert!(b.graphics.len() < 1_000, "{}", b.graphics.len());
+    let limit: Vec<_> = d
+        .diagnostics
+        .iter()
+        .filter(|x| x.code == "odb.symbols.too-large")
+        .collect();
+    assert_eq!(limit.len(), 1, "{:?}", d.diagnostics);
+    // One level less is drawn in full: 40^3 discs.
+    let files = edited(with_nested_symbols(3), TOP_FEATURES, |t| {
+        format!(
+            "{}\nP 30 30 5 P 0 0\n",
+            t.replace("$4 s200", "$4 s200\n$5 nest3").trim_end()
+        )
+    });
+    let d = read_tree(&files);
+    assert!(
+        !d.diagnostics
+            .iter()
+            .any(|x| x.code == "odb.symbols.too-large"),
+        "{:?}",
+        d.diagnostics
+    );
+    let b = d.board.unwrap();
+    let discs = b
+        .graphics
+        .iter()
+        .filter(|g| {
+            g.layer == Layer::TOP_COPPER && !g.clear && matches!(g.shape, Shape::Circle { .. })
+        })
+        .count();
+    assert_eq!(discs, 64_000);
+}
+
+/// The demo job with user symbols `nest1` (40 discs) to `nest<levels>`, each placing the one
+/// below 40 times.
+fn with_nested_symbols(levels: usize) -> Vec<(String, Vec<u8>)> {
+    let mut files = demo_files();
+    for level in 1..=levels {
+        let inner = if level == 1 {
+            "r100".to_owned()
+        } else {
+            format!("nest{}", level - 1)
+        };
+        let mut text = format!("UNITS=MM\n$0 {inner}\n");
+        for k in 0..40 {
+            writeln!(text, "P {} {} 0 P 0 0", k % 8, k / 8).unwrap();
+        }
+        files.push((
+            format!("demo/symbols/nest{level}/features"),
+            text.into_bytes(),
+        ));
+    }
+    files
 }
 
 /// O6-9 (a): components are numbered by their position in the file; an unreadable record

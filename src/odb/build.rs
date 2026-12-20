@@ -22,6 +22,13 @@ use crate::warning::Warnings;
 
 /// Deepest nesting of user symbols inside user symbols.
 const MAX_SYMBOL_DEPTH: usize = 8;
+/// Most geometry (pieces plus their outline segments) one expanded user symbol may hold:
+/// nesting multiplies the pieces at every level, so a few kilobytes could make millions.
+const MAX_SYMBOL_SEGMENTS: usize = 100_000;
+/// Most geometry (pieces plus their outline segments) the user symbols placed on one board
+/// may add, so that many placements of a large symbol stay bounded too. A standard symbol has
+/// a bounded size, so its placements are linear in the input and not counted.
+const MAX_PLACED_SEGMENTS: usize = 5_000_000;
 /// Line width of the ODB++ standard font at width factor 1: 12 mil.
 const FONT_LINE: Coord = 304_800;
 /// Copper thickness for one ounce per square foot.
@@ -236,9 +243,51 @@ struct Symbols<'j, 'a> {
     busy: HashSet<String>,
     unknown: BTreeMap<String, usize>,
     warnings: Warnings,
+    /// Geometry that placed user symbols may still add (see [`MAX_PLACED_SEGMENTS`]).
+    placed_left: usize,
+    /// The user symbols read so far.
+    user: HashSet<String>,
+}
+
+/// The geometry of pieces: one per piece plus its outline and hole segments.
+fn pieces_cost(pieces: &[Exposed]) -> usize {
+    pieces
+        .iter()
+        .map(|(p, _)| match p {
+            Piece::Circle { .. } => 1,
+            Piece::Outline { outline, holes } => holes
+                .iter()
+                .map(|h| h.segments.len())
+                .sum::<usize>()
+                .saturating_add(outline.segments.len())
+                .saturating_add(1),
+        })
+        .fold(0, usize::saturating_add)
 }
 
 impl Symbols<'_, '_> {
+    /// Takes the geometry of one placement of symbol `name` (`pieces`) from the board's
+    /// budget when it is a user symbol; false, with one warning, once it is spent.
+    fn charge(&mut self, name: &str, pieces: &[Exposed]) -> bool {
+        if !self.user.contains(name) {
+            return true;
+        }
+        let cost = pieces_cost(pieces);
+        if cost > self.placed_left {
+            self.placed_left = 0;
+            self.warnings.warn(
+                "odb.symbols.too-large",
+                format!(
+                    "symbols placed on the board add more than {MAX_PLACED_SEGMENTS} pieces and \
+                     segments; the rest are not drawn"
+                ),
+            );
+            return false;
+        }
+        self.placed_left -= cost;
+        true
+    }
+
     /// The geometry of a symbol around its origin (dark pieces), `None` when unknown.
     fn pieces(&mut self, name: &str, units: Units) -> Option<Rc<[Exposed]>> {
         let key = (name.to_owned(), units);
@@ -254,14 +303,34 @@ impl Symbols<'_, '_> {
                 );
                 None
             } else {
+                self.user.insert(name.to_owned());
                 let text = self.job.text(&user).unwrap_or_default();
                 let f = parse::features(&text, Units::Inch, &mut self.warnings);
                 let mut out = Vec::new();
+                let mut cost = 0usize;
+                let mut too_large = false;
                 for item in &f.items {
-                    out.extend(self.feature_pieces(&f, item));
+                    let more = self.feature_pieces(&f, item);
+                    cost = cost.saturating_add(pieces_cost(&more));
+                    if cost > MAX_SYMBOL_SEGMENTS {
+                        too_large = true;
+                        break;
+                    }
+                    out.extend(more);
                 }
                 self.busy.remove(name);
-                Some(crate::aperture::resolve_exposure(out).into())
+                if too_large {
+                    self.warnings.warn(
+                        "odb.symbols.too-large",
+                        format!(
+                            "symbol {name} expands to more than {MAX_SYMBOL_SEGMENTS} pieces and \
+                             segments; it is not drawn"
+                        ),
+                    );
+                    None
+                } else {
+                    Some(crate::aperture::resolve_exposure(out).into())
+                }
             }
         } else if let Some(std) = Std::parse(name, units) {
             Some(std.pieces().into())
@@ -559,6 +628,8 @@ pub(crate) fn read(
         busy: HashSet::new(),
         unknown: BTreeMap::new(),
         warnings: Warnings::default(),
+        placed_left: MAX_PLACED_SEGMENTS,
+        user: HashSet::new(),
     };
 
     // Feature files of every layer.
@@ -1046,6 +1117,9 @@ fn land_of(
             // Free-form: the pieces in the pad's own frame (mirror only; the rotation is the
             // pad's).
             let pieces = symbols.pieces(&s.name, s.units)?;
+            if !symbols.charge(&s.name, &pieces) {
+                return None;
+            }
             let frame = Orient {
                 cw: 0.0,
                 mirror: orient.mirror,
@@ -1234,6 +1308,9 @@ fn emit(
             let Some(pieces) = symbols.pieces(&s.name, s.units) else {
                 return;
             };
+            if !symbols.charge(&s.name, &pieces) {
+                return;
+            }
             for (piece, _) in pieces.iter() {
                 let shape = match place(piece, *at, *orient) {
                     Piece::Circle { center, radius } => Shape::Circle { center, radius },

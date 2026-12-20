@@ -94,8 +94,9 @@ struct StepRepeat {
 
 struct Plotter {
     to_nm: f64,
-    int_digits: usize,
-    dec_digits: usize,
+    /// Integer/fractional digits for X/I and Y/J, respectively.
+    format_x: (usize, usize),
+    format_y: (usize, usize),
     omit_trailing: bool,
     incremental: bool,
     pos: Point,
@@ -157,8 +158,8 @@ fn read_limited(bytes: &[u8], max_items: usize) -> Image {
     let mut p = Plotter {
         max_items,
         to_nm: 25_400_000.0,
-        int_digits: 2,
-        dec_digits: 4,
+        format_x: (2, 4),
+        format_y: (2, 4),
         omit_trailing: false,
         incremental: false,
         pos: Point::ZERO,
@@ -275,16 +276,16 @@ impl Plotter {
                 // FS[L|T][A|I]X<i><d>Y<i><d>
                 self.omit_trailing = rest.starts_with('T');
                 self.incremental = rest.contains('I') && !rest.contains('A');
-                if let Some(x) = rest.find('X') {
-                    let d: Vec<u32> = rest[x + 1..]
-                        .chars()
-                        .take(2)
-                        .filter_map(|c| c.to_digit(10))
-                        .collect();
-                    if d.len() == 2 {
-                        self.int_digits = d[0] as usize;
-                        self.dec_digits = d[1] as usize;
-                    }
+                let digits = |axis: char| {
+                    let mut d = rest.split_once(axis)?.1.chars();
+                    Some((
+                        d.next()?.to_digit(10)? as usize,
+                        d.next()?.to_digit(10)? as usize,
+                    ))
+                };
+                if let Some(x) = digits('X') {
+                    self.format_x = x;
+                    self.format_y = digits('Y').unwrap_or(x);
                 }
             }
             "MO" => {
@@ -475,7 +476,7 @@ impl Plotter {
             let i = rest.find(key)?;
             let s: String = rest[i + 1..]
                 .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
                 .collect();
             finite(&s)
         };
@@ -629,10 +630,10 @@ impl Plotter {
                     91 => self.incremental = true,
                     _ => {}
                 },
-                b'X' => x = Some(self.coord(num, self.image_scale.0)),
-                b'Y' => y = Some(self.coord(num, self.image_scale.1)),
-                b'I' => i = Some(self.coord(num, self.image_scale.0)),
-                b'J' => j = Some(self.coord(num, self.image_scale.1)),
+                b'X' => x = Some(self.coord(num, self.image_scale.0, self.format_x)),
+                b'Y' => y = Some(self.coord(num, self.image_scale.1, self.format_y)),
+                b'I' => i = Some(self.coord(num, self.image_scale.0, self.format_x)),
+                b'J' => j = Some(self.coord(num, self.image_scale.1, self.format_y)),
                 b'D' => d = warning::int::<i32>(num),
                 0 => self.warnings.warn(
                     "gerber.gerber.syntax",
@@ -701,8 +702,8 @@ impl Plotter {
     }
 
     /// Decodes a coordinate and applies the deprecated `%SF` scale factor of its axis.
-    fn coord(&mut self, s: &[u8], scale: f64) -> Coord {
-        let v = warning::fixed_point(s, self.int_digits, self.dec_digits, self.omit_trailing);
+    fn coord(&mut self, s: &[u8], scale: f64, digits: (usize, usize)) -> Coord {
+        let v = warning::fixed_point(s, digits.0, digits.1, self.omit_trailing);
         let nm = v * self.to_nm * scale;
         if nm.abs() > COORD_LIMIT as f64 {
             self.warnings.warn(
@@ -1490,9 +1491,35 @@ mod tests {
     }
 
     #[test]
+    fn per_axis_format_applies_to_positions_and_arc_offsets() {
+        let img = read(
+            "%FSLAX24Y33*%%MOMM*%%ADD10C,0.1*%D10*X10000Y1000D02*G75*G03X20000Y2000I0J1000D01*M02*",
+        );
+        let Shape::Arc {
+            center,
+            radius,
+            sweep,
+            ..
+        } = img.items[0].shape
+        else {
+            panic!()
+        };
+        assert_eq!(center, Point::from_mm(1.0, 2.0));
+        assert_eq!(radius, 1_000_000);
+        assert!((sweep - 90.0).abs() < 1e-6);
+        let img = read("%FSTAX23Y34*%%MOMM*%%ADD10C,0.1*%D10*X01Y001D02*X02Y002D01*M02*");
+        let Shape::Line { start, end } = img.items[0].shape else {
+            panic!()
+        };
+        assert_eq!(start, Point::from_mm(1.0, 1.0));
+        assert_eq!(end, Point::from_mm(2.0, 2.0));
+    }
+
+    #[test]
     fn step_and_repeat_copies() {
-        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,1*%%SRX2Y3I5.0J5.0*%D10*X0Y0D03*%SR*%M02*");
+        let img = read("%FSLAX24Y24*%%MOMM*%%ADD10C,1*%%SRX2Y3I+5.0J+5.0*%D10*X0Y0D03*%SR*%M02*");
         assert_eq!(img.items.len(), 6);
+        assert_eq!(img.items[5].shape.bbox().min, Point::from_mm(4.5, 9.5));
     }
 
     #[test]

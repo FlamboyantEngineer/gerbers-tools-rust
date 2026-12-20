@@ -293,6 +293,9 @@ fn read_layers<'a>(
     // Dark regions of the layers the outline comes from: a profile may be written as a region.
     let mut regions: Vec<(Layer, Shape)> = Vec::new();
     let mut claimed: Vec<(Layer, &str)> = Vec::new();
+    // Only infer KiCad abbreviations when every X2 copper name used for
+    // connectivity comes from KiCad. Mixed exports can otherwise hide shorts.
+    let mut kicad = true;
     for art in &mut artwork {
         let layer = art.layer;
         if layer != Layer::Drill
@@ -336,6 +339,13 @@ fn read_layers<'a>(
         } else {
             items
         };
+        let named_copper = layer.is_copper() && !art.negative;
+        let from_kicad = art
+            .image
+            .file_attributes
+            .get("GenerationSoftware")
+            .and_then(|v| v.first())
+            .is_some_and(|vendor| vendor.eq_ignore_ascii_case("KiCad"));
         for it in items {
             if it.region && !it.clear && matches!(layer, Layer::BoardOutline | Layer::Mechanical(1))
             {
@@ -345,6 +355,9 @@ fn read_layers<'a>(
                 .net
                 .as_deref()
                 .and_then(|n| interner.intern(&mut board, n));
+            if named_copper && !from_kicad && !it.clear && net.is_some() {
+                kicad = false;
+            }
             board.graphics.push(Graphic {
                 layer,
                 shape: it.shape,
@@ -394,16 +407,13 @@ fn read_layers<'a>(
     refit_guessed_formats(&board, &mut drills, &mut design);
     add_holes(&mut board, &drills);
     assemble_outline(&mut board, &regions, &mut design);
-    let kicad = artwork.iter().any(|a| {
-        a.layer.is_copper()
-            && a.image
-                .file_attributes
-                .get("GenerationSoftware")
-                .and_then(|v| v.first())
-                .is_some_and(|vendor| vendor.eq_ignore_ascii_case("KiCad"))
-    });
     let aliases = netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
     if let Some(points) = points {
+        // Only callers keeping the points need names that outlive the netlists.
+        let aliases: std::collections::HashMap<_, _> = aliases
+            .into_iter()
+            .map(|(name, id)| (name.to_owned(), id))
+            .collect();
         for (_, netlist) in netlists {
             points.extend(netlist.points.into_iter().map(|mut point| {
                 if let Some(name) = &mut point.net

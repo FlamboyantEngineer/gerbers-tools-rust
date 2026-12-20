@@ -38,12 +38,12 @@ const MATCH_TOLERANCE: Coord = 50_000;
 
 /// Assigns the nets of `netlists` to the copper graphics of `board` and adds the netlist's
 /// diagnostics. Return the IPC names that were unambiguously reconciled to X2 nets.
-pub(crate) fn assign(
+pub(crate) fn assign<'a>(
     board: &mut Board,
-    netlists: &[(&str, Netlist)],
+    netlists: &'a [(&str, Netlist)],
     kicad: bool,
     diagnostics: &mut Vec<Diagnostic>,
-) -> HashMap<String, usize> {
+) -> HashMap<&'a str, usize> {
     if netlists.is_empty() {
         return HashMap::new();
     }
@@ -312,9 +312,6 @@ pub(crate) fn assign(
     }
     outline_from_netlist(board, netlists, &transform, &file, diagnostics);
     aliases
-        .into_iter()
-        .map(|(name, id)| (name.to_owned(), id))
-        .collect()
 }
 
 fn add_net(nets: &mut HashMap<usize, Vec<usize>>, root: usize, net: usize) {
@@ -367,7 +364,11 @@ fn kicad_aliases<'a>(
                 || name.len() == 14 && upper.ends_with(name)
                 || name.len() == 58 && full.ends_with(name)
                 || name.rsplit_once('#').is_some_and(|(tail, number)| {
-                    tail.len() == 10 && number.parse::<u32>().is_ok() && upper.ends_with(tail)
+                    tail.len() == 10
+                        && !number.starts_with('0')
+                        && number.bytes().all(|b| b.is_ascii_digit())
+                        && number.parse::<u32>().is_ok()
+                        && upper.ends_with(tail)
                 });
             alias.then_some((name, id))
         })

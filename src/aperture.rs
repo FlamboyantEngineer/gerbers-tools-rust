@@ -472,8 +472,8 @@ pub fn merge_pieces(pieces: Vec<Exposed>) -> Vec<Exposed> {
     resolve(pieces, true)
 }
 
-/// Consecutive dark pieces are merged in one operation and each clear piece costs one more,
-/// so the work grows with the number of pieces, not with its square.
+/// Batch consecutive pieces of the same exposure. A row of cutouts
+/// should not require re-clipping the entire aperture for every hole.
 fn resolve(pieces: Vec<Exposed>, merge: bool) -> Vec<Exposed> {
     use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
     use i_overlay::float::simplify::SimplifyShape;
@@ -505,29 +505,25 @@ fn resolve(pieces: Vec<Exposed>, merge: bool) -> Vec<Exposed> {
                 .collect(),
         }
     };
-    // `acc` is merged; `run` holds the dark pieces since.
     let mut acc: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
-    let mut run: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
-    for (piece, dark) in &pieces {
-        let s = shape(piece);
-        if s.first().is_none_or(|r| r.len() < 3) {
+    for run in pieces.chunk_by(|a, b| a.1 == b.1) {
+        let dark = run[0].1;
+        if !dark && acc.is_empty() {
             continue;
         }
-        if *dark {
-            run.push(s);
-            continue;
-        }
-        if !run.is_empty() {
-            acc.append(&mut run);
+        let shapes = run
+            .iter()
+            .map(|(piece, _)| shape(piece))
+            .filter(|s| s.first().is_some_and(|r| r.len() >= 3));
+        if dark {
+            acc.extend(shapes);
             acc = acc.simplify_shape(FillRule::NonZero);
+        } else {
+            let cuts: Vec<_> = shapes.collect();
+            if !cuts.is_empty() {
+                acc = acc.overlay(&cuts, OverlayRule::Difference, FillRule::NonZero);
+            }
         }
-        if !acc.is_empty() {
-            acc = acc.overlay(&s, OverlayRule::Difference, FillRule::NonZero);
-        }
-    }
-    if !run.is_empty() {
-        acc.append(&mut run);
-        acc = acc.simplify_shape(FillRule::NonZero);
     }
     let contour = |r: &Vec<[f64; 2]>| {
         Contour::from_points(&r.iter().map(|&[x, y]| point(x, y)).collect::<Vec<_>>())
@@ -578,14 +574,17 @@ fn thermal(center: Point, ro: f64, ri: f64, gap: f64, rotation: f64) -> Vec<Piec
             point(r * t.cos(), r * t.sin())
         };
         let mut pts = Vec::new();
-        let steps = 16;
+        // Reserve half the model tolerance for this first approximation,
+        // leaving room for later contour flattening in the viewer.
+        let tolerance = ecad_model::outline::DEFAULT_TOLERANCE as f64 / 2.0;
+        let steps = ecad_model::geometry::arc_steps(ro, a1 - a0, tolerance).max(16);
         for i in 0..=steps {
-            pts.push(at(ro, a0 + (a1 - a0) * f64::from(i) / f64::from(steps)));
+            pts.push(at(ro, a0 + (a1 - a0) * i as f64 / steps as f64));
         }
         if ri > half && base + 90.0 - off_i > base + off_i {
             let (b0, b1) = (base + off_i, base + 90.0 - off_i);
             for i in (0..=steps).rev() {
-                pts.push(at(ri, b0 + (b1 - b0) * f64::from(i) / f64::from(steps)));
+                pts.push(at(ri, b0 + (b1 - b0) * i as f64 / steps as f64));
             }
         } else {
             pts.push(point(half, half).rotated(Point::ZERO, base));
@@ -785,6 +784,48 @@ mod tests {
             (c.x - at.x).abs() < 1000 && (c.y - at.y).abs() < 1000,
             "centre {c:?}, want {at:?}"
         );
+    }
+
+    #[test]
+    fn consecutive_cuts_overlap_and_later_exposure_can_refill_them() {
+        let m = Macro {
+            statements: [
+                "1,0,10,0,0",
+                "21,1,8,6,0,0,0",
+                "1,0,2,-0.5,0",
+                "1,0,2,0.5,0",
+                "1,0,1,3,0",
+                "1,1,0.5,0,0",
+            ]
+            .map(str::to_owned)
+            .into(),
+        };
+        let pieces = merge_pieces(m.instantiate(&[], 1e6, &mut Vec::new()));
+        assert_eq!(pieces.len(), 2);
+        let mut counts = pieces
+            .iter()
+            .map(|(p, dark)| {
+                assert!(*dark);
+                let Piece::Outline { holes, .. } = p else {
+                    panic!()
+                };
+                holes.len()
+            })
+            .collect::<Vec<_>>();
+        counts.sort_unstable();
+        assert_eq!(counts, [0, 2]);
+    }
+
+    #[test]
+    fn large_thermal_chords_stay_close_to_the_outer_circle() {
+        let radius = 15_000_000.0;
+        let pieces = thermal(Point::ZERO, radius, 9e6, 1e6, 0.0);
+        let Piece::Outline { outline, .. } = &pieces[0] else {
+            panic!()
+        };
+        let points = outline.flatten(1.0);
+        let sum = points[0] + points[1];
+        assert!(radius - sum.distance(Point::ZERO) / 2.0 < 5_001.0);
     }
 
     #[test]

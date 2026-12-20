@@ -180,6 +180,7 @@ fn check_demo(d: &Design) {
 
     // Graphics: user symbol, square line, negative pad, plane features, mask, silk, outlines.
     let on = |l: Layer| b.graphics.iter().filter(move |g| g.layer == l);
+    assert_eq!(on(Layer::BoardOutline).count(), 2);
     assert_eq!(on(Layer::TOP_COPPER).count(), 3);
     assert_eq!(on(Layer::TOP_COPPER).filter(|g| g.clear).count(), 1);
     assert_eq!(
@@ -205,6 +206,35 @@ fn check_demo(d: &Design) {
 #[test]
 fn reads_a_file_tree() {
     check_demo(&read_tree(&demo_files()));
+}
+
+#[test]
+fn mask_thickness_and_blind_drill_depth_do_not_replace_a_missing_core() {
+    let mut files = demo_files();
+    files.retain(|(path, _)| path != "demo/steps/pcb/layers/core/attrlist");
+    files.push((
+        "demo/steps/pcb/layers/smt/attrlist".to_owned(),
+        b"UNITS=MM\n.layer_dielectric = 0.015\n".to_vec(),
+    ));
+    for (path, data) in &mut files {
+        if path == "demo/steps/pcb/layers/drill/tools" {
+            *data = String::from_utf8_lossy(data)
+                .replace("THICKNESS=1600", "THICKNESS=1750")
+                .into_bytes();
+        }
+    }
+    assert_eq!(read_tree(&files).board.unwrap().thickness, 1_750_000);
+    for (path, data) in &mut files {
+        if path == "demo/matrix/matrix" {
+            *data = String::from_utf8_lossy(data)
+                .replace("END_NAME=BOT", "END_NAME=GND")
+                .into_bytes();
+        }
+    }
+    assert_eq!(
+        read_tree(&files).board.unwrap().thickness,
+        ecad_model::layer::DEFAULT_BOARD_THICKNESS
+    );
 }
 
 /// The demo job with one more drill layer `BD` from the bottom to the plane, as KiCad 11 writes
@@ -299,6 +329,69 @@ fn off_center_drills_stay_in_the_rotated_pad_frame() {
             assert_eq!((bbox.width(), bbox.height()), (300_000, 500_000));
         }
     }
+}
+
+#[test]
+fn mirrored_chamfers_and_per_layer_pad_angles_survive_import() {
+    let mut files = demo_files();
+    for (path, data) in &mut files {
+        let orientation = match path.as_str() {
+            "demo/steps/pcb/layers/top/features" => 4,
+            "demo/steps/pcb/layers/bot/features" => 5,
+            _ => continue,
+        };
+        *data = String::from_utf8_lossy(data)
+            .replace("$2 r600", "$2 r600\n$6 rect1400x800xc100x1")
+            .replace("P 2 5 2 P 0 0", &format!("P 2 5 6 P 0 {orientation}"))
+            .into_bytes();
+    }
+    let board = read_tree(&files).board.unwrap();
+    let pad = board
+        .pads
+        .iter()
+        .find(|p| p.position == mm(2.0, 5.0))
+        .unwrap();
+    assert!(matches!(
+        pad.shape,
+        PadShape::Chamfered {
+            corners: [true, false, false, false],
+            ..
+        }
+    ));
+    let bottom = pad.copper_on(Layer::BOTTOM_COPPER).unwrap();
+    let placed = pad.placed_polygons(&bottom, 0);
+    let outline = &placed[0].outline;
+    assert_eq!(outline.bbox().min, mm(1.6, 4.3));
+    assert_eq!(outline.bbox().max, mm(2.4, 5.7));
+    // Mirroring moves corner 1 to the top left. The bottom land also
+    // rotates clockwise, so its top right corner is now cut.
+    let points = outline.flatten(1.0);
+    assert!(!points.contains(&mm(2.4, 5.7)));
+    assert!(points.contains(&mm(2.3, 5.7)));
+    assert!(points.contains(&mm(2.4, 5.6)));
+}
+
+#[test]
+fn coincident_features_of_one_pin_keep_both_copper_outlines() {
+    let mut files = demo_files();
+    for (path, data) in &mut files {
+        let text = String::from_utf8_lossy(data);
+        *data = match path.as_str() {
+            "demo/steps/pcb/layers/top/features" => format!("{text}\nP 2 5 1 P 0 0\n"),
+            "demo/steps/pcb/eda/data" => text.replace("FID C 0 7", "FID C 0 7\nFID C 0 9"),
+            _ => continue,
+        }
+        .into_bytes();
+    }
+    let board = read_tree(&files).board.unwrap();
+    let pad = board
+        .pads
+        .iter()
+        .find(|p| p.position == mm(2.0, 5.0))
+        .unwrap();
+    let top = pad.copper_on(Layer::TOP_COPPER).unwrap();
+    assert_eq!(pad.placed_polygons(&top, 0).len(), 2);
+    assert_eq!(top.size.width, 1_000_000);
 }
 
 #[test]

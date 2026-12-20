@@ -689,8 +689,15 @@ fn copper_number(n: u8, count: u8) -> Layer {
 }
 
 /// Adds the holes of all drill files. A Gerber drill file's hole is dropped when an Excellon
-/// file has the same hole (both are usually exported).
+/// file has the same hole (both are usually exported). Keep the Excellon
+/// geometry and prefer its explicit plating, but retain unambiguous Gerber
+/// plating when the drill program lacks that information.
 fn add_holes(board: &mut Board, drills: &[Drills]) {
+    #[derive(Default)]
+    struct MatchingArtwork {
+        plated: bool,
+        non_plated: bool,
+    }
     let key = |h: &excellon::Drilled| {
         // Round to micrometres. The same slot can be routed in either direction.
         let r = |v: Coord| (v as f64 / 1000.0).round() as i64;
@@ -699,19 +706,42 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
         (a.min(b), a.max(b), r(h.diameter))
     };
     let count = board.copper_layer_count;
-    let mut excellon = std::collections::HashSet::new();
-    if drills.iter().any(|d| d.from_gerber && !d.holes.is_empty()) {
+    let mut excellon = std::collections::HashMap::new();
+    if drills.iter().any(|d| d.from_gerber && !d.holes.is_empty())
+        && drills.iter().any(|d| !d.from_gerber && !d.holes.is_empty())
+    {
         for d in drills.iter().filter(|d| !d.from_gerber) {
             let span = d.layers.span(count);
-            excellon.extend(d.holes.iter().map(|h| (span, key(h))));
+            excellon.extend(
+                d.holes
+                    .iter()
+                    .map(|h| ((span, key(h)), MatchingArtwork::default())),
+            );
+        }
+        for d in drills.iter().filter(|d| d.from_gerber) {
+            let span = d.layers.span(count);
+            for h in &d.holes {
+                if let Some(m) = excellon.get_mut(&(span, key(h))) {
+                    m.plated |= h.plated == Some(true);
+                    m.non_plated |= h.plated == Some(false);
+                }
+            }
         }
     }
     for d in drills {
         let span = d.layers.span(count);
         for h in &d.holes {
-            if d.from_gerber && !excellon.is_empty() && excellon.contains(&(span, key(h))) {
+            let duplicate = if excellon.is_empty() || !d.from_gerber && h.plated.is_some() {
+                None
+            } else {
+                excellon.get(&(span, key(h)))
+            };
+            if d.from_gerber && duplicate.is_some() {
                 continue;
             }
+            let plated = h
+                .plated
+                .unwrap_or_else(|| duplicate.is_none_or(|m| m.plated || !m.non_plated));
             let (dx, dy) = ((h.end.x - h.start.x) as f64, (h.end.y - h.start.y) as f64);
             let length = dx.hypot(dy);
             let center = ecad_model::Point::new(
@@ -723,7 +753,7 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
                 drill: Drill {
                     diameter: h.diameter,
                     slot_length: (length > 0.0).then(|| length.round() as i64 + h.diameter),
-                    plated: h.plated.unwrap_or(true),
+                    plated,
                     slot_rotation: dy.atan2(dx).to_degrees(),
                     ..Drill::default()
                 },
@@ -1158,6 +1188,26 @@ mod set_tests {
         assert!(g.graphics[0].clear);
         let both = set(&[("b.gbr", arc), ("b-NPTH.drl", drill)]).board.unwrap();
         assert_eq!(both.holes, e.holes);
+    }
+
+    #[test]
+    fn duplicate_excellon_slots_retain_unambiguous_gerber_plating() {
+        let route = "%TF.FileFunction,NonPlated,1,2,NPTH,Route*%%FSLAX24Y24*%%MOMM*%\
+            %ADD10C,0.4*%D10*X10000Y10000D02*X20000Y10000D01*M02*";
+        let drill = "METRIC,TZ\nT1C0.4\nX2000Y1000G85X1000Y1000\nM30\n";
+        for files in [
+            [("b.gbr", route), ("b.drl", drill)],
+            [("b.drl", drill), ("b.gbr", route)],
+        ] {
+            let b = set(&files).board.unwrap();
+            assert_eq!(b.holes.len(), 1);
+            assert!(!b.holes[0].drill.plated);
+            assert_eq!(b.holes[0].drill.slot_length, Some(1_400_000));
+        }
+        let b = set(&[("b.gbr", route), ("b-PTH.drl", drill)])
+            .board
+            .unwrap();
+        assert!(b.holes[0].drill.plated);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Excellon drill files: tools, holes, slots, repeats and routed paths.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use ecad_model::geometry::{Coord, Point};
@@ -162,14 +163,46 @@ struct Reader {
     pattern_offset: Point,
 }
 
+/// Normalise an NC block for both format detection and execution. Most
+/// programs already have compact uppercase records, so borrow those lines.
+pub(crate) fn block(raw: &str) -> Cow<'_, str> {
+    let data = raw.split(';').next().unwrap_or("").trim();
+    let data = if let Some(rest) = data.strip_prefix(['N', 'n'])
+        && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        rest.trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start()
+    } else {
+        data
+    };
+    if data
+        .bytes()
+        .any(|c| c.is_ascii_lowercase() || c.is_ascii_whitespace())
+    {
+        let mut compact = data.to_ascii_uppercase();
+        compact.retain(|c| !c.is_ascii_whitespace());
+        Cow::Owned(compact)
+    } else {
+        Cow::Borrowed(data)
+    }
+}
+
+/// An end block may carry park coordinates. They are not drill hits,
+/// and neither they nor trailing programs should influence zero suppression.
+fn end_program(cmd: &str) -> bool {
+    cmd.strip_prefix("M30")
+        .or_else(|| cmd.strip_prefix("M00"))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['X', 'Y', '*']))
+}
+
 impl Reader {
     fn new(text: &str) -> Self {
         // Whether numbers are written with leading zeros: the only reliable hint when a file
         // does not declare its zero suppression.
         let leading_zero_seen = text
             .lines()
-            .map(|l| l.split_once(';').map_or(l, |(data, _)| data).trim())
-            .take_while(|l| !l.eq_ignore_ascii_case("M30") && !l.eq_ignore_ascii_case("M00"))
+            .map(block)
+            .take_while(|l| !end_program(l))
             .any(|l| {
                 warning::words(l.as_bytes()).any(|(c, n)| {
                     let digits = n
@@ -227,10 +260,11 @@ impl Reader {
             self.comment(comment.trim());
             return true;
         }
-        // Data, possibly followed by a comment.
-        let data = line.split(';').next().unwrap_or("").trim();
-        let upper = data.to_ascii_uppercase();
-        let upper = upper.as_str();
+        let data = block(line);
+        let upper = data.as_ref();
+        if end_program(upper) {
+            return false;
+        }
         if upper.starts_with("METRIC") || upper.starts_with("INCH") {
             self.unit_line(upper);
             return true;
@@ -238,11 +272,8 @@ impl Reader {
         match upper {
             "M48" => self.in_header = true,
             "%" | "M95" => self.in_header = false,
-            "M30" | "M00" => return false,
             "M71" => self.set_units(true),
             "M72" => self.set_units(false),
-            "G90" => self.incremental = false,
-            "G91" => self.incremental = true,
             // Tool down does nothing by itself; tool up (`M16`, `M17`) ends the routed path, so
             // later bare coordinates are drill hits again (KiCad: `FinishRouteCommand`).
             "M15" => {}
@@ -269,9 +300,7 @@ impl Reader {
                 self.zero = self.read_xy(&upper[3..], Point::ZERO);
                 self.incremental = incremental;
             }
-            _ if upper.starts_with(['X', 'Y'])
-                || upper.starts_with("G0")
-                || upper.starts_with("G85")
+            _ if upper.starts_with(['X', 'Y', 'G'])
                 || matches!(self.motion, Motion::Arc { .. }) && upper.starts_with(['I', 'J']) =>
             {
                 self.coordinates(upper);
@@ -518,6 +547,9 @@ impl Reader {
             self.tools.insert(n, dia);
             if let Some(t) = self.current_type {
                 self.tool_plated.insert(n, t);
+            } else {
+                // A redefined tool does not inherit a cleared aperture attribute.
+                self.tool_plated.remove(&n);
             }
             // Outside the header a definition also selects the tool.
             if !self.in_header {
@@ -633,26 +665,31 @@ impl Reader {
     }
 
     fn coordinates(&mut self, upper: &str) {
-        // A header holds no coordinates: they end a header not closed by `%`.
-        self.in_header = false;
-        let cmd = if upper.starts_with("G0") {
-            self.motion = match upper.get(..3) {
-                Some("G00") => Motion::Rapid,
-                Some("G01") => Motion::Linear,
-                Some("G02") => Motion::Arc { ccw: false },
-                Some("G03") => Motion::Arc { ccw: true },
-                Some("G05") => Motion::Drill,
+        // Distance and motion modes may share a block (G91G01X...).
+        // Parse complete numeric codes so G1 is a line but G10 is not.
+        let mut cmd = upper;
+        while let Some(rest) = cmd.strip_prefix('G') {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            match rest[..digits].parse::<u8>() {
+                Ok(0) => self.motion = Motion::Rapid,
+                Ok(1) => self.motion = Motion::Linear,
+                Ok(n @ (2 | 3)) => self.motion = Motion::Arc { ccw: n == 3 },
+                Ok(5) => self.motion = Motion::Drill,
+                Ok(n @ (90 | 91)) => self.incremental = n == 91,
+                Ok(85) => break,
                 _ => {
                     if upper.contains(['X', 'Y']) {
                         self.unsupported();
                     }
                     return;
                 }
-            };
-            &upper[3..]
-        } else {
-            upper
-        };
+            }
+            cmd = &rest[digits..];
+        }
+        // A header holds no coordinates: they end a header not closed by `%`.
+        if cmd.contains(['X', 'Y']) {
+            self.in_header = false;
+        }
         if let Some((a, b)) = cmd.split_once("G85") {
             let start = self.read_xy(a, self.pos);
             let end = self.read_xy(b, start);
@@ -868,6 +905,52 @@ mod review_tests {
         let d = read("METRIC\nT1C0.5\nX125Y5 ; moved from X0125\nM30\nX0125Y005\n");
         assert_eq!(d.holes.len(), 1);
         assert_eq!(d.holes[0].start, Point::new(125_000, 5_000));
+    }
+
+    #[test]
+    fn numbered_modal_blocks_preserve_distance_and_motion_independently() {
+        let d = read(
+            "N10 M48\nN20 METRIC,TZ\nN30 T1 C0.5\nN40 %\nN50 T1\n\
+            N60 G90 G0 X 1000 Y 2000\nN70 G91 G1 X3000\nN80 Y1000\n\
+            N90 G90 X5000\nN100 G5 X6000\nN110 G91 X1000G85 Y-2000\nN120 M30\n",
+        );
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+        let spans: Vec<_> = d.holes.iter().map(|h| (h.start, h.end)).collect();
+        let p = Point::from_mm;
+        assert_eq!(
+            spans,
+            [
+                (p(1., 2.), p(4., 2.)),
+                (p(4., 2.), p(4., 3.)),
+                (p(4., 3.), p(5., 3.)),
+                (p(6., 3.), p(6., 3.)),
+                (p(7., 3.), p(7., 1.)),
+            ]
+        );
+        let d = read("METRIC,TZ\nT1C0.5\nG0X1000Y1000\nG3X2000Y2000J1000\nG10X5000\nM30\n");
+        assert!(d.holes.len() > 2);
+        assert_eq!(d.holes.last().unwrap().end, p(2., 2.));
+        assert_eq!(codes(&d), ["gerber.drill.unsupported"]);
+    }
+
+    #[test]
+    fn park_coordinates_end_format_detection_and_drilling() {
+        let d = read("METRIC\nT1C0.5\nX125Y5\nn40 m30 x00001 y00002\nX0125Y005\n");
+        assert_eq!(d.holes.len(), 1);
+        assert_eq!(d.holes[0].start, Point::new(125_000, 5_000));
+        assert_eq!(codes(&d), ["gerber.drill.undeclared-format"]);
+    }
+
+    #[test]
+    fn redefined_tool_uses_the_current_plating_attributes() {
+        let d = read_named(
+            "board-PTH.drl",
+            b"METRIC,TZ\n; #@! TA.AperFunction,NonPlated,NPTH\n\
+            T1C0.4\nX1000Y1000\n; #@! TD\nT1C0.6\nX2000\nM30\n",
+            None,
+        );
+        assert_eq!(d.holes[0].plated, Some(false));
+        assert_eq!(d.holes[1].plated, Some(true));
     }
 
     #[test]

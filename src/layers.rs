@@ -80,23 +80,33 @@ pub fn identify(name: &str, text: &str) -> FileKind {
 
 pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) -> FileKind {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let head: String = text.chars().take(4096).collect();
-    let lower_name = name.to_ascii_lowercase();
+    let head = &text[..text.floor_char_boundary(4096)];
     if crate::ipc356::is_netlist(text) {
         return FileKind::Netlist;
     }
-    let is_gerber =
-        text.contains("%FS") || head.contains("%MO") || head.contains("G04") && head.contains("D0");
-    let is_drill = !is_gerber
-        && (head.trim_start().starts_with("M48")
-            || head.lines().any(|l| {
-                let l = l.trim().to_ascii_uppercase();
+    // A drill header is stronger evidence than a Gerber token inside a
+    // machine comment. The first active block can follow a long preamble.
+    let header = text
+        .lines()
+        .map(str::trim_start)
+        .find(|line| !line.is_empty() && !line.starts_with(';'))
+        .is_some_and(|line| {
+            line.starts_with(['M', 'm', 'N', 'n']) && crate::excellon::block(line) == "M48"
+        });
+    let is_gerber = !header
+        && (text.contains("%FS")
+            || head.contains("%MO")
+            || head.contains("G04") && head.contains("D0"));
+    let is_drill = header
+        || !is_gerber
+            && head.lines().any(|l| {
+                let l = crate::excellon::block(l);
                 l.starts_with("METRIC")
                     || l.starts_with("INCH")
                     || (l.starts_with('T')
                         && l.contains('C')
                         && l[1..].starts_with(|c: char| c.is_ascii_digit()))
-            }));
+            });
     if is_drill {
         let function = file_function_in(text).or(job_function);
         let plated = function
@@ -113,7 +123,7 @@ pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) 
     if let Some(layer) = function.and_then(from_file_function) {
         return FileKind::Gerber(Some(layer));
     }
-    FileKind::Gerber(from_name(&lower_name))
+    FileKind::Gerber(from_name(name))
 }
 
 /// The value of the first `TF.FileFunction` attribute written in `text` (as `%TF…*%` or as a
@@ -601,6 +611,20 @@ mod tests {
                 "{function}"
             );
         }
+    }
+
+    #[test]
+    fn active_program_header_wins_over_tokens_in_machine_comments() {
+        let drill = format!(
+            "; %FS G04 D01 {}\nn10 m48\nn20 metric,tz\nn30 T1C0.1\n%\nT1\nX1000Y2000\nM30\n",
+            "a".repeat(5000)
+        );
+        assert_eq!(
+            identify("board.drl", &drill),
+            FileKind::Drill { plated: None }
+        );
+        let b = crate::read_file("board.drl", &drill).board.unwrap();
+        assert_eq!(b.holes[0].position, ecad_model::Point::from_mm(1., 2.));
     }
 
     #[test]

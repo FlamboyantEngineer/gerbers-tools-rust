@@ -58,7 +58,13 @@ pub(crate) fn assign<'a>(
             format!("{file}: more than one netlist; all are used"),
         ));
     }
-    let points: Vec<&TestPoint> = netlists.iter().flat_map(|(_, n)| &n.points).collect();
+    let electrical =
+        |p: &TestPoint| p.kind % 100 != 67 && p.hole.is_none_or(|h| h.plated != Some(false));
+    let points: Vec<&TestPoint> = netlists
+        .iter()
+        .flat_map(|(_, n)| &n.points)
+        .filter(|p| electrical(p))
+        .collect();
     let count = board.copper_layer_count.max(1);
 
     // 1. Alignment.
@@ -69,48 +75,51 @@ pub(crate) fn assign<'a>(
     let mut seeds: Vec<(Layer, Point, Coord, &str)> = Vec::new();
     let positive: Vec<Layer> = copper_layers(board);
     let mut unplaced = Vec::new();
-    // Some writers use A02 for the back regardless of stack size. A03 or
-    // higher indicates physical layer numbering, including embedded pads.
-    let physical_access = points.iter().any(|p| p.access.is_some_and(|a| a > 2));
-    for p in &points {
-        let Some(net) = p.net.as_deref() else {
-            continue;
-        };
-        if p.hole.is_some_and(|h| h.plated == Some(false)) || p.kind % 100 == 67 {
-            continue;
-        }
-        let at = map(p.position);
-        // A round land is written with Y size 0 (KiCad's rule), so the X size is its diameter.
-        let (sx, sy) = p.size;
-        let land = if sy == 0 { sx } else { sx.min(sy) }.max(0) / 2;
-        let first = seeds.len();
-        let drilled = p.hole.is_some_and(|h| h.plated != Some(false));
-        if let Some((from, to)) = p.span.filter(|_| drilled) {
-            // A blind or buried via: every copper layer it spans.
-            let radius = land.max(p.hole.map_or(0, |h| h.diameter / 2));
-            let mut layers: Vec<Layer> = (from..=to)
-                .map(|n| crate::copper_number(n, count))
-                .filter(|l| positive.contains(l))
-                .collect();
-            layers.dedup();
-            seeds.extend(layers.into_iter().map(|l| (l, at, radius, net)));
-        } else if p.is_through() {
-            let radius = land.max(p.hole.map_or(0, |h| h.diameter / 2));
-            seeds.extend(positive.iter().map(|&l| (l, at, radius, net)));
-        } else {
-            let layer = match p.access {
-                Some(1) | None => Layer::TOP_COPPER,
-                Some(2) if p.kind % 100 == 27 && !physical_access => Layer::BOTTOM_COPPER,
-                Some(n) => crate::copper_number(n, count),
+    for (_, netlist) in netlists {
+        // Some writers use A02 for the back regardless of stack size. Only
+        // in-range surface accesses in this file establish physical numbering.
+        // A buried via or tooling hole is not evidence about SMD numbering.
+        let physical_access = netlist.points.iter().any(|p| {
+            p.kind % 100 == 27 && electrical(p) && p.access.is_some_and(|a| a > 2 && a <= count)
+        });
+        for p in netlist.points.iter().filter(|p| electrical(p)) {
+            let Some(net) = p.net.as_deref() else {
+                continue;
             };
-            seeds.push((layer, at, land, net));
+            let at = map(p.position);
+            // A round land is written with Y size 0 (KiCad's rule), so the X size is its diameter.
+            let (sx, sy) = p.size;
+            let land = if sy == 0 { sx } else { sx.min(sy) }.max(0) / 2;
+            let first = seeds.len();
+            let drilled = p.hole.is_some_and(|h| h.plated != Some(false));
+            if let Some((from, to)) = p.span.filter(|_| drilled) {
+                // A blind or buried via: every copper layer it spans.
+                let radius = land.max(p.hole.map_or(0, |h| h.diameter / 2));
+                let layers = (from..=to.min(count))
+                    .map(|n| crate::copper_number(n, count))
+                    .filter(|l| positive.contains(l));
+                seeds.extend(layers.map(|l| (l, at, radius, net)));
+            } else if p.is_through() {
+                let radius = land.max(p.hole.map_or(0, |h| h.diameter / 2));
+                seeds.extend(positive.iter().map(|&l| (l, at, radius, net)));
+            } else if p.access.is_none_or(|n| n <= count) {
+                let layer = match p.access {
+                    Some(1) | None => Layer::TOP_COPPER,
+                    Some(2) if p.kind % 100 == 27 && !physical_access => Layer::BOTTOM_COPPER,
+                    Some(n) => crate::copper_number(n, count),
+                };
+                seeds.push((layer, at, land, net));
+            }
+            unplaced.push(first..seeds.len());
         }
-        unplaced.push((first..seeds.len(), p));
     }
     for c in netlists.iter().flat_map(|(_, n)| &n.conductors) {
         let Some(net) = c.net.as_deref() else {
             continue;
         };
+        if c.layer > count {
+            continue;
+        }
         let layer = crate::copper_number(c.layer.max(1), count);
         for path in &c.paths {
             seeds.extend(path.iter().map(|&p| (layer, map(p), c.width / 2, net)));
@@ -208,7 +217,11 @@ pub(crate) fn assign<'a>(
     }
     let missed = unplaced
         .iter()
-        .filter(|(range, _)| seed_owner[range.clone()].iter().all(Option::is_none))
+        .filter(|range| {
+            seed_owner[range.start..range.end]
+                .iter()
+                .all(Option::is_none)
+        })
         .count();
     if missed > 0 {
         diagnostics.push(Diagnostic::warning(

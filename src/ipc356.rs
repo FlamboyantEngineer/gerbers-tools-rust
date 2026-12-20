@@ -171,6 +171,9 @@ pub fn is_netlist(text: &str) -> bool {
         .take(200)
     {
         let b = line.as_bytes();
+        if b.starts_with(b"999") {
+            break;
+        }
         match b[0] {
             b'C' | b'P' if b.len() == 1 || b[1] == b' ' => {}
             b'0' | b'3' | b'9' if b.len() >= 3 && b[..3].iter().all(u8::is_ascii_digit) => {
@@ -200,12 +203,12 @@ pub fn read(text: &str) -> Netlist {
     let mut raw: Vec<Raw> = Vec::new();
     // Lines are read first, then numbers scaled: `UNITS` may come after a record in a
     // hand-edited file, and the standard allows only one.
-    let mut lines: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_end_matches(['\r', ' ', '\t']);
-        if line.is_empty() {
-            continue;
-        }
+    let records = text
+        .lines()
+        .take_while(|l| !l.starts_with("999"))
+        .map(|l| l.trim_end_matches(['\r', ' ', '\t']))
+        .filter(|l| !l.is_empty());
+    for line in records.clone() {
         if let Some(rest) = line.strip_prefix('P').filter(|r| r.starts_with(' ')) {
             let rest = rest.trim();
             let (key, value) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -245,9 +248,7 @@ pub fn read(text: &str) -> Netlist {
                 }
                 aliases.insert(key, value.to_owned());
             }
-            continue;
         }
-        lines.push(line);
     }
     let units = units.unwrap_or_else(|| {
         warnings.info(
@@ -259,7 +260,12 @@ pub fn read(text: &str) -> Netlist {
     let scale = units.nm();
     // Coordinates are modal through continuation records.
     let mut modal = (0i64, 0i64);
-    for line in lines {
+    // Scan again instead of keeping a second vector of every record. A
+    // parameter after the program terminator must not affect this netlist.
+    for line in records {
+        if line.starts_with("P ") {
+            continue;
+        }
         let b = line.as_bytes();
         if b[0] == b'C' && (b.len() == 1 || b[1] == b' ') {
             continue;
@@ -336,7 +342,10 @@ pub fn read(text: &str) -> Netlist {
                     .get(17..)
                     .is_some_and(|t| t.trim_start().starts_with('*'));
                 let mut more = more.into_iter();
-                if !starts_new && let (Some(last), Some(first)) = (paths.last_mut(), more.next()) {
+                if !starts_new
+                    && let Some(last) = paths.last_mut()
+                    && let Some(first) = more.next()
+                {
                     last.extend(first);
                 }
                 paths.extend(more);

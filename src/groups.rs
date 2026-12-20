@@ -206,6 +206,7 @@ fn board_name_of_layer(path: &str) -> &str {
 // accepting a case-insensitive match only when unambiguous.
 #[derive(Default)]
 struct Sources<'a> {
+    artwork: BTreeSet<(&'a str, String)>,
     paths: BTreeSet<&'a str>,
     folded: BTreeMap<String, Option<&'a str>>,
     // Altium puts the drill and test report beside the Gerber directory.
@@ -257,7 +258,16 @@ impl<'a> Sources<'a> {
                     .or_insert(Some(path));
             }
         }
+        sources.artwork = artwork;
         sources
+    }
+    /// Altium's matched siblings participate in job discovery and loading
+    /// exactly like companion files inside the Gerber directory.
+    fn directory(&self, path: &'a str) -> &'a str {
+        self.companion_dirs
+            .get(path)
+            .copied()
+            .unwrap_or_else(|| folder(path))
     }
     fn resolve(&self, job: &str, reference: &str) -> Option<&'a str> {
         if reference.starts_with(['/', '\\']) || reference.contains([':', '\0']) {
@@ -355,6 +365,7 @@ fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manife
 // KiCad commonly leaves drills out of FilesAttributes. Only add matching
 // drill files in the job's own directory.
 fn matching_drills<'a>(
+    sources: &Sources<'a>,
     job: &str,
     layers: &[&str],
     candidates: impl Iterator<Item = &'a str>,
@@ -363,13 +374,14 @@ fn matching_drills<'a>(
         .chain(layers.iter().copied())
         .map(|path| board_name(path).to_lowercase())
         .collect();
-    // The unstripped name first: digits also end ordinary board names (`amp_1_2-PTH.drl`).
+    // An exact artwork stem wins over a possible layer pair suffix. A
+    // drill for amp_1_2 must not also get attached to amp.
     candidates
         .filter(|p| {
-            folder(p) == folder(job)
+            sources.directory(p) == folder(job)
                 && is_drill_file(p)
                 && (names.contains(&board_name_of_layer(p).to_lowercase())
-                    || names.contains(&board_name(p).to_lowercase()))
+                    || names.contains(&group_name(p, &sources.artwork).to_lowercase()))
         })
         .collect()
 }
@@ -377,6 +389,7 @@ fn matching_drills<'a>(
 /// The netlists in the job's folder that belong to it: those named like the job or its
 /// layers, else the only netlist in the folder when the job is unambiguous.
 fn matching_netlists<'a>(
+    sources: &Sources<'a>,
     job: &str,
     layers: &[&str],
     candidates: impl Iterator<Item = &'a str>,
@@ -387,7 +400,7 @@ fn matching_netlists<'a>(
         .map(|path| board_name(path).to_lowercase())
         .collect();
     let here: Vec<&str> = candidates
-        .filter(|p| folder(p) == folder(job) && is_netlist(p))
+        .filter(|p| sources.directory(p) == folder(job) && is_netlist(p))
         .collect();
     let named: Vec<&str> = here
         .iter()
@@ -409,7 +422,7 @@ pub fn group_files(
     mut read_job: impl FnMut(&str) -> Option<Arc<Vec<u8>>>,
 ) -> Vec<GerberGroup> {
     let sources = Sources::new(paths.iter().map(String::as_str));
-    let artwork = artwork_names(sources.paths.iter().copied());
+    let artwork = &sources.artwork;
     let mut groups = Vec::new();
     let mut claimed = BTreeSet::new();
     let mut jobs = Vec::new();
@@ -429,18 +442,14 @@ pub fn group_files(
     }
     let mut folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for &path in sources.paths.difference(&claimed) {
-        let dir = sources
-            .companion_dirs
-            .get(path)
-            .copied()
-            .unwrap_or_else(|| folder(path));
+        let dir = sources.directory(path);
         folders.entry(dir).or_default().push(path);
     }
     for (job, mut layers) in jobs {
         if !layers.is_empty()
             && let Some(files) = folders.get(folder(job))
         {
-            let drills = matching_drills(job, &layers, files.iter().copied());
+            let drills = matching_drills(&sources, job, &layers, files.iter().copied());
             claimed.extend(drills.iter().copied());
             layers.extend(drills);
             // A fallback must never take a later job's named netlist or
@@ -449,7 +458,8 @@ pub fn group_files(
                 && !files
                     .iter()
                     .any(|p| is_gerber_extension(ext(p)) && !is_drill_like(p));
-            let netlists = matching_netlists(job, &layers, files.iter().copied(), only_job);
+            let netlists =
+                matching_netlists(&sources, job, &layers, files.iter().copied(), only_job);
             claimed.extend(netlists.iter().copied());
             layers.extend(netlists);
         }
@@ -482,7 +492,7 @@ pub fn group_files(
         let mut stems: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for &path in &loose {
             stems
-                .entry(group_name(path, &artwork).to_lowercase())
+                .entry(group_name(path, artwork).to_lowercase())
                 .or_default()
                 .push(path);
         }
@@ -501,7 +511,7 @@ pub fn group_files(
                 .iter()
                 .position(|s| {
                     s.iter()
-                        .any(|p| group_name(p, &artwork).to_lowercase() == name)
+                        .any(|p| group_name(p, artwork).to_lowercase() == name)
                 })
                 .or((sets.len() == 1 && !jobs_per_folder.contains_key(dir)).then_some(0));
             match set {
@@ -517,7 +527,7 @@ pub fn group_files(
                     file_name(dir)
                 }
             } else {
-                group_name(files[0], &artwork)
+                group_name(files[0], artwork)
             };
             groups.push(GerberGroup {
                 path: files[0].to_owned(),
@@ -586,6 +596,7 @@ fn read_group_into(
     let sources = Sources::new(files.iter().map(|f| f.name));
     let mut job = manifest(first.name, first.text.as_bytes(), &sources)?;
     let drills = matching_drills(
+        &sources,
         first.name,
         &job.paths,
         sources
@@ -596,6 +607,7 @@ fn read_group_into(
     );
     job.paths.extend(drills);
     let netlists = matching_netlists(
+        &sources,
         first.name,
         &job.paths,
         sources

@@ -10,6 +10,62 @@ fn names(files: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn manifest_keeps_matching_altium_sibling_drills_and_test_points() {
+    let job = r#"{"FilesAttributes":[{"Path":"Board_A_Copper_Signal_Top.gbr","FileFunction":"Copper,L1,Top"}]}"#;
+    let files = [
+        SourceFile {
+            name: "fab/Gerber/Board_A.gbrjob",
+            text: job,
+        },
+        SourceFile {
+            name: "fab/Gerber/Board_A_Copper_Signal_Top.gbr",
+            text: "%FSLAX46Y46*%%MOMM*%%ADD10C,1*%D10*X1000000Y1000000D03*M02*",
+        },
+        SourceFile {
+            name: "fab/NC Drill/Board_A.TXT",
+            text: "METRIC,TZ\nT1C0.3\nX1000Y1000\nM30\n",
+        },
+        SourceFile {
+            name: "fab/Test Points/Fabrication Testpoint Report for Board_A.ipc",
+            text: "P  UNITS SI\n327SIG              U1    -1          A01X+001000Y+001000\n999\n",
+        },
+    ];
+    let paths = files.map(|f| f.name.to_owned());
+    let groups = group_files(&paths, |_| Some(Arc::new(job.as_bytes().to_vec())));
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!(groups[0].documents, paths);
+    let (design, points) = gerber_tools::read_group_with_test_points(&files).unwrap();
+    let board = design.board.unwrap();
+    assert_eq!(board.holes.len(), 1);
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0].net.as_deref(), Some("SIG"));
+    assert_eq!(board.nets[board.graphics[0].net.unwrap()].name, "SIG");
+}
+
+#[test]
+fn exact_board_stem_keeps_drills_out_of_a_shorter_job() {
+    let paths = names(&[
+        "amp-job.gbrjob",
+        "amp-F_Cu.gbr",
+        "amp_1_2-job.gbrjob",
+        "amp_1_2-F_Cu.gbr",
+        "amp_1_2-PTH.drl",
+        "amp-front-in1.drl",
+    ]);
+    let groups = group_files(&paths, |path| {
+        let stem = path.strip_suffix("-job.gbrjob").unwrap();
+        let job = format!(r#"{{"FilesAttributes":[{{"Path":"{stem}-F_Cu.gbr"}}]}}"#);
+        Some(Arc::new(job.into_bytes()))
+    });
+    assert_eq!(groups.len(), 2);
+    for (stem, drill) in [("amp", "amp-front-in1.drl"), ("amp_1_2", "amp_1_2-PTH.drl")] {
+        let group = groups.iter().find(|g| g.name == stem).unwrap();
+        assert_eq!(group.documents.len(), 3, "{groups:?}");
+        assert_eq!(group.documents[2], drill);
+    }
+}
+
+#[test]
 fn job_preserves_layer_order_and_only_attaches_matching_drills() {
     let paths = names(&[
         "fab/control-job.gbrjob",

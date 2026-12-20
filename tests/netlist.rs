@@ -163,6 +163,27 @@ fn netlist_reads_from_the_fixed_columns() {
 }
 
 #[test]
+fn continuation_can_supply_first_path_and_terminator_stops_parameters() {
+    let ipc = "P  UNITS SI\nP  NNAME1 Signal\n\
+        378NNAME1         L01 X0200\n\
+        078                  X1000Y2000 X3000\n\
+        389BOARD_EDGE        X0100\n\
+        089                  X0Y0 X3000 Y4000 X0 Y0\n\
+        999\nP  NNAME1 Other\nP  UNITS CUST 0\n\
+        327OTHER            U1    -1          A01X+001000Y+001000\n";
+    let n = ipc356::read(ipc);
+    assert!(n.warnings.is_empty(), "{:?}", n.warnings);
+    assert_eq!(n.nets(), ["Signal"]);
+    assert_eq!(n.points.len(), 0);
+    let p = ecad_model::Point::from_mm;
+    assert_eq!(n.conductors[0].paths[0], [p(1., 2.), p(3., 2.)]);
+    assert_eq!(n.outlines[0].paths[0].len(), 5);
+    assert!(!ipc356::is_netlist(
+        "999\n327OTHER            U1    -1          A01X+001000Y+001000\n"
+    ));
+}
+
+#[test]
 fn units_and_unknown_records() {
     let inch = "P  UNITS CUST 0\n\
                 327NET1            R1    -1          A01X+010000Y-005000X0100Y0050R090 S0\n\
@@ -758,6 +779,54 @@ fn altium_embedded_pads_use_physical_access_layers() {
     assert_eq!(
         net_at(&b, Layer::BOTTOM_COPPER, 1., 1.).as_deref(),
         Some("BACK")
+    );
+}
+
+#[test]
+fn tooling_and_out_of_stack_access_do_not_change_bottom_pad_numbering() {
+    let ipc = "P  UNITS SI\n\
+        327BACK             R1    -1          A02X+001000Y+001000\n\
+        367TOOL             T1    -1          A03X+001000Y+001000\n\
+        327OUTSIDE          R2    -1          A99X+001000Y+001000\n\
+        378OTHER          L99 X0200 X1000Y1000\n999\n";
+    let d = read_set(&[
+        SourceFile {
+            name: "A.gtl",
+            text: LAND,
+        },
+        SourceFile {
+            name: "A.g1",
+            text: LAND,
+        },
+        SourceFile {
+            name: "A.g2",
+            text: LAND,
+        },
+        SourceFile {
+            name: "A.gbl",
+            text: LAND,
+        },
+        SourceFile {
+            name: "A.ipc",
+            text: ipc,
+        },
+    ]);
+    let b = d.board.unwrap();
+    assert_eq!(b.copper_layer_count, 4);
+    assert_eq!(
+        net_at(&b, Layer::BOTTOM_COPPER, 1., 1.).as_deref(),
+        Some("BACK")
+    );
+    assert_eq!(net_at(&b, Layer::Copper(1), 1., 1.), None);
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|d| d.code == "gerber.netlist.unplaced")
+    );
+    assert!(
+        !d.diagnostics
+            .iter()
+            .any(|d| d.code == "gerber.netlist.short")
     );
 }
 

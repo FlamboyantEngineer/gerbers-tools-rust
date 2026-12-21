@@ -8,9 +8,9 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/FlamboyantEngineer/gerbers-tools-rust"
 
 [dependencies]
-ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0" }
+ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0", default-features = false }
 i_overlay = { version = "9.3.0", default-features = false }
-miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+miniz_oxide = "0.9"
 serde_json = "1"
 
 [profile.dev]

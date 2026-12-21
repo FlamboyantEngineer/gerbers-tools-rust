@@ -79,6 +79,9 @@ let files = vec![gerber_tools::SourceFile { name: "board-F_Cu.gbr", text: &top }
 let design = gerber_tools::read_set(&files);
 ```
 
+To serialize a parsed board, depend on `ecad-model` directly with its default
+`serde` feature. The reader leaves that feature off.
+
 ## Building
 
 Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of

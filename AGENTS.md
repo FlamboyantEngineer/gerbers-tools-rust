@@ -1,3 +1,13 @@
+## Local incremental development (PCB suite)
+
+When ../pcb-dev.py is installed, it supersedes the cold-only development
+instructions below for local check, build, test, run and Clippy. From this
+repository use python ../pcb-dev.py gerber check or python ../pcb-dev.py gerber test.
+Group related stages with :::. The libraries share .pcb-cache outside Git.
+Use the existing clean-build.py for explicit cold verification, CI and release
+gates. Its private target is separate from the incremental cache. Do not run
+cargo clean against shared outputs. No automatic retries after a safety error.
+
 # Build instructions
 
 - Use Python 3.11+ and Rust 1.95+ from this repository root. Cargo needs

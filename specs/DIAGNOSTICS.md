@@ -108,7 +108,7 @@
 | `odb.job.damaged-file` | warning | A compressed file that cannot be unpacked |
 | `odb.job.panel` | note | A panel step; its copies are not read |
 | `odb.job.step` | note | Which of several steps was read |
-| `odb.job.too-large` | error | The compressed files pass their limit |
+| `odb.job.too-large` | error | The compressed files, or the records of all files, pass their limit |
 | `odb.layers.misc` | note | Rows outside the board context not read |
 | `odb.layers.negative-order` | note | Copper after a negative feature kept as graphics |
 | `odb.profile.empty` | warning | A profile without an outline |
@@ -119,6 +119,13 @@
 | `odb.vias.shape` | warning | Via lands that are not round drawn as circles |
 | `odb.stackup.copper-weight` | note | A metric copper weight that can be ounces or micrometres |
 | `odb.stackup.partial` | note | Copper layers that touch: the stack-up is left out |
+| `odb.drill.span` | warning | A drill layer whose ends name no copper, read as through |
+| `odb.eda.reference` | warning | References of `eda/data` to what does not exist, or to a feature of another net |
+| `odb.features.negative-text` | warning | Negative text not drawn |
+| `odb.job.too-much-work` | warning | Matching by place past its limit; the rest stays unmatched |
+| `odb.layers.missing` | warning or note | A copper row (warning), or a mask or drill row, without a features file |
+| `odb.layers.negative-land` | warning | Lands cut by a negative feature but drawn whole |
+| `odb.vias.slot` | note | Slots of vias read as slots without a net |
 
 ## GT-LIMIT-1 Limits
 
@@ -158,6 +165,9 @@ diagnostic; an archive is refused.
 | Grid of a layer over that budget | 200 µm | `MAX_RAISED_PITCH` |
 | Parts of copper objects on islands, per set | 10 000 000 | `MAX_PARTS` |
 | Artwork positions tried for the shift of a netlist | 50 000 | `MAX_ANCHORS` |
+| Records of an ODB++ job's text files | 10 000 000 | `MAX_RECORDS` |
+| Comparisons to match holes, lands and clearances of an ODB++ job | 500 000 000 | `MAX_WORK` |
+| Vertices combined to cut the lands of an ODB++ job | 50 000 000 | `Budget::MAX_VERTICES` |
 
 - **1.1** Only `MAX_ITEMS`, `MAX_SEGMENTS`, `MAX_HOLES`, `MAX_UNPACKED` and `MAX_ENTRIES` are public. No limit can
   be changed by the caller.

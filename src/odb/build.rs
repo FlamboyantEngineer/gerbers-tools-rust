@@ -992,7 +992,8 @@ pub(crate) fn read(
     }
 
     read_profile(job, &sdir, job_units, &mut board, design);
-    stackup(job, &sdir, &mlayers, job_units, &mut board);
+    let kicad = parse::get(&info_fields, "ODB_SOURCE") == Some("KiCad EDA");
+    stackup(job, &sdir, &mlayers, job_units, kicad, &mut board);
 
     if !symbols.unknown.is_empty() {
         let n: usize = symbols.unknown.values().sum();
@@ -1780,7 +1781,14 @@ fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, desi
 
 /// The stack-up from the layer attributes: dielectric thickness (`.layer_dielectric`),
 /// copper weight (`.copper_weight`, ounces), permittivity and loss tangent.
-fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &mut Board) {
+fn stackup(
+    job: &Job<'_>,
+    sdir: &str,
+    layers: &[MLayer],
+    units: Units,
+    kicad: bool,
+    board: &mut Board,
+) {
     let mut entries = Vec::new();
     for l in layers.iter().filter(|l| l.board) {
         let material = match l.class {
@@ -1804,12 +1812,22 @@ fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &m
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| v.is_finite() && *v > 0.0)
         };
+        let layer_thickness = || value(".layer_dielectric").map(|t| au.coord(t));
         let thickness = match material {
-            StackMaterial::Copper => value(".copper_weight")
-                .map(|oz| crate::warning::to_coord(oz * COPPER_OZ))
-                .filter(|&t| t > 0),
+            // KiCad 11 writes 35 for 35 µm copper in metric jobs, but 1 for the
+            // same foil in inch jobs. The explicit thickness uses UNITS in both.
+            StackMaterial::Copper => {
+                let weight =
+                    || value(".copper_weight").map(|oz| crate::warning::to_coord(oz * COPPER_OZ));
+                if kicad {
+                    layer_thickness().filter(|&t| t > 0).or_else(weight)
+                } else {
+                    weight()
+                }
+                .filter(|&t| t > 0)
+            }
             StackMaterial::Silkscreen => None,
-            _ => value(".layer_dielectric").map(|t| au.coord(t)),
+            _ => layer_thickness(),
         };
         let thickness = thickness.unwrap_or(match material {
             StackMaterial::Copper => COPPER_OZ.round() as Coord,

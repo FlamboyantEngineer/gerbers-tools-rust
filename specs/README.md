@@ -17,6 +17,16 @@ change of behaviour updates its requirement and its tests in the same pull reque
 | [ARCHIVES.md](ARCHIVES.md) | ZIP, tar, gzip and `compress` | `src/odb/archive.rs`, `tests/odb.rs` |
 | [DIAGNOSTICS.md](DIAGNOSTICS.md) | Every diagnostic code, how repeats merge, and every limit | `src/warning.rs` |
 
+## Tested with
+
+The same two- and four-layer boards were exported at both the board and drill origins on Windows 11.
+
+| Tool | Version | Format | Result |
+| --- | --- | --- | --- |
+| KiCad CLI | 11.0.0-rc1 | ODB++ ZIP and folder | Both forms agreed on 1.6 mm thickness, copper spans and all 14 connected pads per board, including bottom parts at 0°, 30°, 90° and 180°. |
+| KiCad CLI | 11.0.0-rc1 | Gerber with and without X2, IPC-D-356A | Net assignments agreed on all 20 and 28 positive copper features. Only the absolute plots needed a netlist shift. |
+| KiCad CLI | 11.0.0-rc1 | Excellon | Separate metric and combined inch files agreed on plating, the slot and the blind via span within export precision. |
+
 ## Conventions
 
 These hold in every area.

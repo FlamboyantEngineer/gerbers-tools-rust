@@ -783,7 +783,7 @@ fn nested_symbols_stop_at_the_piece_limit() {
     });
     let start = std::time::Instant::now();
     let d = read_tree(&files);
-    assert!(start.elapsed() < std::time::Duration::from_secs(60));
+    assert!(start.elapsed() < std::time::Duration::from_mins(1));
     let b = d.board.unwrap();
     assert!(b.graphics.len() < 1_000, "{}", b.graphics.len());
     let limit: Vec<_> = d

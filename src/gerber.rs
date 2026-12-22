@@ -126,12 +126,12 @@ struct Plotter {
     multi_quadrant: bool,
     aperture: Option<i32>,
     apertures: HashMap<i32, Aperture>,
-    /// The flashed pieces of each aperture, worked out at its first flash. Redefining an
-    /// aperture drops its entry.
-    flashes: HashMap<i32, Rc<[Exposed]>>,
-    /// The pieces of each aperture that a draw sweeps, worked out at its first
+    /// The flashed shapes of each aperture, all dark, worked out at its first flash. Redefining
+    /// an aperture drops its entry.
+    flashes: HashMap<i32, Rc<[Shape]>>,
+    /// The shapes of each aperture that a draw sweeps, worked out at its first
     /// draw: not merged, so that a disc stays a stroke.
-    swept: HashMap<i32, Rc<[Exposed]>>,
+    swept: HashMap<i32, Rc<[Shape]>>,
     macros: HashMap<String, Macro>,
     clear: bool,
     mirror_x: bool,
@@ -588,10 +588,10 @@ impl Plotter {
         );
     }
 
-    /// The pieces of aperture `d`, or none, with one warning, when the image has used up the
-    /// work allowed for the exposure of its apertures.
-    fn within_exposure_limit(&mut self, d: i32, pieces: Option<Vec<Exposed>>) -> Vec<Exposed> {
-        pieces.unwrap_or_else(|| {
+    /// The resolved pieces of aperture `d` as shapes, or none, with one warning, when the image
+    /// has used up the work allowed for the exposure of its apertures.
+    fn resolved_shapes(&mut self, d: i32, pieces: Option<Vec<Exposed>>) -> Rc<[Shape]> {
+        let pieces = pieces.unwrap_or_else(|| {
             self.warnings.warn(
                 "gerber.gerber.limit",
                 format!(
@@ -600,7 +600,9 @@ impl Plotter {
                 ),
             );
             Vec::new()
-        })
+        });
+        // Only dark pieces remain once exposure is resolved.
+        pieces.into_iter().map(|(p, _)| piece_shape(p)).collect()
     }
 
     fn forget_aperture(&mut self, d: i32) {
@@ -1052,9 +1054,9 @@ impl Plotter {
         }
     }
 
-    /// The dark pieces of aperture `d` once its exposure is resolved, worked out at first use.
+    /// The dark shapes of aperture `d` once its exposure is resolved, worked out at first use.
     /// A block's pieces are the areas of its objects, each dark or clear as the block drew it.
-    fn resolved_pieces(&mut self, d: i32) -> Option<Rc<[Exposed]>> {
+    fn swept_shapes(&mut self, d: i32) -> Option<Rc<[Shape]>> {
         if let Some(p) = self.swept.get(&d) {
             return Some(Rc::clone(p));
         }
@@ -1069,9 +1071,9 @@ impl Plotter {
             ap => ap.pieces(),
         };
         let pieces = aperture::resolve_exposure(pieces, &mut self.exposure_left);
-        let pieces: Rc<[Exposed]> = self.within_exposure_limit(d, pieces).into();
-        self.swept.insert(d, Rc::clone(&pieces));
-        Some(pieces)
+        let shapes = self.resolved_shapes(d, pieces);
+        self.swept.insert(d, Rc::clone(&shapes));
+        Some(shapes)
     }
 
     /// A complex aperture draw along `drawn` (a line or an arc), flattened to
@@ -1089,7 +1091,7 @@ impl Plotter {
         let Some(d) = self.aperture else {
             return;
         };
-        let Some(pieces) = self.resolved_pieces(d) else {
+        let Some(shapes) = self.swept_shapes(d) else {
             return;
         };
         self.warnings.info(
@@ -1099,10 +1101,10 @@ impl Plotter {
         let xy = |p: Point| [p.x as f64, p.y as f64];
         let mut subject: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
         let mut stroked = false;
-        for (piece, _) in pieces.iter() {
+        for shape in shapes.iter() {
             // Rings of the transformed piece at the origin: the outline counter-clockwise,
             // holes clockwise, so that each copy winds exactly once over its own area.
-            let shape = self.place(&piece_shape(piece), Point::ZERO);
+            let shape = self.place(shape, Point::ZERO);
             if let Shape::Circle { center, radius } = shape {
                 if radius > 0 {
                     let item = Item {
@@ -1370,23 +1372,21 @@ impl Plotter {
             return;
         }
         // Same aperture, same pieces: work them out once, then only place them.
-        let pieces = if let Some(p) = self.flashes.get(&d) {
-            Rc::clone(p)
+        let shapes = if let Some(s) = self.flashes.get(&d) {
+            Rc::clone(s)
         } else {
             let pieces = aperture::merge_pieces(ap.pieces(), &mut self.exposure_left);
-            let pieces: Rc<[Exposed]> = self.within_exposure_limit(d, pieces).into();
-            self.flashes.insert(d, Rc::clone(&pieces));
-            pieces
+            let shapes = self.resolved_shapes(d, pieces);
+            self.flashes.insert(d, Rc::clone(&shapes));
+            shapes
         };
-        for (piece, dark) in pieces.iter() {
-            let shape = self.place(&piece_shape(piece), at);
+        for shape in shapes.iter() {
             let item = Item {
-                shape,
+                shape: self.place(shape, at),
                 width: 0,
                 filled: true,
                 region: false,
-                // Only dark pieces remain once exposure is resolved.
-                clear: self.clear ^ !dark,
+                clear: self.clear,
                 net: self.net.clone(),
                 path: None,
             };
@@ -1417,6 +1417,11 @@ impl Plotter {
     fn place(&self, s: &Shape, at: Point) -> Shape {
         let (sx, sy) = self.mirror_scale();
         let rotation = self.rotation;
+        if (sx, sy, rotation) == (1.0, 1.0, 0.0) {
+            // Nearly every flash: one copy of the shape instead of two.
+            let moved = |p: Point| Point::new(clamp(p.x + at.x), clamp(p.y + at.y));
+            return s.mapped(moved, 0.0, false);
+        }
         s.scaled(sx, sy, outline::DEFAULT_TOLERANCE as f64).mapped(
             |p| {
                 let q = p.rotated(Point::ZERO, rotation);
@@ -1450,16 +1455,10 @@ fn is_convex(ring: &[Point]) -> bool {
 }
 
 /// A flashed piece as a shape, before the aperture transformations.
-fn piece_shape(piece: &Piece) -> Shape {
+fn piece_shape(piece: Piece) -> Shape {
     match piece {
-        Piece::Circle { center, radius } => Shape::Circle {
-            center: *center,
-            radius: *radius,
-        },
-        Piece::Outline { outline, holes } => Shape::Polygon(Polygon {
-            outline: outline.clone(),
-            holes: holes.clone(),
-        }),
+        Piece::Circle { center, radius } => Shape::Circle { center, radius },
+        Piece::Outline { outline, holes } => Shape::Polygon(Polygon { outline, holes }),
     }
 }
 

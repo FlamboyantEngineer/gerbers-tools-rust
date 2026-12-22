@@ -527,6 +527,10 @@ fn overlap(a: &BBox, b: &BBox) -> f64 {
 /// moved by one or two places, and the reading whose holes fit the artwork best is kept, with
 /// a note. Files that declare their format are never changed.
 fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut Design) {
+    // The box takes a pass over every graphic: most sets declare their formats and need none.
+    if drills.iter().all(|d| d.guessed.is_none()) {
+        return;
+    }
     let art = artwork_bbox(board);
     if art.is_empty() {
         return;

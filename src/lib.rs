@@ -389,18 +389,16 @@ fn read_layers<'a>(
         }
         let items = std::mem::take(&mut art.image.items);
         let items = if layer == Layer::Drill
-            && let Some(plated) = art
-                .function
-                .as_deref()
-                .and_then(layers::plating_from_function)
+            && let Some(function) = art.function.as_deref()
+            && layers::is_drill_function(function)
         {
+            let plated = layers::plating_from_function(function)
+                .or_else(|| layers::plating_from_name(art.name));
             let (holes, rest) = gerber_holes(items, plated, &mut design, art.name);
             drills.push(Drills {
                 holes,
                 layers: DrillLayers::new(
-                    art.function
-                        .as_deref()
-                        .and_then(layers::layer_pair_from_function),
+                    layers::layer_pair_from_function(function),
                     false,
                     art.name,
                 ),
@@ -714,7 +712,7 @@ fn number_inner_layers(artwork: &mut [Artwork<'_>], design: &mut Design) {
 /// artwork.
 fn gerber_holes(
     items: Vec<gerber::Item>,
-    plated: bool,
+    plated: Option<bool>,
     design: &mut Design,
     file: &str,
 ) -> (Vec<excellon::Drilled>, Vec<gerber::Item>) {
@@ -733,7 +731,7 @@ fn gerber_holes(
                     start: center,
                     end: center,
                     diameter: radius * 2,
-                    plated: Some(plated),
+                    plated,
                 });
             }
             Shape::Line { start, end } if !it.filled && it.width > 0 => {
@@ -741,7 +739,7 @@ fn gerber_holes(
                     start,
                     end,
                     diameter: it.width,
-                    plated: Some(plated),
+                    plated,
                 });
             }
             Shape::Arc {
@@ -767,7 +765,7 @@ fn gerber_holes(
                     start: pair[0],
                     end: pair[1],
                     diameter: it.width,
-                    plated: Some(plated),
+                    plated,
                 }));
             }
             _ => rest.push(it),
@@ -1402,6 +1400,36 @@ mod set_tests {
         let b = set(&[("b-drl_map.gbr", &map)]).board.unwrap();
         assert!(b.holes.is_empty(), "{:?}", b.holes);
         assert_eq!(b.graphics.len(), 4);
+    }
+
+    /// GT-DRILL-7.2: a file of plated and unplated holes gives holes too. Its name or a matching
+    /// Excellon file may say which they are.
+    #[test]
+    fn gerber_drill_files_of_mixed_plating_become_holes() {
+        let mixed = "%TF.FileFunction,MixedPlating,1,2*%%FSLAX35Y35*%%MOMM*%%ADD10C,0.6*%\
+            D10*X100000Y200000D03*X300000Y200000D03*M02*";
+        let d = set(&[("holes.gbr", mixed)]);
+        assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+        let b = d.board.unwrap();
+        assert_eq!(b.layers[0].layer, Layer::Drill);
+        assert!(b.graphics.is_empty(), "{:?}", b.graphics);
+        assert_eq!(b.holes.len(), 2);
+        assert!(b.holes.iter().all(|h| h.drill.plated));
+        let b = set(&[("holes-NPTH.gbr", mixed)]).board.unwrap();
+        assert!(b.holes.iter().all(|h| !h.drill.plated));
+        // The Excellon file knows one of the two.
+        let drill = "METRIC,TZ\n;TYPE=NON_PLATED\nT1C0.6\nX3000Y2000\nM30\n";
+        let b = set(&[("holes.gbr", mixed), ("holes.drl", drill)])
+            .board
+            .unwrap();
+        let plated: Vec<_> = b
+            .holes
+            .iter()
+            .map(|h| (h.position.x, h.drill.plated))
+            .collect();
+        assert_eq!(plated.len(), 2, "{plated:?}");
+        assert!(plated.contains(&(1_000_000, true)), "{plated:?}");
+        assert!(plated.contains(&(3_000_000, false)), "{plated:?}");
     }
 
     #[test]

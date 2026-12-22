@@ -35,10 +35,10 @@ Code: `src/layers.rs` (identification) and `src/lib.rs` (`read_set`, `read_file`
 | `AssemblyDrawing`, `Component` | fabrication drawing of the side |
 | `Profile` | board outline |
 | `Keep-out`, `Keepout` | keep-out |
-| `Plated`, `NonPlated`, `Drillmap` | drill |
+| `Plated`, `NonPlated`, `MixedPlating`, `Drillmap` | drill |
 
 - **2.3** The side is `Top`, `Bot` or `Bottom` in any field; without one, the top.
-- **2.4** Other functions (`Vcut`, `Viafill`, `MixedPlating`, `Other`, …) name no layer.
+- **2.4** Other functions (`Vcut`, `Viafill`, `Other`, …) name no layer.
 
 ## GT-LAYER-3 Layer from the file name
 

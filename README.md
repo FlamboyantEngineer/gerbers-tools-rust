@@ -120,7 +120,7 @@ To read one format without a board, see the modules `gerber`, `excellon` and `ip
 Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of
 [pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) so Cargo can
 resolve `../pcb-viewer-rust/crates/ecad-model`. Run the following commands from
-`gerbers-tools-rust`. This repository includes its own build script.
+`gerbers-tools-rust`. The build script is a launcher for the one in `pcb-viewer-rust`.
 
 ### PowerShell
 
@@ -129,7 +129,6 @@ python scripts/clean-build.py --preview build --locked
 python scripts/clean-build.py build --locked
 python scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
 python scripts/clean-build.py test --locked --test input_integrity
-python scripts/test_clean_build.py
 ```
 
 ### Linux and WSL
@@ -139,7 +138,6 @@ python3 scripts/clean-build.py --preview build --locked
 python3 scripts/clean-build.py build --locked
 python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
 python3 scripts/clean-build.py test --locked --test input_integrity
-python3 scripts/test_clean_build.py
 ```
 
 Every top-level compilation starts with a clean local `target`. The script takes

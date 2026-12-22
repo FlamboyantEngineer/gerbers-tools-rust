@@ -1,6 +1,6 @@
 [package]
 name = "gerber-tools"
-description = "Reads Gerber (RS-274X, X2) and Excellon drill files into the format-neutral ecad-model board"
+description = "Reads Gerber (RS-274X, X2), Excellon, IPC-D-356 and ODB++ fabrication files into the format-neutral ecad-model board"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"

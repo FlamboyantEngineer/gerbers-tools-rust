@@ -23,13 +23,7 @@ pub enum FileKind {
 /// job manifests are not artwork.
 pub fn is_gerber_extension(extension: &str) -> bool {
     let ext = extension.to_ascii_lowercase();
-    let numbered = |prefix: &str, allow_zero: bool| {
-        ext.strip_prefix(prefix).is_some_and(|number| {
-            !number.is_empty()
-                && (allow_zero || !number.starts_with('0'))
-                && number.bytes().all(|c| c.is_ascii_digit())
-        })
-    };
+    let from_one = |prefix| numbered(&ext, prefix).is_some_and(|n| !n.starts_with('0'));
     matches!(
         ext.as_str(),
         "gbr"
@@ -74,11 +68,38 @@ pub fn is_gerber_extension(extension: &str) -> bool {
             | "gpt"
             | "gpb"
             | "gbx"
-    ) || numbered("gm", true)
-        || numbered("gd", false)
-        || numbered("gg", false)
-        || numbered("gp", false)
-        || numbered("g", false)
+    ) || numbered(&ext, "gm").is_some()
+        || ["gd", "gg", "gp", "g"].into_iter().any(from_one)
+}
+
+/// The digits of an extension that is `prefix` and a number (`gm12`).
+fn numbered<'a>(ext: &'a str, prefix: &str) -> Option<&'a str> {
+    ext.strip_prefix(prefix)
+        .filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether an extension (without its leading dot) is one that Excellon drill files use, as
+/// gerbview lists them. That includes `txt` (Altium NC drill), a generic extension:
+/// [`crate::group_files`] only takes such a file beside artwork of the same board.
+pub fn is_drill_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "drl" | "xln" | "exc" | "drd" | "txt" | "txt_drl" | "nc" | "tap" | "xnc"
+    )
+}
+
+/// Whether an extension (without its leading dot) is one of an IPC-D-356 netlist: KiCad's
+/// `d356`, Altium's `ipc`, and the generic ones.
+pub fn is_netlist_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "ipc" | "d356" | "356" | "ipc356" | "ipcd356"
+    )
+}
+
+/// Whether an extension (without its leading dot) is that of a Gerber job file (`gbrjob`).
+pub fn is_job_extension(extension: &str) -> bool {
+    extension.eq_ignore_ascii_case("gbrjob")
 }
 
 /// Identifies a file from its contents (X2 attributes first) and then its name.
@@ -87,7 +108,7 @@ pub fn identify(name: &str, text: &str) -> FileKind {
 }
 
 pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) -> FileKind {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = crate::warning::strip_bom_str(text);
     let head = &text[..text.floor_char_boundary(4096)];
     if crate::ipc356::is_netlist(text) {
         return FileKind::Netlist;
@@ -410,15 +431,11 @@ pub(crate) fn from_name(name: &str) -> Option<Layer> {
 /// The specific Protel layer extensions (`.GTL`, `.G2`, `.GP1` …), as opposed to the
 /// mechanical and outline ones, which KiCad also uses for its `Edge_Cuts` file.
 fn is_protel_layer_extension(ext: &str) -> bool {
-    let numbered = |prefix: &str| {
-        ext.strip_prefix(prefix)
-            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-    };
     matches!(
         ext,
         "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp" | "gbp" | "gta" | "gba"
-    ) || numbered("g")
-        || numbered("gp")
+    ) || numbered(ext, "g").is_some()
+        || numbered(ext, "gp").is_some()
 }
 
 /// Generic names of one or two words that tools without X2 use: `copper_top`, `TopSilk`,
@@ -483,16 +500,10 @@ fn from_extension(ext: &str) -> Option<Layer> {
         "asb" => Layer::Fabrication(Side::Bottom),
         "gko" | "gml" | "dim" | "gm" => Layer::BoardOutline,
         _ => {
-            let numbered = |prefix: &str| {
-                ext.strip_prefix(prefix).and_then(|d| {
-                    (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-                        .then(|| d.parse::<u8>().ok())
-                        .flatten()
-                })
-            };
-            if let Some(n) = numbered("gm") {
+            let number = |prefix| numbered(ext, prefix)?.parse::<u8>().ok();
+            if let Some(n) = number("gm") {
                 Layer::Mechanical(n)
-            } else if numbered("gd").is_some() || numbered("gg").is_some() {
+            } else if number("gd").is_some() || number("gg").is_some() {
                 // Altium drill drawing and drill guide.
                 Layer::Drill
             } else {

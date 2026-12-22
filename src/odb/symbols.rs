@@ -7,8 +7,8 @@ use ecad_model::board::PadShape;
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Size};
 
 use super::parse::Units;
-use crate::aperture::{Exposed, Piece, obround, resolve_exposure};
-use crate::warning::point;
+use crate::aperture::{Budget, Exposed, Piece, obround, resolve_exposure};
+use crate::warning::{finite, point};
 
 /// Corner treatment of a rectangle: which corners, in the model's order top-left, top-right,
 /// bottom-left, bottom-right.
@@ -73,9 +73,7 @@ pub enum Std {
 }
 
 fn number(text: &str) -> Option<f64> {
-    text.parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v >= 0.0)
+    finite(text).filter(|v| *v >= 0.0)
 }
 
 fn numbers(text: &str) -> Option<Vec<f64>> {
@@ -494,7 +492,9 @@ fn thermal(ring: Exposed, size: Coord, angle: f64, n: u32, gap: Coord) -> Vec<Ex
             ));
         }
     }
-    resolve_exposure(pieces)
+    // One small operation: a ring and at most 64 spokes.
+    let mut budget = Budget::new(Budget::MAX_VERTICES);
+    resolve_exposure(pieces, &mut budget).unwrap_or_default()
 }
 
 /// A `w` by `h` rectangle around the origin with the given corners.

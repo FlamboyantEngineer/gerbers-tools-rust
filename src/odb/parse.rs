@@ -4,9 +4,11 @@
 //! Coordinates come out in nanometres. Feature files give coordinates in inches or millimetres
 //! and symbol sizes in mils or micrometres; [`Units`] converts both.
 
-use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon};
+use std::collections::BTreeMap;
 
-use crate::warning::{Warnings, point};
+use ecad_model::geometry::{Contour, Coord, NM_PER_MIL, NM_PER_MM, PathSegment, Point, Polygon};
+
+use crate::warning::{NM_PER_INCH, Warnings, finite, point};
 
 /// The unit system of one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -31,15 +33,15 @@ impl Units {
     /// Nanometres per coordinate unit.
     pub fn coord_scale(self) -> f64 {
         match self {
-            Units::Inch => 25_400_000.0,
-            Units::Mm => 1_000_000.0,
+            Units::Inch => NM_PER_INCH,
+            Units::Mm => NM_PER_MM,
         }
     }
 
     /// Nanometres per symbol size unit (mil or micrometre).
     pub fn symbol_scale(self) -> f64 {
         match self {
-            Units::Inch => 25_400.0,
+            Units::Inch => NM_PER_MIL,
             Units::Mm => 1_000.0,
         }
     }
@@ -140,8 +142,7 @@ pub fn words(line: &str) -> Vec<&str> {
 }
 
 fn num(word: Option<&&str>) -> Option<f64> {
-    word.and_then(|w| w.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
+    finite(word?)
 }
 
 /// Attributes of a record: `(attribute index, value)`, plus its `ID`.
@@ -347,11 +348,9 @@ pub struct Features {
     /// The file's units.
     pub units: Units,
     /// `$n` symbols.
-    pub symbols: Vec<SymbolRef>,
+    pub symbols: BTreeMap<usize, SymbolRef>,
     /// `@n` attribute names, lower-cased.
-    pub attr_names: Vec<String>,
-    /// `&n` attribute text strings.
-    pub strings: Vec<String>,
+    pub attr_names: BTreeMap<usize, String>,
     /// Features in file order; the index is what `eda/data` refers to.
     pub items: Vec<Feature>,
 }
@@ -359,7 +358,10 @@ pub struct Features {
 impl Features {
     /// The index of attribute `name` (lower-case, with its leading dot).
     pub fn attr_index(&self, name: &str) -> Option<usize> {
-        self.attr_names.iter().position(|n| n == name)
+        self.attr_names
+            .iter()
+            .find(|(_, n)| *n == name)
+            .map(|(&i, _)| i)
     }
 
     /// The option index of an option attribute.
@@ -544,9 +546,7 @@ pub fn features(text: &str, default_units: Units, warnings: &mut Warnings) -> Fe
                 continue;
             }
             b'&' => {
-                if let Some((i, s)) = line[1..].split_once(char::is_whitespace) {
-                    set_at(&mut out.strings, i, s.trim().to_owned());
-                }
+                // The text of attributes, which no feature needs.
                 continue;
             }
             _ => {}
@@ -643,6 +643,7 @@ pub fn features(text: &str, default_units: Units, warnings: &mut Warnings) -> Fe
             "F" | "UNITS" | "U" | "ID" => continue,
             _ if line.starts_with("UNITS") || line.starts_with("ID=") => continue,
             _ => {
+                let tag: String = tag.chars().take(40).collect();
                 warnings.warn(
                     "odb.features.unknown-record",
                     format!("record `{tag}` is not a feature and is skipped"),
@@ -666,27 +667,11 @@ pub fn features(text: &str, default_units: Units, warnings: &mut Warnings) -> Fe
     out
 }
 
-/// Stores `value` at the index written as `index`, growing the table as needed (tables are
-/// normally written in order, but nothing requires it).
-fn set_at<T: Default + Clone>(table: &mut Vec<T>, index: &str, value: T) {
-    let Ok(i) = index.parse::<usize>() else {
-        return;
-    };
-    if i > 1_000_000 {
-        return;
-    }
-    if table.len() <= i {
-        table.resize(i + 1, T::default());
-    }
-    table[i] = value;
-}
-
-impl Default for SymbolRef {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            units: Units::Inch,
-        }
+/// Stores `value` at the index written as `index`. Any index may be used in any order, so the
+/// tables are maps: a gap in the numbering costs nothing.
+fn set_at<T>(table: &mut BTreeMap<usize, T>, index: &str, value: T) {
+    if let Ok(i) = index.parse() {
+        table.insert(i, value);
     }
 }
 
@@ -970,8 +955,8 @@ const NOT_TEXT_ATTRIBUTES: &[&str] = &[".comp_height"];
 /// file's units.
 pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
     let units = declared_units(text).unwrap_or(default_units);
-    let mut names: Vec<String> = Vec::new();
-    let mut strings: Vec<String> = Vec::new();
+    let mut names: BTreeMap<usize, String> = BTreeMap::new();
+    let mut strings: BTreeMap<usize, String> = BTreeMap::new();
     let mut out: Vec<Comp> = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
@@ -1023,7 +1008,7 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
                     attributes: attrs
                         .list
                         .iter()
-                        .filter_map(|(i, v)| Some((names.get(*i)?.clone(), v.clone())))
+                        .filter_map(|(i, v)| Some((names.get(i)?.clone(), v.clone())))
                         .collect(),
                     id: attrs.id.clone(),
                     pins: Vec::new(),
@@ -1063,7 +1048,7 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
                 continue;
             }
             if let Some(s) = v.as_deref().and_then(|s| s.parse::<usize>().ok())
-                && let Some(text) = strings.get(s)
+                && let Some(text) = strings.get(&s)
             {
                 *v = Some(text.clone());
             }
@@ -1098,7 +1083,7 @@ mod tests {
         let w = w.into_vec();
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(f.units, Units::Mm);
-        assert_eq!(f.symbols[1].units, Units::Inch);
+        assert_eq!(f.symbols[&1].units, Units::Inch);
         assert_eq!(f.items.len(), 4);
         assert_eq!(f.items[0].attrs.id.as_deref(), Some("5"));
         assert_eq!(
@@ -1124,6 +1109,30 @@ mod tests {
         };
         assert_eq!(polys.len(), 1);
         assert_eq!(polys[0].holes.len(), 1);
+    }
+
+    /// G7-2: a high table number holds one entry, not the gap before it.
+    #[test]
+    fn a_far_table_index_does_not_allocate_the_gap() {
+        let mut w = Warnings::default();
+        let f = features(
+            "$0 r10\n$5 r50\n$2 r20\n$1000000 r10\n@1000000 .drill\nP 0 0 5 P 0 0;1000000=2\n",
+            Units::Mm,
+            &mut w,
+        );
+        assert_eq!((f.symbols.len(), f.attr_names.len()), (4, 1));
+        assert_eq!(f.symbols[&2].name, "r20");
+        assert_eq!(f.symbols[&5].name, "r50");
+        assert_eq!(f.symbols[&1_000_000].name, "r10");
+        assert_eq!(f.attr_option(&f.items[0], ".drill"), Some(2));
+        let (comps, _) = components(
+            "@900000 .part\n&800000 text\nCMP 0 1 1 0 N U1 P1 ;900000=800000\n",
+            Units::Mm,
+        );
+        assert_eq!(
+            comps[0].attributes,
+            [(".part".to_owned(), Some("text".to_owned()))]
+        );
     }
 
     #[test]

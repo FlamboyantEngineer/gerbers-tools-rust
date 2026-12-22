@@ -3,12 +3,14 @@
 use std::collections::HashMap;
 
 use ecad_model::Severity;
+use ecad_model::geometry::NM_PER_MIL;
 
 /// One kind of problem found while reading a file. Repeats of the same problem are merged into
 /// one entry with a count, so a file with a thousand identical defects yields one warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warning {
-    /// Diagnostic code, `gerber.<gerber|drill|layers|group>.<kebab-name>`.
+    /// Diagnostic code: `gerber.<gerber|drill|layers|netlist>.<kebab-name>`, or
+    /// `odb.<area>.<kebab-name>` for an ODB++ job.
     pub code: &'static str,
     /// Severity of the diagnostic made from it.
     pub severity: Severity,
@@ -16,24 +18,34 @@ pub struct Warning {
     pub message: String,
     /// How many times it occurred (at least 1).
     pub count: usize,
+    /// How many more problems of the same code, with other messages, were not kept.
+    pub others: usize,
 }
 
 impl Warning {
     /// The message with the repeat count, for a diagnostic.
     pub fn text(&self) -> String {
+        let mut text = self.message.clone();
         if self.count > 1 {
-            format!("{} ({} times)", self.message, self.count)
-        } else {
-            self.message.clone()
+            text = format!("{text} ({} times)", self.count);
         }
+        if self.others > 0 {
+            text = format!("{text}; and {} more of this kind", self.others);
+        }
+        text
     }
 }
+
+/// Most different messages kept for one code. A message may quote the file (a D code, a record
+/// tag), so a damaged file could otherwise give one diagnostic per line.
+const MAX_VARIANTS: usize = 8;
 
 /// Collects warnings, merging identical ones.
 #[derive(Debug, Default)]
 pub(crate) struct Warnings {
     list: Vec<Warning>,
-    index: HashMap<(&'static str, String), usize>,
+    /// Where the entries of each code are in `list`, at most [`MAX_VARIANTS`].
+    index: HashMap<&'static str, Vec<usize>>,
 }
 
 impl Warnings {
@@ -59,16 +71,25 @@ impl Warnings {
         self.add(code, Severity::Info, message.into(), 1);
     }
 
+    /// Records an error.
+    pub(crate) fn error(&mut self, code: &'static str, message: impl Into<String>) {
+        self.add(code, Severity::Error, message.into(), 1);
+    }
+
     fn add(&mut self, code: &'static str, severity: Severity, message: String, count: usize) {
-        if let Some(&i) = self.index.get(&(code, message.clone())) {
+        let kept = self.index.entry(code).or_default();
+        if let Some(&i) = kept.iter().find(|&&i| self.list[i].message == message) {
             self.list[i].count = self.list[i].count.saturating_add(count);
+        } else if let Some(&last) = kept.last().filter(|_| kept.len() >= MAX_VARIANTS) {
+            self.list[last].others = self.list[last].others.saturating_add(count);
         } else {
-            self.index.insert((code, message.clone()), self.list.len());
+            kept.push(self.list.len());
             self.list.push(Warning {
                 code,
                 severity,
                 message,
                 count,
+                others: 0,
             });
         }
     }
@@ -82,6 +103,9 @@ impl Warnings {
 /// Largest coordinate magnitude accepted, in nanometres (100 m). Larger values are clamped, so
 /// that sums of a few coordinates can never overflow.
 pub(crate) const COORD_LIMIT: i64 = 100_000_000_000;
+
+/// Nanometres per inch.
+pub(crate) const NM_PER_INCH: f64 = 1_000.0 * NM_PER_MIL;
 
 /// Converts floating nanometres to a coordinate: rounded, clamped to [`COORD_LIMIT`], and 0
 /// for a non-finite value.
@@ -101,6 +125,16 @@ pub(crate) fn point(x: f64, y: f64) -> ecad_model::Point {
 /// Strips a UTF-8 byte order mark.
 pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+/// [`strip_bom`] for decoded text.
+pub(crate) fn strip_bom_str(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// Parses a finite number.
+pub(crate) fn finite(text: &str) -> Option<f64> {
+    text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Decodes a fixed-point coordinate written without a decimal point: `digits` are the ASCII
@@ -180,5 +214,24 @@ mod tests {
         let v = w.into_vec();
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].text(), "a (2 times)");
+    }
+
+    /// G7-11
+    #[test]
+    fn distinct_messages_of_one_code_are_capped() {
+        let mut w = Warnings::default();
+        for k in 0..100 {
+            w.warn("gerber.gerber.x", format!("value {k}"));
+        }
+        w.warn("gerber.gerber.x", "value 7");
+        w.warn("gerber.gerber.y", "other");
+        let v = w.into_vec();
+        assert_eq!(v.len(), MAX_VARIANTS + 1);
+        assert_eq!(v[0].text(), "value 0");
+        assert_eq!(
+            v[MAX_VARIANTS - 1].text(),
+            "value 7 (2 times); and 92 more of this kind"
+        );
+        assert_eq!(v[MAX_VARIANTS].text(), "other");
     }
 }

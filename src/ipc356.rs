@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use ecad_model::Point;
 use ecad_model::geometry::Coord;
 
-use crate::warning::{Warning, Warnings, to_coord};
+use crate::warning::{Warning, Warnings, strip_bom_str, to_coord};
 
 /// Net name that IPC-D-356 writers use for a pad on no net.
 pub const NO_CONNECT: &str = "N/C";
@@ -163,7 +163,7 @@ fn is_test_record(code: &str) -> bool {
 /// Whether `text` looks like an IPC-D-356 netlist: its first records are `C` comments, `P`
 /// parameters or three-digit record codes, and at least one is a test or conductor record.
 pub fn is_netlist(text: &str) -> bool {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = strip_bom_str(text);
     for line in text
         .lines()
         .map(str::trim_end)
@@ -196,7 +196,7 @@ enum Raw {
 
 /// Reads a netlist. Never fails: unreadable records are skipped with a warning.
 pub fn read(text: &str) -> Netlist {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = strip_bom_str(text);
     let mut warnings = Warnings::default();
     let mut units = None;
     let mut aliases: HashMap<String, String> = HashMap::new();

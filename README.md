@@ -17,8 +17,8 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
 - Input is read as bytes: a byte order mark is skipped and nothing outside ASCII can make the
   reader fail. Expansion is bounded (step and repeat, nested blocks, macro expressions, and the
   vertices an image and its macro apertures hold), with a diagnostic when a limit is hit.
-  Diagnostics use `gerber.<gerber|drill|layers|group>.<name>` codes, one per kind with a
-  count.
+  Diagnostics use `gerber.<gerber|drill|layers|netlist>.<name>` codes, one per kind with a
+  count (at most eight per code and file when the messages quote the file).
 - Excellon drill files: units and zero suppression (with the generator's default and a note
   when undeclared; when such a file's holes fall outside the artwork, the decimal point is
   moved by one or two places to the reading that fits, with a note), tool tables, plating per tool, repeat codes, slots (`G85`), routed lines and
@@ -58,7 +58,9 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
 
 - ODB++ jobs (`gerber_tools::odb`): a `.tgz`, `.tar`, `.zip` or an unpacked tree, read from
   memory only (no file system, so it runs on the web), with feature files compressed by gzip
-  or Unix `compress` (`features.z`). The matrix gives the layers in stack order (copper,
+  or Unix `compress` (`features.z`). Contents that do not match their gzip or zip checksum are
+  refused, and an archive, like the compressed files of one job together, unpacks to at most
+  1 GiB. The matrix gives the layers in stack order (copper,
   mask, paste, silkscreen on the side they lie on, drill and rout layers, documents as user
   layers; misc-context layers are skipped with a note) and negative copper planes. Every
   feature is read (lines, arcs, pads, surfaces, text) with the standard symbols (round,

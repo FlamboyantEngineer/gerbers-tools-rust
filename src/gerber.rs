@@ -1,13 +1,18 @@
 //! RS-274X Gerber (with X2 attributes): parsing and plotting into shapes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, Shape, signed_area};
+use ecad_model::geometry::{
+    Contour, Coord, NM_PER_MM, PathSegment, Point, Polygon, Shape, signed_area,
+};
 use ecad_model::outline;
 
-use crate::aperture::{self, Aperture, Exposed, Hole, Macro, Piece};
-use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
+use crate::aperture::{
+    self, Aperture, Budget, Exposed, Hole, Macro, Piece, contours_cost, convex_hull, pieces_cost,
+    stadium,
+};
+use crate::warning::{self, COORD_LIMIT, NM_PER_INCH, Warning, Warnings, finite, to_coord};
 
 /// Most objects one image may hold, counting step-and-repeat copies and aperture block
 /// flashes. More is reported once and dropped.
@@ -19,19 +24,19 @@ pub const MAX_SEGMENTS: usize = 20_000_000;
 /// Most geometry (pieces plus their outline segments) the macro apertures of one image may
 /// hold: a macro is worked out at every `%AD` that uses it, flashed or not. Past it, further
 /// macro apertures are left undefined, with one warning.
-pub const MAX_MACRO_SEGMENTS: usize = 2_000_000;
+const MAX_MACRO_SEGMENTS: usize = 2_000_000;
 /// Most points one image may sweep for convex aperture pieces (obround, polygon, rectangle
 /// along an arc, octagon macros), counting both end copies of a piece per path segment. Such
 /// a sweep is linear in its input, so the budget is generous; past it, a convex piece sweeps
 /// the hull of its copies at the two ends of the draw, with one warning.
-pub const MAX_CONVEX_SWEEP_POINTS: usize = 50_000_000;
+const MAX_CONVEX_SWEEP_POINTS: usize = 50_000_000;
 /// Deepest nesting of aperture blocks (`%AB`).
-pub const MAX_BLOCK_DEPTH: usize = 32;
+const MAX_BLOCK_DEPTH: usize = 32;
 /// Most aperture edges one image may sweep for non-convex aperture pieces (macro and block
 /// apertures), counting the copies of each piece at the points of the flattened path as well
 /// as the swept edges. Past it, the rest of the image's such pieces only show the aperture at
 /// the two ends of their draws, with one warning.
-pub const MAX_SWEEP_EDGES: usize = 200_000;
+const MAX_SWEEP_EDGES: usize = 200_000;
 /// Largest aperture scale (`%LS`) accepted; larger factors are clamped, so that scaled
 /// apertures stay far inside the coordinate range.
 const MAX_APERTURE_SCALE: f64 = 1_000.0;
@@ -88,7 +93,7 @@ pub struct Image {
     pub items: Vec<Item>,
     /// File attributes (`%TF.<name>,<values>*%`, also written as `G04 #@! TF…` comments), by
     /// name without the dot.
-    pub file_attributes: HashMap<String, Vec<String>>,
+    pub file_attributes: BTreeMap<String, Vec<String>>,
     /// Whether the file sets a negative image polarity (`%IPNEG*%`).
     pub image_negative: bool,
     /// Problems found while reading, one entry per kind.
@@ -126,12 +131,12 @@ struct Plotter {
     multi_quadrant: bool,
     aperture: Option<i32>,
     apertures: HashMap<i32, Aperture>,
-    /// The flashed pieces of each aperture, worked out at its first flash. Redefining an
-    /// aperture drops its entry.
-    flashes: HashMap<i32, Rc<[Exposed]>>,
-    /// The pieces of each aperture that a draw sweeps, worked out at its first
+    /// The flashed shapes of each aperture, all dark, worked out at its first flash. Redefining
+    /// an aperture drops its entry.
+    flashes: HashMap<i32, Rc<[Shape]>>,
+    /// The shapes of each aperture that a draw sweeps, worked out at its first
     /// draw: not merged, so that a disc stays a stroke.
-    swept: HashMap<i32, Rc<[Exposed]>>,
+    swept: HashMap<i32, Rc<[Shape]>>,
     macros: HashMap<String, Macro>,
     clear: bool,
     mirror_x: bool,
@@ -157,6 +162,8 @@ struct Plotter {
     max_segments: usize,
     /// Geometry macro apertures may still add (see [`MAX_MACRO_SEGMENTS`]).
     macro_left: usize,
+    /// Work the exposure of macro and block apertures may still take.
+    exposure_left: Budget,
     /// Points convex sweeps may still use (see [`MAX_CONVEX_SWEEP_POINTS`]).
     convex_sweep_left: usize,
     image_negative: bool,
@@ -181,25 +188,6 @@ fn shape_cost(shape: &Shape) -> usize {
     }
 }
 
-fn contours_cost(outline: &Contour, holes: &[Contour]) -> usize {
-    holes
-        .iter()
-        .map(|h| h.segments.len())
-        .fold(outline.segments.len(), usize::saturating_add)
-        .saturating_add(1)
-}
-
-/// The geometry of aperture pieces for [`MAX_MACRO_SEGMENTS`].
-fn pieces_cost(pieces: &[Exposed]) -> usize {
-    pieces
-        .iter()
-        .map(|(p, _)| match p {
-            Piece::Circle { .. } => 1,
-            Piece::Outline { outline, holes } => contours_cost(outline, holes),
-        })
-        .fold(0, usize::saturating_add)
-}
-
 /// Parses and plots a Gerber file.
 pub fn read(text: &str) -> Image {
     read_bytes(text.as_bytes())
@@ -218,6 +206,7 @@ struct Limits {
     items: usize,
     segments: usize,
     macro_segments: usize,
+    exposure_vertices: usize,
     sweep_edges: usize,
     convex_sweep_points: usize,
 }
@@ -228,6 +217,7 @@ impl Default for Limits {
             items: MAX_ITEMS,
             segments: MAX_SEGMENTS,
             macro_segments: MAX_MACRO_SEGMENTS,
+            exposure_vertices: Budget::MAX_VERTICES,
             sweep_edges: MAX_SWEEP_EDGES,
             convex_sweep_points: MAX_CONVEX_SWEEP_POINTS,
         }
@@ -240,8 +230,9 @@ fn read_limited(bytes: &[u8], limits: Limits) -> Image {
         segments_left: limits.segments,
         max_segments: limits.segments,
         macro_left: limits.macro_segments,
+        exposure_left: Budget::new(limits.exposure_vertices),
         convex_sweep_left: limits.convex_sweep_points,
-        to_nm: 25_400_000.0,
+        to_nm: NM_PER_INCH,
         format_x: (2, 4),
         format_y: (2, 4),
         omit_trailing: false,
@@ -380,9 +371,9 @@ impl Plotter {
             }
             "MO" => {
                 self.to_nm = if rest.starts_with("MM") {
-                    1_000_000.0
+                    NM_PER_MM
                 } else {
-                    25_400_000.0
+                    NM_PER_INCH
                 }
             }
             "AD" => self.define_aperture(rest),
@@ -583,6 +574,23 @@ impl Plotter {
         );
     }
 
+    /// The resolved pieces of aperture `d` as shapes, or none, with one warning, when the image
+    /// has used up the work allowed for the exposure of its apertures.
+    fn resolved_shapes(&mut self, d: i32, pieces: Option<Vec<Exposed>>) -> Rc<[Shape]> {
+        let pieces = pieces.unwrap_or_else(|| {
+            self.warnings.warn(
+                "gerber.gerber.limit",
+                format!(
+                    "the dark and clear parts of the apertures take too much work to combine; \
+                     D{d} and later apertures with several parts are not drawn"
+                ),
+            );
+            Vec::new()
+        });
+        // Only dark pieces remain once exposure is resolved.
+        pieces.into_iter().map(|(p, _)| piece_shape(p)).collect()
+    }
+
     fn forget_aperture(&mut self, d: i32) {
         self.apertures.remove(&d);
         self.flashes.remove(&d);
@@ -766,8 +774,8 @@ impl Plotter {
                     37 => self.end_region(),
                     74 => self.multi_quadrant = false,
                     75 => self.multi_quadrant = true,
-                    70 => self.to_nm = 25_400_000.0,
-                    71 => self.to_nm = 1_000_000.0,
+                    70 => self.to_nm = NM_PER_INCH,
+                    71 => self.to_nm = NM_PER_MM,
                     90 => self.incremental = false,
                     91 => self.incremental = true,
                     _ => {}
@@ -1000,9 +1008,8 @@ impl Plotter {
                         self.place_point(Point::new(-hw, hh), Point::ZERO),
                     ];
                     let corners = |p: Point| corner.map(|c| c + p);
-                    let mut pts: Vec<Point> =
-                        corners(from).into_iter().chain(corners(to)).collect();
-                    let hull = convex_hull(&mut pts);
+                    let pts: Vec<Point> = corners(from).into_iter().chain(corners(to)).collect();
+                    let hull = convex_hull(pts);
                     self.push_item(Item {
                         shape: Shape::Polygon(Polygon::simple(Contour::from_points(&hull))),
                         width: 0,
@@ -1032,9 +1039,9 @@ impl Plotter {
         }
     }
 
-    /// The dark pieces of aperture `d` once its exposure is resolved, worked out at first use.
+    /// The dark shapes of aperture `d` once its exposure is resolved, worked out at first use.
     /// A block's pieces are the areas of its objects, each dark or clear as the block drew it.
-    fn resolved_pieces(&mut self, d: i32) -> Option<Rc<[Exposed]>> {
+    fn swept_shapes(&mut self, d: i32) -> Option<Rc<[Shape]>> {
         if let Some(p) = self.swept.get(&d) {
             return Some(Rc::clone(p));
         }
@@ -1048,9 +1055,10 @@ impl Plotter {
             }
             ap => ap.pieces(),
         };
-        let pieces: Rc<[Exposed]> = aperture::resolve_exposure(pieces).into();
-        self.swept.insert(d, Rc::clone(&pieces));
-        Some(pieces)
+        let pieces = aperture::resolve_exposure(pieces, &mut self.exposure_left);
+        let shapes = self.resolved_shapes(d, pieces);
+        self.swept.insert(d, Rc::clone(&shapes));
+        Some(shapes)
     }
 
     /// A complex aperture draw along `drawn` (a line or an arc), flattened to
@@ -1068,7 +1076,7 @@ impl Plotter {
         let Some(d) = self.aperture else {
             return;
         };
-        let Some(pieces) = self.resolved_pieces(d) else {
+        let Some(shapes) = self.swept_shapes(d) else {
             return;
         };
         self.warnings.info(
@@ -1078,10 +1086,10 @@ impl Plotter {
         let xy = |p: Point| [p.x as f64, p.y as f64];
         let mut subject: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
         let mut stroked = false;
-        for (piece, _) in pieces.iter() {
+        for shape in shapes.iter() {
             // Rings of the transformed piece at the origin: the outline counter-clockwise,
             // holes clockwise, so that each copy winds exactly once over its own area.
-            let shape = self.place(&piece_shape(piece), Point::ZERO);
+            let shape = self.place(shape, Point::ZERO);
             if let Shape::Circle { center, radius } = shape {
                 if radius > 0 {
                     let item = Item {
@@ -1143,12 +1151,12 @@ impl Plotter {
                     path
                 };
                 for seg in segments.windows(2) {
-                    let mut pts: Vec<Point> = ring
+                    let pts: Vec<Point> = ring
                         .iter()
                         .map(|&v| v + seg[0])
                         .chain(ring.iter().map(|&v| v + seg[1]))
                         .collect();
-                    let hull = convex_hull(&mut pts);
+                    let hull = convex_hull(pts);
                     subject.push(vec![hull.iter().map(|&v| xy(v)).collect()]);
                 }
                 continue;
@@ -1349,20 +1357,21 @@ impl Plotter {
             return;
         }
         // Same aperture, same pieces: work them out once, then only place them.
-        let pieces = Rc::clone(
-            self.flashes
-                .entry(d)
-                .or_insert_with(|| aperture::merge_pieces(ap.pieces()).into()),
-        );
-        for (piece, dark) in pieces.iter() {
-            let shape = self.place(&piece_shape(piece), at);
+        let shapes = if let Some(s) = self.flashes.get(&d) {
+            Rc::clone(s)
+        } else {
+            let pieces = aperture::merge_pieces(ap.pieces(), &mut self.exposure_left);
+            let shapes = self.resolved_shapes(d, pieces);
+            self.flashes.insert(d, Rc::clone(&shapes));
+            shapes
+        };
+        for shape in shapes.iter() {
             let item = Item {
-                shape,
+                shape: self.place(shape, at),
                 width: 0,
                 filled: true,
                 region: false,
-                // Only dark pieces remain once exposure is resolved.
-                clear: self.clear ^ !dark,
+                clear: self.clear,
                 net: self.net.clone(),
                 path: None,
             };
@@ -1393,6 +1402,11 @@ impl Plotter {
     fn place(&self, s: &Shape, at: Point) -> Shape {
         let (sx, sy) = self.mirror_scale();
         let rotation = self.rotation;
+        if (sx, sy, rotation) == (1.0, 1.0, 0.0) {
+            // Nearly every flash: one copy of the shape instead of two.
+            let moved = |p: Point| Point::new(clamp(p.x + at.x), clamp(p.y + at.y));
+            return s.mapped(moved, 0.0, false);
+        }
         s.scaled(sx, sy, outline::DEFAULT_TOLERANCE as f64).mapped(
             |p| {
                 let q = p.rotated(Point::ZERO, rotation);
@@ -1426,16 +1440,10 @@ fn is_convex(ring: &[Point]) -> bool {
 }
 
 /// A flashed piece as a shape, before the aperture transformations.
-fn piece_shape(piece: &Piece) -> Shape {
+fn piece_shape(piece: Piece) -> Shape {
     match piece {
-        Piece::Circle { center, radius } => Shape::Circle {
-            center: *center,
-            radius: *radius,
-        },
-        Piece::Outline { outline, holes } => Shape::Polygon(Polygon {
-            outline: outline.clone(),
-            holes: holes.clone(),
-        }),
+        Piece::Circle { center, radius } => Shape::Circle { center, radius },
+        Piece::Outline { outline, holes } => Shape::Polygon(Polygon { outline, holes }),
     }
 }
 
@@ -1453,38 +1461,7 @@ fn append_item_pieces(it: &Item, pieces: &mut Vec<Exposed>) {
             holes: p.holes.clone(),
         }),
         _ if it.filled || h <= 0 => None,
-        Shape::Line { start, end } if start == end => Some(Piece::Circle {
-            center: *start,
-            radius: h,
-        }),
-        &Shape::Line { start: a, end: b } => {
-            let len = a.distance(b);
-            let n = warning::point(
-                -((b.y - a.y) as f64) / len * h as f64,
-                (b.x - a.x) as f64 / len * h as f64,
-            );
-            let outline = Contour {
-                start: a - n,
-                segments: vec![
-                    PathSegment::Line { to: b - n },
-                    PathSegment::Arc {
-                        center: b,
-                        to: b + n,
-                        sweep: 180.0,
-                    },
-                    PathSegment::Line { to: a + n },
-                    PathSegment::Arc {
-                        center: a,
-                        to: a - n,
-                        sweep: 180.0,
-                    },
-                ],
-            };
-            Some(Piece::Outline {
-                outline,
-                holes: Vec::new(),
-            })
-        }
+        &Shape::Line { start, end } => Some(stadium(start, end, it.width)),
         &Shape::Arc {
             center,
             radius,
@@ -1636,11 +1613,6 @@ fn aperture_modifiers(name: &str, params: &str) -> Option<Vec<f64>> {
     (values.len() >= required).then_some(values)
 }
 
-/// Parses a finite number.
-fn finite(s: &str) -> Option<f64> {
-    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
-}
-
 /// Clamps a coordinate to the accepted range.
 fn clamp(v: Coord) -> Coord {
     v.clamp(-COORD_LIMIT, COORD_LIMIT)
@@ -1651,33 +1623,6 @@ fn sweep(from: Point, to: Point, center: Point, ccw: bool) -> f64 {
         Shape::Arc { sweep, .. } => sweep,
         _ => 0.0,
     }
-}
-
-/// Andrew's monotone chain.
-fn convex_hull(pts: &mut [Point]) -> Vec<Point> {
-    pts.sort_by_key(|p| (p.x, p.y));
-    let cross = |o: Point, a: Point, b: Point| {
-        i128::from(a.x - o.x) * i128::from(b.y - o.y)
-            - i128::from(a.y - o.y) * i128::from(b.x - o.x)
-    };
-    let mut lower: Vec<Point> = Vec::new();
-    for &p in pts.iter() {
-        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0 {
-            lower.pop();
-        }
-        lower.push(p);
-    }
-    let mut upper: Vec<Point> = Vec::new();
-    for &p in pts.iter().rev() {
-        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0 {
-            upper.pop();
-        }
-        upper.push(p);
-    }
-    lower.pop();
-    upper.pop();
-    lower.extend(upper);
-    lower
 }
 
 /// Decodes the `\uXXXX` escapes of an X2 attribute field (the writer escapes `\ % * ,` and,
@@ -1833,12 +1778,6 @@ mod tests {
 mod guard_tests {
     use super::*;
 
-    fn fnv(text: &str) -> u64 {
-        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        })
-    }
-
     /// Flashes the same apertures under changing transforms, polarity and a redefinition, in
     /// every coordinate spelling.
     #[test]
@@ -1855,14 +1794,14 @@ mod guard_tests {
         let incremental = "%FSLIX33Y33*%%MOMM*%%ADD10C,0.1*%D10*X1000Y1000D03*X1000Y-500D03*M02*";
         let got: Vec<u64> = [leading, trailing, incremental]
             .iter()
-            .map(|t| fnv(&format!("{:?}", read(t))))
+            .map(|t| crate::summary::hash(&crate::summary::image(&read(t))))
             .collect();
         assert_eq!(
             got,
             vec![
-                0x48a7_b43a_92d5_27ef,
-                0x14c0_3384_f823_9b91,
-                0xf72e_80da_c30e_c482
+                0xaa66_7a09_ac10_3611,
+                0x5cbf_9c90_31a5_c5f9,
+                0x7b3d_e684_a145_0c4e
             ],
             "{got:#x?}"
         );
@@ -2036,7 +1975,7 @@ mod robustness_tests {
         text.push_str("D10*X0Y0D03*D4009*X0Y0D03*M02*");
         let start = std::time::Instant::now();
         let img = read(&text);
-        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+        assert!(start.elapsed() < std::time::Duration::from_mins(1));
         let limit: Vec<_> = img
             .warnings
             .iter()
@@ -2052,6 +1991,33 @@ mod robustness_tests {
         );
     }
 
+    /// G7-1: every clear part of this macro cuts everything drawn before it. Past the budget
+    /// the aperture is not drawn, with one warning; plain apertures still are.
+    #[test]
+    fn overlapping_alternating_exposures_hit_the_limit() {
+        let mut text = String::from("%FSLAX46Y46*%%MOMM*%%AMCOMB*");
+        for k in 0..300 {
+            write!(text, "1,1,1,0.{k:03},0*1,0,0.1,0.{k:03},0.5*").unwrap();
+        }
+        text.push_str(
+            "%%ADD10COMB*%%ADD11C,1*%D10*X0Y0D03*X1000000Y0D03*X0Y0D02*X1000000Y0D01*\
+             D11*X5000000Y0D03*M02*",
+        );
+        let limits = Limits {
+            exposure_vertices: 50_000,
+            ..Limits::default()
+        };
+        let img = read_limited(text.as_bytes(), limits);
+        assert_eq!(img.items.len(), 1, "{:?}", img.items);
+        let limit: Vec<_> = img
+            .warnings
+            .iter()
+            .filter(|w| w.code == "gerber.gerber.limit")
+            .collect();
+        assert_eq!(limit.len(), 1, "{:?}", img.warnings);
+        assert!(limit[0].message.contains("D10"), "{limit:?}");
+    }
+
     #[test]
     fn a_missing_aperture_is_reported_once_with_a_count() {
         let mut text = String::from("%FSLAX24Y24*%%MOMM*%D10*");
@@ -2062,6 +2028,15 @@ mod robustness_tests {
         assert_eq!(img.warnings.len(), 1);
         assert_eq!(img.warnings[0].count, 50);
         assert!(img.warnings[0].message.contains("D10"));
+        // A hundred of them are a few lines, not a hundred.
+        let mut text = String::from("%FSLAX24Y24*%%MOMM*%");
+        for d in 10..110 {
+            write!(text, "D{d}*X0Y0D03*").unwrap();
+        }
+        let img = read(&text);
+        assert!(img.warnings.len() < 10, "{:?}", img.warnings);
+        let all: usize = img.warnings.iter().map(|w| w.count + w.others).sum();
+        assert_eq!(all, 100);
     }
 }
 

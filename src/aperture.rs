@@ -10,7 +10,7 @@ use ecad_model::geometry::{Contour, Coord, PathSegment, Point, signed_area};
 use crate::warning::{point, to_coord};
 
 /// Deepest nesting of parentheses and signs in a macro expression.
-pub const MAX_EXPRESSION_DEPTH: usize = 64;
+const MAX_EXPRESSION_DEPTH: usize = 64;
 
 fn too_deep() -> String {
     format!("expression nested deeper than {MAX_EXPRESSION_DEPTH} levels is read as 0")
@@ -250,6 +250,93 @@ pub fn obround(w: Coord, h: Coord) -> Contour {
     }
 }
 
+/// The area a disc of diameter `width` covers along a line: a stadium, or a disc when the ends
+/// are the same.
+pub fn stadium(a: Point, b: Point, width: Coord) -> Piece {
+    let r = width / 2;
+    if a == b {
+        return Piece::Circle {
+            center: a,
+            radius: r,
+        };
+    }
+    let len = a.distance(b);
+    let n = point(
+        -((b.y - a.y) as f64) / len * r as f64,
+        (b.x - a.x) as f64 / len * r as f64,
+    );
+    Piece::Outline {
+        outline: Contour {
+            start: a - n,
+            segments: vec![
+                PathSegment::Line { to: b - n },
+                PathSegment::Arc {
+                    center: b,
+                    to: b + n,
+                    sweep: 180.0,
+                },
+                PathSegment::Line { to: a + n },
+                PathSegment::Arc {
+                    center: a,
+                    to: a - n,
+                    sweep: 180.0,
+                },
+            ],
+        },
+        holes: Vec::new(),
+    }
+}
+
+/// Convex hull, counter-clockwise (Andrew's monotone chain).
+pub fn convex_hull(mut pts: Vec<Point>) -> Vec<Point> {
+    pts.sort_by_key(|p| (p.x, p.y));
+    pts.dedup();
+    if pts.len() < 3 {
+        return pts;
+    }
+    let cross = |o: Point, a: Point, b: Point| {
+        i128::from(a.x - o.x) * i128::from(b.y - o.y)
+            - i128::from(a.y - o.y) * i128::from(b.x - o.x)
+    };
+    let chain = |points: &mut dyn Iterator<Item = Point>| {
+        let mut out: Vec<Point> = Vec::new();
+        for p in points {
+            while let [.., a, b] = out[..]
+                && cross(a, b, p) <= 0
+            {
+                out.pop();
+            }
+            out.push(p);
+        }
+        // The other chain starts with this one's last point.
+        out.pop();
+        out
+    };
+    let mut hull = chain(&mut pts.iter().copied());
+    hull.extend(chain(&mut pts.iter().rev().copied()));
+    hull
+}
+
+/// The geometry of an outline and its holes: one, plus their segments.
+pub fn contours_cost(outline: &Contour, holes: &[Contour]) -> usize {
+    holes
+        .iter()
+        .map(|h| h.segments.len())
+        .fold(outline.segments.len(), usize::saturating_add)
+        .saturating_add(1)
+}
+
+/// The geometry of pieces: one for each, plus the segments of its outline and holes.
+pub fn pieces_cost(pieces: &[Exposed]) -> usize {
+    pieces
+        .iter()
+        .map(|(p, _)| match p {
+            Piece::Circle { .. } => 1,
+            Piece::Outline { outline, holes } => contours_cost(outline, holes),
+        })
+        .fold(0, usize::saturating_add)
+}
+
 /// An aperture macro body: statements separated by `*`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Macro {
@@ -285,7 +372,7 @@ impl Macro {
                 if let Some((var, expr)) = rest.split_once('=')
                     && let Ok(n) = var.trim().parse::<u32>()
                 {
-                    let v = eval_checked(expr, &vars).unwrap_or_else(|| {
+                    let v = eval(expr, &vars).unwrap_or_else(|| {
                         problems.push(too_deep());
                         0.0
                     });
@@ -296,7 +383,7 @@ impl Macro {
             let args: Vec<f64> = st
                 .split(',')
                 .map(|a| {
-                    eval_checked(a, &vars).unwrap_or_else(|| {
+                    eval(a, &vars).unwrap_or_else(|| {
                         problems.push(too_deep());
                         0.0
                     })
@@ -461,29 +548,67 @@ impl Macro {
 /// Resolves exposure off inside one aperture: each clear piece removes only what the same
 /// aperture drew before it (Gerber specification, macro exposure parameter). The result holds
 /// dark pieces only. Pieces of an aperture without clear primitives are returned unchanged.
-pub fn resolve_exposure(pieces: Vec<Exposed>) -> Vec<Exposed> {
-    resolve(pieces, false)
+/// `None` when the work exceeds `budget` (see [`Budget`]).
+pub fn resolve_exposure(pieces: Vec<Exposed>, budget: &mut Budget) -> Option<Vec<Exposed>> {
+    resolve(pieces, false, budget)
 }
 
 /// Like [`resolve_exposure`], but dark pieces are always merged: one outline per separate
 /// area, so a flash of a multi-primitive pad (KiCad's `RoundRect`) is one graphic. A single
 /// dark piece is returned unchanged.
-pub fn merge_pieces(pieces: Vec<Exposed>) -> Vec<Exposed> {
-    resolve(pieces, true)
+pub fn merge_pieces(pieces: Vec<Exposed>, budget: &mut Budget) -> Option<Vec<Exposed>> {
+    resolve(pieces, true, budget)
 }
 
-/// Batch consecutive pieces of the same exposure. A row of cutouts
-/// should not require re-clipping the entire aperture for every hole.
-fn resolve(pieces: Vec<Exposed>, merge: bool) -> Vec<Exposed> {
+/// The vertices the boolean operations of one image or job may still work on. Every change
+/// from dark to clear inside an aperture is one more operation over what it touches, so a
+/// small file could otherwise ask for quadratic work. Once spent, it stays spent.
+#[derive(Debug)]
+pub struct Budget(usize);
+
+impl Budget {
+    /// About ten seconds of work in a release build; real apertures use a few thousand.
+    pub const MAX_VERTICES: usize = 50_000_000;
+
+    /// A budget of `vertices`.
+    pub fn new(vertices: usize) -> Self {
+        Self(vertices)
+    }
+
+    fn spend(&mut self, vertices: usize) -> Option<()> {
+        let left = self.0.checked_sub(vertices);
+        self.0 = left.unwrap_or(0);
+        left.map(|_| ())
+    }
+}
+
+/// A flattened area: the outline counter-clockwise, then the holes clockwise, so that under
+/// the non-zero rule it covers exactly its own area.
+type Area = Vec<Vec<[f64; 2]>>;
+
+/// How many bounding box comparisons cost as much as one vertex of a boolean operation.
+const BOXES_PER_VERTEX: usize = 128;
+
+/// The corners `[min x, min y, max x, max y]` of an area's outline.
+fn area_box(area: &Area) -> [f64; 4] {
+    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for &[x, y] in area.first().into_iter().flatten() {
+        b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+    }
+    b
+}
+
+/// Works through runs of consecutive pieces of the same exposure: a row of cutouts is one
+/// operation, and it only touches the dark areas whose box meets the box of the cuts.
+fn resolve(pieces: Vec<Exposed>, merge: bool, budget: &mut Budget) -> Option<Vec<Exposed>> {
     use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
     use i_overlay::float::simplify::SimplifyShape;
     use i_overlay::float::single::SingleFloatOverlay;
 
     if (!merge || pieces.len() <= 1) && pieces.iter().all(|(_, dark)| *dark) {
-        return pieces;
+        return Some(pieces);
     }
-    // Arcs are flattened to 1 um. Outlines wind counter-clockwise and holes clockwise, so
-    // that under the non-zero rule each piece covers exactly its own area.
+    // Arcs are flattened to 1 um.
     let ring = |c: &Contour, outer: bool| {
         let mut points = c.flatten(1_000.0);
         if (signed_area(&points) > 0.0) != outer {
@@ -494,7 +619,7 @@ fn resolve(pieces: Vec<Exposed>, merge: bool) -> Vec<Exposed> {
             .map(|p| [p.x as f64, p.y as f64])
             .collect::<Vec<_>>()
     };
-    let shape = |piece: &Piece| -> Vec<Vec<[f64; 2]>> {
+    let area = |piece: &Piece| -> Area {
         match piece {
             Piece::Circle { center, radius } => {
                 vec![ring(&Contour::circle(*center, *radius), true)]
@@ -504,41 +629,73 @@ fn resolve(pieces: Vec<Exposed>, merge: bool) -> Vec<Exposed> {
                 .collect(),
         }
     };
-    let mut acc: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    let vertices = |areas: &[Area]| areas.iter().flatten().map(Vec::len).sum::<usize>();
+    // The dark areas so far, which may overlap, and the box of each.
+    let mut dark_areas: Vec<Area> = Vec::new();
+    let mut boxes: Vec<[f64; 4]> = Vec::new();
     for run in pieces.chunk_by(|a, b| a.1 == b.1) {
         let dark = run[0].1;
-        if !dark && acc.is_empty() {
+        if !dark && dark_areas.is_empty() {
             continue;
         }
-        let shapes = run
+        let areas = run
             .iter()
-            .map(|(piece, _)| shape(piece))
+            .map(|(piece, _)| area(piece))
             .filter(|s| s.first().is_some_and(|r| r.len() >= 3));
         if dark {
-            acc.extend(shapes);
-            acc = acc.simplify_shape(FillRule::NonZero);
-        } else {
-            let cuts: Vec<_> = shapes.collect();
-            if !cuts.is_empty() {
-                acc = acc.overlay(&cuts, OverlayRule::Difference, FillRule::NonZero);
+            for a in areas {
+                boxes.push(area_box(&a));
+                dark_areas.push(a);
+            }
+            continue;
+        }
+        let cuts: Vec<Area> = areas.collect();
+        let mut hole = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for b in cuts.iter().map(area_box) {
+            hole = [
+                hole[0].min(b[0]),
+                hole[1].min(b[1]),
+                hole[2].max(b[2]),
+                hole[3].max(b[3]),
+            ];
+        }
+        budget.spend(boxes.len().div_ceil(BOXES_PER_VERTEX))?;
+        let mut touched: Vec<Area> = Vec::new();
+        let mut i = 0;
+        while i < boxes.len() {
+            let b = boxes[i];
+            if b[0] <= hole[2] && b[2] >= hole[0] && b[1] <= hole[3] && b[3] >= hole[1] {
+                boxes.swap_remove(i);
+                touched.push(dark_areas.swap_remove(i));
+            } else {
+                i += 1;
             }
         }
+        if touched.is_empty() {
+            continue;
+        }
+        budget.spend(vertices(&touched).saturating_add(vertices(&cuts)))?;
+        for a in touched.overlay(&cuts, OverlayRule::Difference, FillRule::NonZero) {
+            boxes.push(area_box(&a));
+            dark_areas.push(a);
+        }
     }
+    budget.spend(vertices(&dark_areas))?;
     let contour = |r: &Vec<[f64; 2]>| {
         Contour::from_points(&r.iter().map(|&[x, y]| point(x, y)).collect::<Vec<_>>())
     };
-    acc.iter()
-        .filter_map(|shape| {
-            let (outer, holes) = shape.split_first()?;
-            Some((
-                Piece::Outline {
-                    outline: contour(outer),
-                    holes: holes.iter().map(contour).collect(),
-                },
-                true,
-            ))
-        })
-        .collect()
+    let merged = dark_areas.simplify_shape(FillRule::NonZero);
+    let resolved = merged.iter().filter_map(|area| {
+        let (outer, holes) = area.split_first()?;
+        Some((
+            Piece::Outline {
+                outline: contour(outer),
+                holes: holes.iter().map(contour).collect(),
+            },
+            true,
+        ))
+    });
+    Some(resolved.collect())
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -599,15 +756,8 @@ fn thermal(center: Point, ro: f64, ri: f64, gap: f64, rotation: f64) -> Vec<Piec
 }
 
 /// Evaluates a macro arithmetic expression: numbers, `$n`, `+ - x X /`, unary minus and
-/// parentheses. An expression nested deeper than [`MAX_EXPRESSION_DEPTH`] gives 0.
-#[allow(clippy::implicit_hasher)]
-pub fn eval(expr: &str, vars: &HashMap<u32, f64>) -> f64 {
-    eval_checked(expr, vars).unwrap_or(0.0)
-}
-
-/// Like [`eval`], but `None` when the expression is nested too deeply.
-#[allow(clippy::implicit_hasher)]
-pub fn eval_checked(expr: &str, vars: &HashMap<u32, f64>) -> Option<f64> {
+/// parentheses. `None` when it is nested deeper than [`MAX_EXPRESSION_DEPTH`].
+fn eval(expr: &str, vars: &HashMap<u32, f64>) -> Option<f64> {
     let tokens: Vec<u8> = expr.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
     let mut e = Eval {
         t: &tokens,
@@ -732,9 +882,9 @@ mod tests {
     #[test]
     fn expressions() {
         let vars: HashMap<u32, f64> = [(1, 2.0), (2, 3.0)].into();
-        assert!((eval("$1x$2+1", &vars) - 7.0).abs() < 1e-12);
-        assert!((eval("-($1+$2)/2", &vars) + 2.5).abs() < 1e-12);
-        assert!((eval("1.5", &vars) - 1.5).abs() < 1e-12);
+        assert!((eval("$1x$2+1", &vars).unwrap() - 7.0).abs() < 1e-12);
+        assert!((eval("-($1+$2)/2", &vars).unwrap() + 2.5).abs() < 1e-12);
+        assert!((eval("1.5", &vars).unwrap() - 1.5).abs() < 1e-12);
     }
 
     #[test]
@@ -799,7 +949,11 @@ mod tests {
             .map(str::to_owned)
             .into(),
         };
-        let pieces = merge_pieces(m.instantiate(&[], 1e6, &mut Vec::new()));
+        let pieces = merge_pieces(
+            m.instantiate(&[], 1e6, &mut Vec::new()),
+            &mut Budget::new(1_000),
+        )
+        .unwrap();
         assert_eq!(pieces.len(), 2);
         let mut counts = pieces
             .iter()
@@ -813,6 +967,57 @@ mod tests {
             .collect::<Vec<_>>();
         counts.sort_unstable();
         assert_eq!(counts, [0, 2]);
+    }
+
+    /// G7-1: `n` dark discs, each followed by a clear one, `gap` nm to the right of the last.
+    fn alternating(n: i64, gap: i64) -> Vec<Exposed> {
+        let disc = |x: i64, y: i64| Piece::Circle {
+            center: Point::new(x, y),
+            radius: 100_000,
+        };
+        (0..n)
+            .flat_map(|k| [(disc(k * gap, 0), true), (disc(k * gap, 300_000), false)])
+            .collect()
+    }
+
+    #[test]
+    fn alternating_exposures_do_not_rework_the_whole_shape() {
+        let spent = |n: i64| {
+            let mut budget = Budget::new(Budget::MAX_VERTICES);
+            let out = merge_pieces(alternating(n, 300_000), &mut budget).unwrap();
+            assert_eq!(out.len(), n as usize);
+            Budget::MAX_VERTICES - budget.0
+        };
+        // Four times the pieces: linear work is four times as much, quadratic sixteen.
+        let (small, large) = (spent(500), spent(2_000));
+        assert!(large < 6 * small, "{small} then {large}");
+    }
+
+    #[test]
+    fn overlapping_alternating_exposures_spend_the_budget() {
+        // The clear discs reach into the one bar that all dark discs join.
+        let mut pieces = alternating(200, 1_000);
+        for (piece, dark) in &mut pieces {
+            if let (Piece::Circle { center, .. }, false) = (piece, *dark) {
+                center.y = 150_000;
+            }
+        }
+        let mut budget = Budget::new(20_000);
+        assert_eq!(merge_pieces(pieces.clone(), &mut budget), None);
+        assert_eq!(budget.0, 0);
+        let mut budget = Budget::new(Budget::MAX_VERTICES);
+        assert!(resolve_exposure(pieces, &mut budget).is_some_and(|p| !p.is_empty()));
+    }
+
+    /// G7-13: exact where a product of `f64` rounds, 100 m from the origin.
+    #[test]
+    fn convex_hulls_are_exact_far_from_the_origin() {
+        let f = crate::warning::COORD_LIMIT / 2;
+        // The turn at the middle point is one square nanometre.
+        let (a, m, b) = (Point::ZERO, Point::new(f, f - 1), Point::new(f + 1, f));
+        assert_eq!(convex_hull(vec![b, m, a, m]), [a, m, b]);
+        assert_eq!(convex_hull(vec![b, a, b]), [a, b]);
+        assert_eq!(convex_hull(vec![a, a]), [a]);
     }
 
     #[test]

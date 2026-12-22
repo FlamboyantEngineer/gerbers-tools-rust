@@ -17,7 +17,7 @@ use ecad_model::{Design, Diagnostic};
 use super::Job;
 use super::parse::{self, Block, Comp, Eda, Feature, Features, Kind, Orient, SubnetKind, Units};
 use super::symbols::Std;
-use crate::aperture::{Exposed, Piece};
+use crate::aperture::{Budget, Exposed, Piece, convex_hull, pieces_cost, stadium};
 use crate::warning::Warnings;
 
 /// Deepest nesting of user symbols inside user symbols.
@@ -223,7 +223,7 @@ fn choose_step(
     };
     let is_panel = |s: &String| {
         let k = s.to_ascii_lowercase();
-        job.text(&format!("steps/{k}/stephdr"))
+        job.shared_text(&format!("steps/{k}/stephdr"))
             .is_some_and(|t| t.contains("STEP-REPEAT"))
     };
     steps
@@ -245,24 +245,10 @@ struct Symbols<'j, 'a> {
     warnings: Warnings,
     /// Geometry that placed user symbols may still add (see [`MAX_PLACED_SEGMENTS`]).
     placed_left: usize,
+    /// Work of combining positive and negative features that user symbols may still take.
+    exposure_left: Budget,
     /// The user symbols read so far.
     user: HashSet<String>,
-}
-
-/// The geometry of pieces: one per piece plus its outline and hole segments.
-fn pieces_cost(pieces: &[Exposed]) -> usize {
-    pieces
-        .iter()
-        .map(|(p, _)| match p {
-            Piece::Circle { .. } => 1,
-            Piece::Outline { outline, holes } => holes
-                .iter()
-                .map(|h| h.segments.len())
-                .sum::<usize>()
-                .saturating_add(outline.segments.len())
-                .saturating_add(1),
-        })
-        .fold(0, usize::saturating_add)
 }
 
 impl Symbols<'_, '_> {
@@ -329,7 +315,17 @@ impl Symbols<'_, '_> {
                     );
                     None
                 } else {
-                    Some(crate::aperture::resolve_exposure(out).into())
+                    let resolved = crate::aperture::resolve_exposure(out, &mut self.exposure_left);
+                    if resolved.is_none() {
+                        self.warnings.warn(
+                            "odb.symbols.too-large",
+                            format!(
+                                "the positive and negative features of the symbols take too much \
+                                 work to combine; symbol {name} is not drawn"
+                            ),
+                        );
+                    }
+                    resolved.map(Rc::from)
                 }
             }
         } else if let Some(std) = Std::parse(name, units) {
@@ -343,7 +339,7 @@ impl Symbols<'_, '_> {
     }
 
     fn std(f: &Features, symbol: usize) -> Option<Std> {
-        let s = f.symbols.get(symbol)?;
+        let s = f.symbols.get(&symbol)?;
         Std::parse(&s.name, s.units)
     }
 
@@ -356,7 +352,7 @@ impl Symbols<'_, '_> {
             Kind::Pad {
                 at, symbol, orient, ..
             } => {
-                if let Some(s) = f.symbols.get(*symbol)
+                if let Some(s) = f.symbols.get(symbol)
                     && let Some(p) = self.pieces(&s.name, s.units)
                 {
                     out.extend(
@@ -431,55 +427,11 @@ fn stroke_outline(a: Point, b: Point, w: Coord, square: bool) -> Piece {
             }
         }
         return Piece::Outline {
-            outline: Contour::from_points(&hull(pts)),
+            outline: Contour::from_points(&convex_hull(pts)),
             holes: Vec::new(),
         };
     }
-    if a == b {
-        return Piece::Circle {
-            center: a,
-            radius: r,
-        };
-    }
-    let len = a.distance(b);
-    let angle = (b.y - a.y) as f64;
-    let angle = angle.atan2((b.x - a.x) as f64).to_degrees();
-    let stadium = crate::aperture::obround(len.round() as Coord + w, w);
-    let mid = Point::new(i64::midpoint(a.x, b.x), i64::midpoint(a.y, b.y));
-    Piece::Outline {
-        outline: stadium.mapped(|p| mid + p.rotated(Point::ZERO, angle), false),
-        holes: Vec::new(),
-    }
-}
-
-/// Convex hull, counter-clockwise.
-fn hull(mut pts: Vec<Point>) -> Vec<Point> {
-    pts.sort_by_key(|p| (p.x, p.y));
-    pts.dedup();
-    if pts.len() < 3 {
-        return pts;
-    }
-    let cross = |o: Point, a: Point, b: Point| {
-        (a.x - o.x) as f64 * (b.y - o.y) as f64 - (a.y - o.y) as f64 * (b.x - o.x) as f64
-    };
-    let mut lower: Vec<Point> = Vec::new();
-    for &p in &pts {
-        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
-            lower.pop();
-        }
-        lower.push(p);
-    }
-    let mut upper: Vec<Point> = Vec::new();
-    for &p in pts.iter().rev() {
-        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
-            upper.pop();
-        }
-        upper.push(p);
-    }
-    lower.pop();
-    upper.pop();
-    lower.extend(upper);
-    lower
+    stadium(a, b, w)
 }
 
 /// An arc as an [`ecad_model`] shape.
@@ -592,7 +544,7 @@ pub(crate) fn read(
         ));
     }
     let sdir = format!("steps/{}", step.to_ascii_lowercase());
-    if let Some(hdr) = job.text(&format!("{sdir}/stephdr"))
+    if let Some(hdr) = job.shared_text(&format!("{sdir}/stephdr"))
         && hdr.contains("STEP-REPEAT")
     {
         design.diagnostics.push(Diagnostic::info(
@@ -629,6 +581,7 @@ pub(crate) fn read(
         unknown: BTreeMap::new(),
         warnings: Warnings::default(),
         placed_left: MAX_PLACED_SEGMENTS,
+        exposure_left: Budget::new(job.limits.exposure_vertices),
         user: HashSet::new(),
     };
 
@@ -788,7 +741,7 @@ pub(crate) fn read(
             let symbol_plating = match &item.kind {
                 Kind::Pad { symbol, .. } | Kind::Line { symbol, .. } => f
                     .symbols
-                    .get(*symbol)
+                    .get(symbol)
                     .and_then(|s| Std::parse(&s.name, s.units))
                     .and_then(|s| match s {
                         Std::Hole(_, plated) => plated,
@@ -804,7 +757,7 @@ pub(crate) fn read(
                 .unwrap_or(true);
             let width = |symbol: usize| {
                 f.symbols
-                    .get(symbol)
+                    .get(&symbol)
                     .and_then(|s| Std::parse(&s.name, s.units))
                     .and_then(Std::line_width)
                     .map(|(w, _)| w)
@@ -988,7 +941,7 @@ pub(crate) fn read(
     }
     if !late_copper.is_empty() {
         design.diagnostics.push(Diagnostic::info(
-            "odb.layer.negative-order",
+            "odb.layers.negative-order",
             format!(
                 "copper drawn after a negative feature stays in file order as graphics, not \
                  tracks or zones, so the clearance does not erase it: {}",
@@ -1071,7 +1024,7 @@ fn pin_component(tag: Option<Tag>) -> Option<usize> {
 
 /// Plating per tool number from a drill layer's `tools` file.
 fn tool_plating(job: &Job<'_>, path: &str) -> HashMap<i64, bool> {
-    let Some(text) = job.text(path) else {
+    let Some(text) = job.shared_text(path) else {
         return HashMap::new();
     };
     let (_, blocks) = parse::structured(&text);
@@ -1097,7 +1050,7 @@ fn land_of(
         Kind::Pad {
             at, symbol, orient, ..
         } => {
-            let s = f.symbols.get(*symbol)?;
+            let s = f.symbols.get(symbol)?;
             let rotation = normalize_degrees(-orient.cw) + 0.0;
             if let Some((mut shape, size)) = Std::parse(&s.name, s.units).and_then(Std::pad_shape) {
                 if orient.mirror
@@ -1298,7 +1251,7 @@ fn emit(
                     "resized symbols are drawn at their nominal size",
                 );
             }
-            let Some(s) = f.symbols.get(*symbol) else {
+            let Some(s) = f.symbols.get(symbol) else {
                 warnings.warn(
                     "odb.features.symbol-index",
                     "pad refers to a missing symbol",
@@ -1913,7 +1866,7 @@ fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &m
             _ => true,
         })
         .find_map(|l| {
-            let text = job.text(&format!("{sdir}/layers/{}/tools", l.key))?;
+            let text = job.shared_text(&format!("{sdir}/layers/{}/tools", l.key))?;
             let (top, _) = parse::structured(&text);
             let u = parse::get(&top, "UNITS")
                 .and_then(Units::parse)

@@ -2,7 +2,10 @@
 
 use crate::{
     SourceFile,
-    layers::{altium_layer, is_gerber_extension},
+    layers::{
+        altium_layer, is_drill_extension, is_gerber_extension, is_job_extension,
+        is_netlist_extension,
+    },
 };
 use ecad_model::Design;
 use serde_json::Value;
@@ -30,22 +33,10 @@ fn ext(path: &str) -> &str {
     file_name(path).rsplit_once('.').map_or("", |(_, e)| e)
 }
 fn is_job(path: &str) -> bool {
-    ext(path).eq_ignore_ascii_case("gbrjob")
+    is_job_extension(ext(path))
 }
-/// Drill extensions, as gerbview lists them. `.txt` (Altium NC drill) only counts beside
-/// artwork of the same board, since the extension is generic.
-fn is_drill_extension(ext: &str) -> bool {
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "drl" | "xln" | "exc" | "drd" | "txt" | "txt_drl" | "nc" | "tap" | "xnc"
-    )
-}
-/// IPC-D-356 netlist extensions: KiCad's `.d356`, Altium's `.ipc`, and the generic ones.
 fn is_netlist(path: &str) -> bool {
-    matches!(
-        ext(path).to_ascii_lowercase().as_str(),
-        "ipc" | "d356" | "356" | "ipc356" | "ipcd356"
-    )
+    is_netlist_extension(ext(path))
 }
 fn valid_path(path: &str) -> bool {
     !path.contains([':', '\\', '\0'])
@@ -298,9 +289,8 @@ struct Manifest<'a> {
 }
 
 fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manifest<'a>, String> {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let value: Value =
-        serde_json::from_slice(bytes).map_err(|_| format!("{job} must contain valid JSON"))?;
+    let value: Value = serde_json::from_slice(crate::warning::strip_bom(bytes))
+        .map_err(|_| format!("{job} must contain valid JSON"))?;
     let entries = value
         .get("FilesAttributes")
         .and_then(Value::as_array)

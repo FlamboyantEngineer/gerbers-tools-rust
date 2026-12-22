@@ -611,6 +611,26 @@ impl Plotter {
             );
             return;
         };
+        // A hole of negative size is no hole; a negative rotation is fine.
+        let (sizes, hole) = match name {
+            "C" => (1, 1),
+            "R" | "O" => (2, 2),
+            "P" => (2, 3),
+            _ => (0, usize::MAX),
+        };
+        if vals.iter().take(sizes).any(|&v| v < 0.0) {
+            self.warnings.warn(
+                "gerber.gerber.aperture-parameter",
+                format!("negative size in D{d}; aperture left undefined"),
+            );
+            return;
+        }
+        if vals.iter().skip(hole).any(|&v| v < 0.0) {
+            self.warnings.warn(
+                "gerber.gerber.aperture-parameter",
+                format!("negative hole size in D{d}; drawn without the hole"),
+            );
+        }
         let nm = |i: usize| vals.get(i).map(|v| to_coord(v * self.to_nm));
         let ap = match name {
             "C" => Aperture::Circle {
@@ -654,6 +674,12 @@ impl Plotter {
                 Aperture::Macro(pieces)
             }
         };
+        if ap.hole_reaches_out() {
+            self.warnings.warn(
+                "gerber.gerber.aperture-parameter",
+                format!("the hole of D{d} reaches past the aperture; only the aperture is cut"),
+            );
+        }
         self.apertures.insert(d, ap);
     }
 
@@ -984,8 +1010,9 @@ impl Plotter {
     }
 
     /// A D01 draw to `to`. `offset` is the `(I, J)` of the block, `None` when it has neither:
-    /// an arc mode block without them is drawn straight.
+    /// an arc mode block without them, or with zeros, is drawn straight.
     fn interpolate(&mut self, to: Point, offset: Option<Point>) {
+        let offset = offset.filter(|&o| o != Point::ZERO);
         let from = self.image_point(self.pos);
         self.pos = to;
         let to = self.image_point(to);

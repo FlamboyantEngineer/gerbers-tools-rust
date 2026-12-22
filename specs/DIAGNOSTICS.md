@@ -16,11 +16,11 @@
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `gerber.gerber.aperture-draw` | note | A draw with an aperture other than a solid circle or rectangle, shown as the area it sweeps |
-| `gerber.gerber.aperture-parameter` | warning | An aperture without a number it needs; undefined |
+| `gerber.gerber.aperture-parameter` | warning | An aperture or block without a number it needs, or with a size that cannot be: undefined, or drawn without its hole |
 | `gerber.gerber.coordinate-range` | warning | A coordinate or an aperture scale was clamped |
 | `gerber.gerber.image-transform` | warning | `%MI`, `%IR` or `%AS` ignored |
 | `gerber.gerber.limit` | warning | A limit below was hit |
-| `gerber.gerber.macro` | warning | A macro expression too deep, or an outline with too few vertices |
+| `gerber.gerber.macro` | warning | A macro expression too deep, an outline with too few vertices, or a primitive whose sizes cannot be |
 | `gerber.gerber.modal-operation` | warning | Coordinates without an operation repeat `D02` or `D03` |
 | `gerber.gerber.no-aperture` | warning | A draw before any aperture is selected |
 | `gerber.gerber.region-flash` | warning | A flash inside a region ignored |

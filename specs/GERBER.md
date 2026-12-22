@@ -39,7 +39,7 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
 - **3.2** A block with coordinates and no D code repeats the last operation (`D01` at the start).
   When that is not `D01`, `gerber.gerber.modal-operation` says so.
 - **3.3** `G01` draws lines, `G02` clockwise and `G03` counter-clockwise arcs. An arc block with
-  neither I nor J draws a line.
+  neither I nor J, or with both zero, draws a line: no circle has its centre at its start.
 - **3.4** A draw or flash with no aperture selected gives `gerber.gerber.no-aperture`, with an
   undefined D code `gerber.gerber.undefined-aperture`; nothing is drawn.
 - **3.5** Each object takes the polarity in force: `%LPC*%` clear, `%LPD*%` dark (the default). A clear

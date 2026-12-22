@@ -150,8 +150,94 @@ impl Aperture {
         }
     }
 
-    /// The flashed geometry.
+    /// Whether the aperture has a hole that reaches past its outline.
+    pub fn hole_reaches_out(&self) -> bool {
+        /// Rounding of the sizes, in nanometres.
+        const SLACK: f64 = 2.0;
+        let (Aperture::Circle { hole, .. }
+        | Aperture::Rect { hole, .. }
+        | Aperture::Obround { hole, .. }
+        | Aperture::Polygon { hole, .. }) = self
+        else {
+            return false;
+        };
+        let Some(hole) = hole.filter(|h| h.has_area()) else {
+            return false;
+        };
+        // Half the hole, and how far it reaches from the centre.
+        let (hx, hy, reach) = match hole {
+            Hole::Round(d) => (d as f64 / 2.0, d as f64 / 2.0, d as f64 / 2.0),
+            Hole::Rect(w, h) => {
+                let (hx, hy) = (w as f64 / 2.0, h as f64 / 2.0);
+                (hx, hy, hx.hypot(hy))
+            }
+        };
+        let round = matches!(hole, Hole::Round(_));
+        match *self {
+            Aperture::Circle { diameter, .. } => reach > diameter as f64 / 2.0 + SLACK,
+            Aperture::Rect { w, h, .. } => {
+                hx > w as f64 / 2.0 + SLACK || hy > h as f64 / 2.0 + SLACK
+            }
+            Aperture::Obround { w, h, .. } => {
+                let r = w.min(h) as f64 / 2.0;
+                if round {
+                    return reach > r + SLACK;
+                }
+                // The corner of the hole against the half circle it is nearest to.
+                let dx = (hx - (w as f64 / 2.0 - r)).max(0.0);
+                let dy = (hy - (h as f64 / 2.0 - r)).max(0.0);
+                dx.hypot(dy) > r + SLACK
+            }
+            Aperture::Polygon {
+                diameter,
+                vertices,
+                rotation,
+                ..
+            } => {
+                let half = 180.0 / f64::from(vertices.clamp(3, 12));
+                let side = diameter as f64 / 2.0 * half.to_radians().cos() + SLACK;
+                let mut normals = (0..vertices.clamp(3, 12)).map(|k| {
+                    (rotation + half * f64::from(2 * k + 1))
+                        .to_radians()
+                        .sin_cos()
+                });
+                // The hole's reach towards each side.
+                normals.any(|(sin, cos)| {
+                    let towards = if round {
+                        reach
+                    } else {
+                        hx * cos.abs() + hy * sin.abs()
+                    };
+                    towards > side
+                })
+            }
+            Aperture::Macro(_) | Aperture::Block(_) => false,
+        }
+    }
+
+    /// The flashed geometry. A hole that reaches past the aperture only takes away what the
+    /// aperture has.
     pub fn pieces(&self) -> Vec<Exposed> {
+        let mut pieces = self.shape_with_hole();
+        if self.hole_reaches_out() {
+            let mut cuts = Vec::new();
+            for (piece, _) in &mut pieces {
+                if let Piece::Outline { holes, .. } = piece {
+                    cuts.extend(holes.drain(..).map(|outline| {
+                        let holes = Vec::new();
+                        (Piece::Outline { outline, holes }, false)
+                    }));
+                }
+            }
+            pieces.extend(cuts);
+            pieces =
+                resolve_exposure(pieces, &mut Budget::new(MAX_HELD_VERTICES)).unwrap_or_default();
+        }
+        pieces
+    }
+
+    /// The pieces, with the hole of a standard aperture as it is written.
+    fn shape_with_hole(&self) -> Vec<Exposed> {
         let hole_of = |h: Option<Hole>| h.and_then(Hole::contour).into_iter().collect::<Vec<_>>();
         match self {
             Aperture::Circle { diameter, hole } => match hole.and_then(Hole::contour) {
@@ -429,6 +515,10 @@ impl Macro {
                 }
             };
             let piece = match code {
+                1 if a(2) < 0.0 => {
+                    problems.push("circle of negative diameter is left out".to_owned());
+                    None
+                }
                 1 => {
                     let center = p(a(3), a(4)).rotated(Point::ZERO, a(5));
                     Some((
@@ -482,17 +572,21 @@ impl Macro {
                     Some((outline(rot_pts(pts, a(6))), a(1) != 0.0))
                 }
                 4 => {
-                    // Code, exposure, n, n + 1 points and the rotation: never read more points
-                    // than the statement holds.
+                    // Code, exposure, n, n + 1 points and the rotation. Coordinates come in
+                    // pairs, so a statement cut short still tells its rotation, if it has one,
+                    // from its last coordinate.
                     let declared = a(2).max(0.0) as usize;
-                    let n = declared.min(args.len().saturating_sub(6) / 2);
-                    if n < declared {
+                    let given = args.len().saturating_sub(3);
+                    let (n, rot) = if given / 2 > declared {
+                        (declared, a(5 + 2 * declared))
+                    } else {
+                        let n = (given / 2).saturating_sub(1);
                         problems.push(format!(
                             "outline declares {declared} vertices but gives {n}"
                         ));
-                    }
+                        (n, if given % 2 == 1 { a(2 + given) } else { 0.0 })
+                    };
                     let pts: Vec<Point> = (0..=n).map(|i| p(a(3 + 2 * i), a(4 + 2 * i))).collect();
-                    let rot = a(5 + 2 * n);
                     (n >= 2).then(|| (outline(rot_pts(pts, rot)), a(1) != 0.0))
                 }
                 5 => {
@@ -507,14 +601,16 @@ impl Macro {
                     Some((outline(rot_pts(pts, rot)), a(1) != 0.0))
                 }
                 7 => {
-                    for piece in thermal(
-                        p(a(1), a(2)),
-                        a(3) * to_nm / 2.0,
-                        a(4) * to_nm / 2.0,
-                        a(5) * to_nm,
-                        a(6),
-                    ) {
-                        out.push((piece, true));
+                    let (ro, ri) = (a(3) * to_nm / 2.0, a(4) * to_nm / 2.0);
+                    if ri >= ro {
+                        problems.push(
+                            "thermal whose inner diameter is not smaller than the outer one is \
+                             left out"
+                                .to_owned(),
+                        );
+                    } else {
+                        let pads = thermal(p(a(1), a(2)), ro, ri, a(5) * to_nm, a(6));
+                        out.extend(pads.into_iter().map(|piece| (piece, true)));
                     }
                     None
                 }

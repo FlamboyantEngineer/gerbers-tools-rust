@@ -18,7 +18,9 @@ Code: `src/aperture.rs` (shapes, macros, exposure) and `src/gerber.rs` (definiti
 - **2.1** `C` is a disc, `R` a rectangle, `O` a stadium with half-circle ends (a disc when both sides are
   equal), `P` a regular polygon of 3 to 12 vertices (clamped), the first at the rotation angle from +X.
 - **2.2** One further modifier is a round hole, two are the width and height of a rectangular hole (an
-  old form). Copper under a hole is not erased: the shape has the hole.
+  old form). Copper under a hole is not erased: the shape has the hole. A hole that reaches past the
+  aperture only cuts what the aperture has, and one of negative size is no hole, both with
+  `gerber.gerber.aperture-parameter`.
 
 ## GT-APERTURE-3 Macros
 
@@ -33,8 +35,10 @@ Code: `src/aperture.rs` (shapes, macros, exposure) and `src/gerber.rs` (definiti
   without a note.
 - **3.5** The rotation of every primitive turns it about the macro's origin, not about its own centre.
 - **3.6** An outline that declares more vertices than it gives uses those it has, with
-  `gerber.gerber.macro`; one with fewer than two after its start is left out. A vector line of no length
-  is left out.
+  `gerber.gerber.macro`; one with fewer than two after its start is left out. A missing rotation is 0: the
+  coordinates come in pairs, so an odd one after them is the rotation. A vector line of no length
+  is left out. A circle of negative diameter, and a thermal whose inner diameter is not smaller than the
+  outer one, are left out with `gerber.gerber.macro`.
 - **3.7** Thermals are drawn as polygons within half the model tolerance (5 µm) of the true arcs.
 
 ## GT-APERTURE-4 Exposure and flashes

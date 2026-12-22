@@ -20,6 +20,8 @@ pub mod ipc356;
 pub mod layers;
 mod netlist;
 pub mod odb;
+#[cfg(test)]
+mod summary;
 pub mod warning;
 
 use ecad_model::board::{Board, Drill, Graphic, Hole, NetInterner};
@@ -1559,14 +1561,9 @@ mod set_tests {
 
 #[cfg(test)]
 mod golden {
-    //! Guards for refactors: the whole model read from every fixture must not change. The hash
-    //! is of the model's `Debug` text; when a deliberate change alters the output, check the
-    //! difference and paste the new value from the failure message.
-
-    fn fnv(h: u64, text: &str) -> u64 {
-        text.bytes()
-            .fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
-    }
+    //! Guards for refactors: what the reader decides about every fixture must not change
+    //! ([`crate::summary::design`]). When a deliberate change alters the output of a fixture,
+    //! the failure prints its summary and its new line for [`EXPECTED`].
 
     fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap() {
@@ -1656,22 +1653,223 @@ mod golden {
 
     #[test]
     fn fixture_models_are_unchanged() {
+        let root = std::path::Path::new("tests/fixtures");
         let mut paths = Vec::new();
-        files(std::path::Path::new("tests/fixtures"), &mut paths);
+        files(root, &mut paths);
         paths.sort();
-        assert!(paths.len() > 60);
-        let mut all = 0xcbf2_9ce4_8422_2325;
-        let mut each = Vec::new();
+        let mut got = Vec::new();
         for p in &paths {
+            let parts: Vec<_> = p
+                .strip_prefix(root)
+                .unwrap()
+                .iter()
+                .map(|c| c.to_str().unwrap())
+                .collect();
+            let name = parts.join("/");
             let text = std::fs::read_to_string(p).unwrap();
-            let name = p.file_name().unwrap().to_str().unwrap();
-            let one = format!("{:?}", crate::read_file(name, &text));
-            all = fnv(all, &one);
-            each.push(format!("{name} {:#018x}", fnv(0xcbf2_9ce4_8422_2325, &one)));
+            let summary = crate::summary::design(&crate::read_file(parts[parts.len() - 1], &text));
+            got.push((name, crate::summary::hash(&summary), summary));
         }
-        assert_eq!(
-            all, 0x2789_712c_fd96_c0c6,
-            "models changed, hash is now {all:#018x}: {each:#?}"
+        let changed: Vec<String> = got
+            .iter()
+            .filter(|(name, hash, _)| {
+                !EXPECTED
+                    .iter()
+                    .any(|(n, h)| *n == name.as_str() && h == hash)
+            })
+            .map(|(name, hash, summary)| {
+                let head: String = summary.chars().take(600).collect();
+                format!("(\"{name}\", {hash:#018x}),\n{head}")
+            })
+            .collect();
+        assert!(
+            changed.is_empty(),
+            "fixtures read differently:\n{}",
+            changed.join("\n")
         );
+        assert_eq!(got.len(), EXPECTED.len(), "a fixture is missing");
     }
+
+    /// The hash of each fixture's summary.
+    const EXPECTED: &[(&str, u64)] = &[
+        ("arc-strokes/full-circle.gbr", 0x0de7_1ab6_9147_989f),
+        (
+            "arc-strokes/multi-quadrant-I-to-II.gbr",
+            0xe6c1_63a5_1a05_92e5,
+        ),
+        (
+            "arc-strokes/multi-quadrant-I-to-III.gbr",
+            0x53b6_68a5_4a53_8e89,
+        ),
+        (
+            "arc-strokes/multi-quadrant-I-to-IV.gbr",
+            0x5106_0a20_dceb_0071,
+        ),
+        (
+            "arc-strokes/multi-quadrant-II-to-I.gbr",
+            0x4dfb_5889_1344_0cef,
+        ),
+        (
+            "arc-strokes/multi-quadrant-II-to-III.gbr",
+            0x410b_87b5_9f67_2ea3,
+        ),
+        (
+            "arc-strokes/multi-quadrant-II-to-IV.gbr",
+            0x29e5_df10_d254_44ab,
+        ),
+        (
+            "arc-strokes/multi-quadrant-III-to-I.gbr",
+            0x18db_4a3e_8a99_ee51,
+        ),
+        (
+            "arc-strokes/multi-quadrant-III-to-II.gbr",
+            0xb1f9_f23c_e111_bd35,
+        ),
+        (
+            "arc-strokes/multi-quadrant-III-to-IV.gbr",
+            0x8250_b158_acb8_243b,
+        ),
+        (
+            "arc-strokes/multi-quadrant-IV-to-I.gbr",
+            0x1c8f_ab7d_be37_70ff,
+        ),
+        (
+            "arc-strokes/multi-quadrant-IV-to-II.gbr",
+            0xbb6a_5f65_35f3_3ffb,
+        ),
+        (
+            "arc-strokes/multi-quadrant-IV-to-III.gbr",
+            0x0059_c746_8f60_eb61,
+        ),
+        (
+            "arc-strokes/single-quadrant-I-to-II.gbr",
+            0x3bce_7b67_d37d_2d0e,
+        ),
+        (
+            "arc-strokes/single-quadrant-II-to-III.gbr",
+            0x6031_1450_db52_b790,
+        ),
+        (
+            "arc-strokes/single-quadrant-III-to-IV.gbr",
+            0x6ebf_3cde_fe0a_2e54,
+        ),
+        (
+            "arc-strokes/single-quadrant-IV-to-I.gbr",
+            0x63fe_517e_f26d_9a36,
+        ),
+        ("arc-strokes/zero-length.gbr", 0xb096_bb8a_3f13_f12a),
+        ("drill/arc-route.drl", 0xa606_f6e5_1a6f_d723),
+        ("drill/hit.drl", 0x33ff_214f_2130_ee6a),
+        ("drill/linear-route.drl", 0x7a10_ad6d_df9c_577a),
+        ("drill/slot.drl", 0xe9d2_b95a_1a3e_7ee1),
+        (
+            "macro-primitives/center-rect-primitive.gbr",
+            0x4795_c3a0_aff9_e6a5,
+        ),
+        (
+            "macro-primitives/circle-primitive.gbr",
+            0xbd62_9445_e8d9_5ed6,
+        ),
+        (
+            "macro-primitives/lower-left-rect-primitive.gbr",
+            0x67ff_3cb0_8ee6_f2e1,
+        ),
+        (
+            "macro-primitives/moire-primitive.gbr",
+            0x701e_4b7e_be7f_0cdf,
+        ),
+        (
+            "macro-primitives/outline-primitive.gbr",
+            0x9021_a7c2_ede0_42ae,
+        ),
+        (
+            "macro-primitives/polygon-primitive.gbr",
+            0x777a_74dc_5365_6982,
+        ),
+        (
+            "macro-primitives/rotated-center-rect-primitive.gbr",
+            0x8f20_e0f2_fedd_ad1e,
+        ),
+        (
+            "macro-primitives/rotated-lower-left-rect-primitive.gbr",
+            0xa829_6724_974f_0f88,
+        ),
+        (
+            "macro-primitives/rotated-moire-primitive.gbr",
+            0xf5a9_2e4e_b50b_7433,
+        ),
+        (
+            "macro-primitives/rotated-outline-primitive.gbr",
+            0x5172_ede0_c1d8_dd5e,
+        ),
+        (
+            "macro-primitives/rotated-polygon-primitive.gbr",
+            0xaabe_d771_e99c_3026,
+        ),
+        (
+            "macro-primitives/rotated-thermal-primitive.gbr",
+            0xa67f_ad43_c678_d249,
+        ),
+        (
+            "macro-primitives/rotated-vector-primitive.gbr",
+            0x83aa_927c_c555_6ce0,
+        ),
+        (
+            "macro-primitives/thermal-primitive.gbr",
+            0xab19_3fb0_009c_f74b,
+        ),
+        (
+            "macro-primitives/vector-primitive.gbr",
+            0xdd1d_e8e7_3773_6205,
+        ),
+        ("macros/clear-with-moire.gbr", 0x0573_459c_92c0_0171),
+        (
+            "macros/clear-with-multiple-exposures.gbr",
+            0x3d0c_18d7_9782_7908,
+        ),
+        ("macros/clear-with-thermal.gbr", 0x3853_aae4_47d0_b69e),
+        ("macros/multiple-exposures.gbr", 0x2c5e_a273_577a_523a),
+        ("pads/circle-with-hole.gbr", 0x479e_1f63_7024_837f),
+        ("pads/circle-with-rect-hole.gbr", 0x1093_a878_bfbc_a2d9),
+        ("pads/circle.gbr", 0x509d_9fbe_f310_e55e),
+        ("pads/obround-with-hole.gbr", 0x59ac_50a0_badd_4ecc),
+        ("pads/obround-with-rect-hole.gbr", 0x66f3_3664_727f_a0c2),
+        ("pads/obround.gbr", 0xd954_a585_76be_fded),
+        ("pads/polygon-rotated.gbr", 0xa725_b6b1_171d_95fb),
+        ("pads/polygon-with-hole.gbr", 0xd0bb_3426_0106_01fe),
+        ("pads/polygon-with-rect-hole.gbr", 0x8a6c_e07d_71c0_a78c),
+        ("pads/polygon.gbr", 0xf80c_fdaa_a2cf_e8f2),
+        ("pads/rectangle-with-hole.gbr", 0xd897_a250_d8e6_2743),
+        ("pads/rectangle-with-rect-hole.gbr", 0x3668_3fc0_e999_1591),
+        ("pads/rectangle.gbr", 0xcade_edeb_9c29_7fd0),
+        ("regions/region-with-arc-cut-in.gbr", 0xa5b0_80b7_c914_da29),
+        ("regions/region-with-arcs.gbr", 0x2611_5ae6_7acb_1fa3),
+        ("regions/region-with-cut-in-line.gbr", 0xdcce_219e_c7b9_824f),
+        ("regions/region-with-lines.gbr", 0xd087_788f_42ce_4584),
+        (
+            "step-repeats/multi-polarity-over-existing.gbr",
+            0x5cc6_e83f_a57d_3a2c,
+        ),
+        (
+            "step-repeats/multi-polarity-over-self.gbr",
+            0xe6e2_193e_5015_6b95,
+        ),
+        ("step-repeats/multi-polarity.gbr", 0x4d1e_c843_4e4d_41db),
+        ("step-repeats/one-polarity.gbr", 0x47d9_5e23_b148_4243),
+        (
+            "strokes/circle-tool-multi-segment.gbr",
+            0xb607_a82b_c1a9_1e05,
+        ),
+        (
+            "strokes/circle-tool-single-segment.gbr",
+            0xd8d6_c7fe_fcce_73a9,
+        ),
+        ("strokes/circle-tool-zero-length.gbr", 0xf048_b97c_84b2_3e34),
+        ("strokes/rect-tool-multi-segment.gbr", 0x6aa6_24d9_09bb_c1ee),
+        (
+            "strokes/rect-tool-single-segment.gbr",
+            0x1c04_8506_8910_4726,
+        ),
+        ("strokes/rect-tool-zero-length.gbr", 0xcefa_eac2_2ca1_277d),
+    ];
 }

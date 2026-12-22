@@ -1,6 +1,6 @@
 //! RS-274X Gerber (with X2 attributes): parsing and plotting into shapes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, Shape, signed_area};
@@ -88,7 +88,7 @@ pub struct Image {
     pub items: Vec<Item>,
     /// File attributes (`%TF.<name>,<values>*%`, also written as `G04 #@! TF…` comments), by
     /// name without the dot.
-    pub file_attributes: HashMap<String, Vec<String>>,
+    pub file_attributes: BTreeMap<String, Vec<String>>,
     /// Whether the file sets a negative image polarity (`%IPNEG*%`).
     pub image_negative: bool,
     /// Problems found while reading, one entry per kind.
@@ -1833,12 +1833,6 @@ mod tests {
 mod guard_tests {
     use super::*;
 
-    fn fnv(text: &str) -> u64 {
-        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        })
-    }
-
     /// Flashes the same apertures under changing transforms, polarity and a redefinition, in
     /// every coordinate spelling.
     #[test]
@@ -1855,14 +1849,14 @@ mod guard_tests {
         let incremental = "%FSLIX33Y33*%%MOMM*%%ADD10C,0.1*%D10*X1000Y1000D03*X1000Y-500D03*M02*";
         let got: Vec<u64> = [leading, trailing, incremental]
             .iter()
-            .map(|t| fnv(&format!("{:?}", read(t))))
+            .map(|t| crate::summary::hash(&crate::summary::image(&read(t))))
             .collect();
         assert_eq!(
             got,
             vec![
-                0x48a7_b43a_92d5_27ef,
-                0x14c0_3384_f823_9b91,
-                0xf72e_80da_c30e_c482
+                0xaa66_7a09_ac10_3611,
+                0x5cbf_9c90_31a5_c5f9,
+                0x7b3d_e684_a145_0c4e
             ],
             "{got:#x?}"
         );
@@ -2036,7 +2030,7 @@ mod robustness_tests {
         text.push_str("D10*X0Y0D03*D4009*X0Y0D03*M02*");
         let start = std::time::Instant::now();
         let img = read(&text);
-        assert!(start.elapsed() < std::time::Duration::from_secs(60));
+        assert!(start.elapsed() < std::time::Duration::from_mins(1));
         let limit: Vec<_> = img
             .warnings
             .iter()

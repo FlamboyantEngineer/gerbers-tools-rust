@@ -13,7 +13,7 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   is missing for the reader, with `odb.job.damaged-file`.
 - **1.3** Text is UTF-8, or Latin-1 when it is not valid UTF-8.
 - **1.4** Errors: no `matrix/matrix`, a damaged archive or matrix file, a matrix without steps, or a step asked
-  for that does not exist.
+  for that does not exist. A design that is returned always has a board.
 - **1.5** `misc/info` gives the version (`ODB_VERSION_MAJOR.MINOR`), the generator (`SAVE_APP`, else
   `ODB_SOURCE`) and the default `UNITS`. No version is refused.
 
@@ -95,7 +95,9 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 - **8.3** The span is `START_NAME` to `END_NAME`, in either order; without them, through.
 - **8.4** A hole of no pin and no via is a board hole. Backdrills are left out, with the note
   `odb.drill.backdrill`.
-- **8.5** Rout layers are drawings, not holes.
+- **8.5** Rout layers are drawings, not holes or cut-outs. A rout is a tool path: whether it cuts out the board,
+  an opening or a slot, on which side of the path the material goes and whether the wall is plated depend on
+  optional attributes and on conventions of the shop. Openings of the board come from the step profile.
 
 ## GT-ODB-9 Components
 

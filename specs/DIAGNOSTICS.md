@@ -6,7 +6,7 @@
   step. Codes are `gerber.<gerber|drill|layers|netlist>.<name>` and `odb.<area>.<name>`; they are stable, the
   messages are not.
 - **1.2** Note is `Severity::Info`: the input was read as intended, or a guess was made and named. A warning
-  means something is missing or may be wrong. Only `odb.job.too-large` and `odb.job.no-board` are errors.
+  means something is missing or may be wrong. Only `odb.job.too-large` is an error.
 - **1.3** Equal messages of one file merge into one with a count. At most 8 different messages of one code are
   kept for a file; the last one counts the rest (`Warning::others`).
 - **1.4** Text quoted from a file is cut at 40 characters where it can be long.
@@ -98,7 +98,6 @@
 | `odb.features.unclosed-surface` | warning | A surface without `SE` |
 | `odb.features.unknown-record` | warning | A record that is no feature |
 | `odb.job.damaged-file` | warning | A compressed file that cannot be unpacked |
-| `odb.job.no-board` | error | No step to read |
 | `odb.job.panel` | note | A panel step; its copies are not read |
 | `odb.job.step` | note | Which of several steps was read |
 | `odb.job.too-large` | error | The compressed files pass their limit |

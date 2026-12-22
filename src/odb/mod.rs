@@ -50,7 +50,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use ecad_model::{Design, Diagnostic, SourceFormat};
+use ecad_model::{Design, SourceFormat};
 
 use crate::aperture::Budget;
 use crate::warning::Warnings;
@@ -314,20 +314,14 @@ pub fn read_archive(name: &str, bytes: &[u8], options: &Options) -> Result<Desig
         .iter()
         .map(|(p, d)| OdbFile { path: p, data: d })
         .collect();
-    let mut design = read_files(name, &files, options)?;
-    if design.board.is_none() {
-        design.diagnostics.push(Diagnostic::error(
-            "odb.job.no-board",
-            "the job has no step to read",
-        ));
-    }
-    Ok(design)
+    read_files(name, &files, options)
 }
 
 #[cfg(test)]
 mod tests {
     use super::archive::tests::gzip;
     use super::*;
+    use ecad_model::Diagnostic;
     use std::fmt::Write as _;
 
     /// A job of one step with one copper layer, `top`, that holds `features`, and `more`

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, Shape, signed_area};
 use ecad_model::outline;
 
-use crate::aperture::{self, Aperture, Exposed, Hole, Macro, Piece};
+use crate::aperture::{self, Aperture, Budget, Exposed, Hole, Macro, Piece};
 use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
 
 /// Most objects one image may hold, counting step-and-repeat copies and aperture block
@@ -157,6 +157,8 @@ struct Plotter {
     max_segments: usize,
     /// Geometry macro apertures may still add (see [`MAX_MACRO_SEGMENTS`]).
     macro_left: usize,
+    /// Work the exposure of macro and block apertures may still take.
+    exposure_left: Budget,
     /// Points convex sweeps may still use (see [`MAX_CONVEX_SWEEP_POINTS`]).
     convex_sweep_left: usize,
     image_negative: bool,
@@ -218,6 +220,7 @@ struct Limits {
     items: usize,
     segments: usize,
     macro_segments: usize,
+    exposure_vertices: usize,
     sweep_edges: usize,
     convex_sweep_points: usize,
 }
@@ -228,6 +231,7 @@ impl Default for Limits {
             items: MAX_ITEMS,
             segments: MAX_SEGMENTS,
             macro_segments: MAX_MACRO_SEGMENTS,
+            exposure_vertices: Budget::MAX_VERTICES,
             sweep_edges: MAX_SWEEP_EDGES,
             convex_sweep_points: MAX_CONVEX_SWEEP_POINTS,
         }
@@ -240,6 +244,7 @@ fn read_limited(bytes: &[u8], limits: Limits) -> Image {
         segments_left: limits.segments,
         max_segments: limits.segments,
         macro_left: limits.macro_segments,
+        exposure_left: Budget::new(limits.exposure_vertices),
         convex_sweep_left: limits.convex_sweep_points,
         to_nm: 25_400_000.0,
         format_x: (2, 4),
@@ -581,6 +586,21 @@ impl Plotter {
                  rest are left undefined"
             ),
         );
+    }
+
+    /// The pieces of aperture `d`, or none, with one warning, when the image has used up the
+    /// work allowed for the exposure of its apertures.
+    fn within_exposure_limit(&mut self, d: i32, pieces: Option<Vec<Exposed>>) -> Vec<Exposed> {
+        pieces.unwrap_or_else(|| {
+            self.warnings.warn(
+                "gerber.gerber.limit",
+                format!(
+                    "the dark and clear parts of the apertures take too much work to combine; \
+                     D{d} and later apertures with several parts are not drawn"
+                ),
+            );
+            Vec::new()
+        })
     }
 
     fn forget_aperture(&mut self, d: i32) {
@@ -1048,7 +1068,8 @@ impl Plotter {
             }
             ap => ap.pieces(),
         };
-        let pieces: Rc<[Exposed]> = aperture::resolve_exposure(pieces).into();
+        let pieces = aperture::resolve_exposure(pieces, &mut self.exposure_left);
+        let pieces: Rc<[Exposed]> = self.within_exposure_limit(d, pieces).into();
         self.swept.insert(d, Rc::clone(&pieces));
         Some(pieces)
     }
@@ -1349,11 +1370,14 @@ impl Plotter {
             return;
         }
         // Same aperture, same pieces: work them out once, then only place them.
-        let pieces = Rc::clone(
-            self.flashes
-                .entry(d)
-                .or_insert_with(|| aperture::merge_pieces(ap.pieces()).into()),
-        );
+        let pieces = if let Some(p) = self.flashes.get(&d) {
+            Rc::clone(p)
+        } else {
+            let pieces = aperture::merge_pieces(ap.pieces(), &mut self.exposure_left);
+            let pieces: Rc<[Exposed]> = self.within_exposure_limit(d, pieces).into();
+            self.flashes.insert(d, Rc::clone(&pieces));
+            pieces
+        };
         for (piece, dark) in pieces.iter() {
             let shape = self.place(&piece_shape(piece), at);
             let item = Item {
@@ -2044,6 +2068,33 @@ mod robustness_tests {
             "{:?}",
             img.warnings
         );
+    }
+
+    /// G7-1: every clear part of this macro cuts everything drawn before it. Past the budget
+    /// the aperture is not drawn, with one warning; plain apertures still are.
+    #[test]
+    fn overlapping_alternating_exposures_hit_the_limit() {
+        let mut text = String::from("%FSLAX46Y46*%%MOMM*%%AMCOMB*");
+        for k in 0..300 {
+            write!(text, "1,1,1,0.{k:03},0*1,0,0.1,0.{k:03},0.5*").unwrap();
+        }
+        text.push_str(
+            "%%ADD10COMB*%%ADD11C,1*%D10*X0Y0D03*X1000000Y0D03*X0Y0D02*X1000000Y0D01*\
+             D11*X5000000Y0D03*M02*",
+        );
+        let limits = Limits {
+            exposure_vertices: 50_000,
+            ..Limits::default()
+        };
+        let img = read_limited(text.as_bytes(), limits);
+        assert_eq!(img.items.len(), 1, "{:?}", img.items);
+        let limit: Vec<_> = img
+            .warnings
+            .iter()
+            .filter(|w| w.code == "gerber.gerber.limit")
+            .collect();
+        assert_eq!(limit.len(), 1, "{:?}", img.warnings);
+        assert!(limit[0].message.contains("D10"), "{limit:?}");
     }
 
     #[test]

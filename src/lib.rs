@@ -1825,10 +1825,10 @@ mod golden {
         ("macros/clear-with-moire.gbr", 0x0573_459c_92c0_0171),
         (
             "macros/clear-with-multiple-exposures.gbr",
-            0x3d0c_18d7_9782_7908,
+            0x13b6_f1b1_9bd5_d1e2,
         ),
         ("macros/clear-with-thermal.gbr", 0x3853_aae4_47d0_b69e),
-        ("macros/multiple-exposures.gbr", 0x2c5e_a273_577a_523a),
+        ("macros/multiple-exposures.gbr", 0xfd71_bf01_1811_f3b4),
         ("pads/circle-with-hole.gbr", 0x479e_1f63_7024_837f),
         ("pads/circle-with-rect-hole.gbr", 0x1093_a878_bfbc_a2d9),
         ("pads/circle.gbr", 0x509d_9fbe_f310_e55e),

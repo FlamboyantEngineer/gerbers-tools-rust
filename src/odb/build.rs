@@ -17,7 +17,7 @@ use ecad_model::{Design, Diagnostic};
 use super::Job;
 use super::parse::{self, Block, Comp, Eda, Feature, Features, Kind, Orient, SubnetKind, Units};
 use super::symbols::Std;
-use crate::aperture::{Exposed, Piece};
+use crate::aperture::{Budget, Exposed, Piece};
 use crate::warning::Warnings;
 
 /// Deepest nesting of user symbols inside user symbols.
@@ -245,6 +245,8 @@ struct Symbols<'j, 'a> {
     warnings: Warnings,
     /// Geometry that placed user symbols may still add (see [`MAX_PLACED_SEGMENTS`]).
     placed_left: usize,
+    /// Work of combining positive and negative features that user symbols may still take.
+    exposure_left: Budget,
     /// The user symbols read so far.
     user: HashSet<String>,
 }
@@ -329,7 +331,17 @@ impl Symbols<'_, '_> {
                     );
                     None
                 } else {
-                    Some(crate::aperture::resolve_exposure(out).into())
+                    let resolved = crate::aperture::resolve_exposure(out, &mut self.exposure_left);
+                    if resolved.is_none() {
+                        self.warnings.warn(
+                            "odb.symbols.too-large",
+                            format!(
+                                "the positive and negative features of the symbols take too much \
+                                 work to combine; symbol {name} is not drawn"
+                            ),
+                        );
+                    }
+                    resolved.map(Rc::from)
                 }
             }
         } else if let Some(std) = Std::parse(name, units) {
@@ -629,6 +641,7 @@ pub(crate) fn read(
         unknown: BTreeMap::new(),
         warnings: Warnings::default(),
         placed_left: MAX_PLACED_SEGMENTS,
+        exposure_left: Budget::new(job.limits.exposure_vertices),
         user: HashSet::new(),
     };
 

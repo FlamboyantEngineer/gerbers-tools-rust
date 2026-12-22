@@ -32,6 +32,8 @@ use std::collections::HashMap;
 
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
+use crate::aperture::Budget;
+
 /// One file of an unpacked ODB++ tree.
 #[derive(Debug, Clone, Copy)]
 pub struct OdbFile<'a> {
@@ -84,13 +86,29 @@ pub fn is_archive_name(name: &str) -> bool {
         .any(|s| n.ends_with(s))
 }
 
+/// What reading one job may cost.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// Work of combining the positive and negative features of user symbols.
+    exposure_vertices: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            exposure_vertices: Budget::MAX_VERTICES,
+        }
+    }
+}
+
 /// The files of one job, keyed by their path under the job root.
 pub(crate) struct Job<'a> {
+    limits: Limits,
     files: HashMap<String, (&'a [u8], bool)>,
 }
 
 impl<'a> Job<'a> {
-    fn new(files: &[OdbFile<'a>]) -> Result<Self, String> {
+    fn new(files: &[OdbFile<'a>], limits: Limits) -> Result<Self, String> {
         let normalized: Vec<(String, bool, &'a [u8])> = files
             .iter()
             .map(|f| {
@@ -124,7 +142,7 @@ impl<'a> Job<'a> {
                 }
             }
         }
-        Ok(Self { files: map })
+        Ok(Self { limits, files: map })
     }
 
     /// The bytes of a file, unpacked when compressed.
@@ -168,7 +186,7 @@ impl<'a> Job<'a> {
 ///
 /// When the files hold no ODB++ job.
 pub fn steps(files: &[OdbFile<'_>]) -> Result<Vec<String>, String> {
-    let job = Job::new(files)?;
+    let job = Job::new(files, Limits::default())?;
     let matrix = job.text(MATRIX).unwrap_or_default();
     Ok(build::matrix_steps(&matrix))
 }
@@ -179,7 +197,16 @@ pub fn steps(files: &[OdbFile<'_>]) -> Result<Vec<String>, String> {
 ///
 /// When the files hold no ODB++ job (no `matrix/matrix`), or the step asked for is missing.
 pub fn read_files(name: &str, files: &[OdbFile<'_>], options: &Options) -> Result<Design, String> {
-    let job = Job::new(files)?;
+    read_limited(name, files, options, Limits::default())
+}
+
+fn read_limited(
+    name: &str,
+    files: &[OdbFile<'_>],
+    options: &Options,
+    limits: Limits,
+) -> Result<Design, String> {
+    let job = Job::new(files, limits)?;
     let mut design = Design::new(SourceFormat::OdbPlusPlus, name);
     build::read(&job, options, &mut design)?;
     Ok(design)
@@ -205,4 +232,56 @@ pub fn read_archive(name: &str, bytes: &[u8], options: &Options) -> Result<Desig
         ));
     }
     Ok(design)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    /// A job of one step with one copper layer, `top`, that holds `features`, and `more`
+    /// files.
+    fn read_job(features: &[u8], more: &[(&str, &[u8])], limits: Limits) -> Design {
+        let matrix = b"STEP {\nCOL=1\nNAME=PCB\n}\nLAYER {\nROW=1\nCONTEXT=BOARD\nTYPE=SIGNAL\n\
+            NAME=TOP\nPOLARITY=POSITIVE\n}\n";
+        let mut files = vec![
+            OdbFile {
+                path: "job/matrix/matrix",
+                data: matrix,
+            },
+            OdbFile {
+                path: "job/steps/pcb/layers/top/features",
+                data: features,
+            },
+        ];
+        files.extend(more.iter().map(|&(path, data)| OdbFile { path, data }));
+        read_limited("job", &files, &Options::default(), limits).unwrap()
+    }
+
+    fn count(d: &Design, code: &str) -> usize {
+        d.diagnostics.iter().filter(|x| x.code == code).count()
+    }
+
+    /// G7-1: a user symbol whose negative pads each cut everything before them.
+    #[test]
+    fn overlapping_alternating_symbol_features_hit_the_limit() {
+        let mut comb = String::from("UNITS=MM\n$0 r1000\n$1 r100\n");
+        for k in 0..300 {
+            write!(comb, "P 0.{k:03} 0 0 P 0 0\nP 0.{k:03} 0.5 1 N 0 0\n").unwrap();
+        }
+        let top = b"UNITS=MM\n$0 comb\n$1 r500\nP 0 0 0 P 0 0\nP 5 0 0 P 0 0\nP 9 0 1 P 0 0\n";
+        let symbols = [("job/symbols/comb/features", comb.as_bytes())];
+        let d = read_job(
+            top,
+            &symbols,
+            Limits {
+                exposure_vertices: 50_000,
+            },
+        );
+        assert_eq!(count(&d, "odb.symbols.too-large"), 1, "{:?}", d.diagnostics);
+        assert_eq!(d.board.unwrap().graphics.len(), 1);
+        let d = read_job(top, &symbols, Limits::default());
+        assert_eq!(count(&d, "odb.symbols.too-large"), 0, "{:?}", d.diagnostics);
+        assert!(d.board.unwrap().graphics.len() > 1);
+    }
 }

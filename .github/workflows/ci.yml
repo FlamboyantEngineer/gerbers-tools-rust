@@ -41,7 +41,7 @@ jobs:
       # Bumped on purpose, together with the fixes its new lints ask for.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.97.0
+          toolchain: 1.100.1
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
       - name: Format

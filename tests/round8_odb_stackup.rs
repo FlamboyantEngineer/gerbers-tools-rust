@@ -21,6 +21,11 @@ const FOUR: Rows<'static> = &[
     ("DRILL", "DRILL", "START_NAME=TOP\nEND_NAME=BOT"),
 ];
 fn read(rows: Rows<'_>, extra: &[(&str, &str)]) -> Design {
+    read_from("", rows, extra)
+}
+
+/// Reads a job whose `misc/info` is `info`.
+fn read_from(info: &str, rows: Rows<'_>, extra: &[(&str, &str)]) -> Design {
     let mut matrix = "STEP {\nCOL=1\nNAME=PCB\n}\n".to_owned();
     for (i, (name, kind, more)) in rows.iter().enumerate() {
         write!(
@@ -37,6 +42,9 @@ fn read(rows: Rows<'_>, extra: &[(&str, &str)]) -> Design {
             "UNITS=MM\nS P 0\nOB 0 0 I\nOS 0 10\nOS 10 10\nOS 10 0\nOS 0 0\nOE\nSE\n".to_owned(),
         ),
     ];
+    if !info.is_empty() {
+        files.push(("j/misc/info".to_owned(), info.to_owned()));
+    }
     for (path, text) in extra {
         let path = format!("j/steps/pcb/{path}");
         files.push((path, (*text).to_owned()));
@@ -65,6 +73,10 @@ fn found<'d>(d: &'d Design, code: &str) -> Vec<(Severity, &'d str)> {
 }
 
 fn stack(copper: &str) -> Design {
+    stack_from("", copper)
+}
+
+fn stack_from(info: &str, copper: &str) -> Design {
     let dielectric = "UNITS=MM\n.layer_dielectric=0.4\n";
     let extra: Vec<(&str, &str)> = [
         ("layers/top/attrlist", copper),
@@ -76,7 +88,7 @@ fn stack(copper: &str) -> Design {
         ("layers/d3/attrlist", dielectric),
     ]
     .to_vec();
-    read(FOUR, &extra)
+    read_from(info, FOUR, &extra)
 }
 
 /// GO8-1: a metric copper weight is a thickness in micrometres; a small one is in ounces.
@@ -98,6 +110,57 @@ fn metric_copper_weight_is_micrometres() {
         let notes = found(&d, "odb.stackup.copper-weight");
         assert_eq!(!notes.is_empty(), noted, "{file}: {notes:?}");
         assert!(notes.iter().all(|n| n.0 == Severity::Info), "{notes:?}");
+    }
+}
+
+/// The order of GT-ODB-10.2: KiCad's explicit thickness, then the weight, then one ounce.
+#[test]
+fn an_explicit_copper_thickness_comes_before_the_weight() {
+    let kicad = "UNITS=MM\nODB_SOURCE=KiCad EDA\n";
+    let other = "UNITS=MM\nODB_SOURCE=Other\n";
+    for (info, file, copper, noted) in [
+        (
+            kicad,
+            ".layer_dielectric=0.07\n.copper_weight=35\n",
+            70_000,
+            false,
+        ),
+        // The weight is not looked at, so there is nothing to say about it.
+        (
+            kicad,
+            ".layer_dielectric=0.009\n.copper_weight=9\n",
+            9_000,
+            false,
+        ),
+        (
+            kicad,
+            "UNITS=INCH\n.layer_dielectric=0.0014\n.copper_weight=1\n",
+            35_560,
+            false,
+        ),
+        // Without a usable thickness the rule of the weight stays.
+        (kicad, ".copper_weight=35\n", 35_000, false),
+        (
+            kicad,
+            ".layer_dielectric=0\n.copper_weight=70\n",
+            70_000,
+            false,
+        ),
+        (kicad, ".copper_weight=1\n", 34_798, true),
+        (kicad, "", 34_798, false),
+        // Only KiCad is known to mean the copper with it.
+        (
+            other,
+            ".layer_dielectric=0.07\n.copper_weight=35\n",
+            35_000,
+            false,
+        ),
+    ] {
+        let d = stack_from(info, file);
+        assert_eq!(board(&d).stackup[0].thickness, copper, "{info}{file}");
+        assert_eq!(board(&d).thickness, 1_200_000 + 4 * copper, "{info}{file}");
+        let notes = found(&d, "odb.stackup.copper-weight");
+        assert_eq!(!notes.is_empty(), noted, "{info}{file}: {notes:?}");
     }
 }
 

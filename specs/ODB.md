@@ -133,10 +133,15 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 
 - **10.1** The step's `profile` gives outlines and cut-outs, also drawn on the outline layer. Without one, or with
   an empty one, `odb.profile.missing` or `odb.profile.empty` warns.
-- **10.2** The stack-up comes from the matrix order and each layer's `attrlist`: `.copper_weight` (ounces, 34.8 µm
-  each, 1 without it), `.layer_dielectric`, `.dielectric_constant`, `.loss_tangent`. In a metric file a
-  `.copper_weight` is in micrometres, but one below 5 is in ounces: some writers keep them, and the copper of
-  a board is thicker than that. The note `odb.stackup.copper-weight` tells how one up to 10 is read.
+- **10.2** The stack-up comes from the matrix order and each layer's `attrlist`: `.layer_dielectric` (the thickness
+  of a dielectric or mask layer), `.dielectric_constant`, `.loss_tangent`. The thickness of a copper layer is the
+  first of these that is given and positive:
+  1. `.layer_dielectric` in the layer's units, in a job with `ODB_SOURCE=KiCad EDA`. KiCad 11 writes it for copper
+     too, and puts micrometres in the weight of a metric job but ounces in that of an inch job.
+  2. `.copper_weight`: ounces (34.8 µm each) in an inch file. In a metric file it is in micrometres, but a value
+     below 5 is in ounces: some writers keep them, and the copper of a board is thicker than that. The note
+     `odb.stackup.copper-weight` tells how a metric value up to 10 is read.
+  3. One ounce.
 - **10.3** It is kept only when there are dielectric layers and all have a thickness; the board thickness is then
   the sum of the copper, dielectric and mask thicknesses. If not, `THICKNESS` of a through drill
   layer's tool table counts, else 1.6 mm. Nor is it kept when two copper layers have no dielectric between

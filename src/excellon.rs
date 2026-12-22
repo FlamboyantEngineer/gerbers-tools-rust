@@ -3,10 +3,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use ecad_model::geometry::{Coord, Point};
+use ecad_model::geometry::{Coord, NM_PER_MM, Point};
 
 use crate::layers;
-use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
+use crate::warning::{self, COORD_LIMIT, NM_PER_INCH, Warning, Warnings, to_coord};
 
 /// Most holes and slot segments one drill file may produce. More is reported once and dropped.
 pub const MAX_HOLES: usize = 1_000_000;
@@ -463,11 +463,7 @@ impl Reader {
     }
 
     fn to_nm(&self) -> f64 {
-        if self.metric {
-            1_000_000.0
-        } else {
-            25_400_000.0
-        }
+        if self.metric { NM_PER_MM } else { NM_PER_INCH }
     }
 
     /// Decodes one coordinate value.

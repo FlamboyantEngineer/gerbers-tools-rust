@@ -8,7 +8,7 @@ use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Size};
 
 use super::parse::Units;
 use crate::aperture::{Budget, Exposed, Piece, obround, resolve_exposure};
-use crate::warning::point;
+use crate::warning::{finite, point};
 
 /// Corner treatment of a rectangle: which corners, in the model's order top-left, top-right,
 /// bottom-left, bottom-right.
@@ -73,9 +73,7 @@ pub enum Std {
 }
 
 fn number(text: &str) -> Option<f64> {
-    text.parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v >= 0.0)
+    finite(text).filter(|v| *v >= 0.0)
 }
 
 fn numbers(text: &str) -> Option<Vec<f64>> {

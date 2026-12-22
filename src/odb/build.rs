@@ -17,7 +17,7 @@ use ecad_model::{Design, Diagnostic};
 use super::Job;
 use super::parse::{self, Block, Comp, Eda, Feature, Features, Kind, Orient, SubnetKind, Units};
 use super::symbols::Std;
-use crate::aperture::{Budget, Exposed, Piece};
+use crate::aperture::{Budget, Exposed, Piece, convex_hull, pieces_cost, stadium};
 use crate::warning::Warnings;
 
 /// Deepest nesting of user symbols inside user symbols.
@@ -251,22 +251,6 @@ struct Symbols<'j, 'a> {
     user: HashSet<String>,
 }
 
-/// The geometry of pieces: one per piece plus its outline and hole segments.
-fn pieces_cost(pieces: &[Exposed]) -> usize {
-    pieces
-        .iter()
-        .map(|(p, _)| match p {
-            Piece::Circle { .. } => 1,
-            Piece::Outline { outline, holes } => holes
-                .iter()
-                .map(|h| h.segments.len())
-                .sum::<usize>()
-                .saturating_add(outline.segments.len())
-                .saturating_add(1),
-        })
-        .fold(0, usize::saturating_add)
-}
-
 impl Symbols<'_, '_> {
     /// Takes the geometry of one placement of symbol `name` (`pieces`) from the board's
     /// budget when it is a user symbol; false, with one warning, once it is spent.
@@ -443,55 +427,11 @@ fn stroke_outline(a: Point, b: Point, w: Coord, square: bool) -> Piece {
             }
         }
         return Piece::Outline {
-            outline: Contour::from_points(&hull(pts)),
+            outline: Contour::from_points(&convex_hull(pts)),
             holes: Vec::new(),
         };
     }
-    if a == b {
-        return Piece::Circle {
-            center: a,
-            radius: r,
-        };
-    }
-    let len = a.distance(b);
-    let angle = (b.y - a.y) as f64;
-    let angle = angle.atan2((b.x - a.x) as f64).to_degrees();
-    let stadium = crate::aperture::obround(len.round() as Coord + w, w);
-    let mid = Point::new(i64::midpoint(a.x, b.x), i64::midpoint(a.y, b.y));
-    Piece::Outline {
-        outline: stadium.mapped(|p| mid + p.rotated(Point::ZERO, angle), false),
-        holes: Vec::new(),
-    }
-}
-
-/// Convex hull, counter-clockwise.
-fn hull(mut pts: Vec<Point>) -> Vec<Point> {
-    pts.sort_by_key(|p| (p.x, p.y));
-    pts.dedup();
-    if pts.len() < 3 {
-        return pts;
-    }
-    let cross = |o: Point, a: Point, b: Point| {
-        (a.x - o.x) as f64 * (b.y - o.y) as f64 - (a.y - o.y) as f64 * (b.x - o.x) as f64
-    };
-    let mut lower: Vec<Point> = Vec::new();
-    for &p in &pts {
-        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
-            lower.pop();
-        }
-        lower.push(p);
-    }
-    let mut upper: Vec<Point> = Vec::new();
-    for &p in pts.iter().rev() {
-        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
-            upper.pop();
-        }
-        upper.push(p);
-    }
-    lower.pop();
-    upper.pop();
-    lower.extend(upper);
-    lower
+    stadium(a, b, w)
 }
 
 /// An arc as an [`ecad_model`] shape.

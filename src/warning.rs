@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use ecad_model::Severity;
+use ecad_model::geometry::NM_PER_MIL;
 
 /// One kind of problem found while reading a file. Repeats of the same problem are merged into
 /// one entry with a count, so a file with a thousand identical defects yields one warning.
@@ -103,6 +104,9 @@ impl Warnings {
 /// that sums of a few coordinates can never overflow.
 pub(crate) const COORD_LIMIT: i64 = 100_000_000_000;
 
+/// Nanometres per inch.
+pub(crate) const NM_PER_INCH: f64 = 1_000.0 * NM_PER_MIL;
+
 /// Converts floating nanometres to a coordinate: rounded, clamped to [`COORD_LIMIT`], and 0
 /// for a non-finite value.
 pub(crate) fn to_coord(v: f64) -> i64 {
@@ -121,6 +125,16 @@ pub(crate) fn point(x: f64, y: f64) -> ecad_model::Point {
 /// Strips a UTF-8 byte order mark.
 pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+/// [`strip_bom`] for decoded text.
+pub(crate) fn strip_bom_str(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// Parses a finite number.
+pub(crate) fn finite(text: &str) -> Option<f64> {
+    text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Decodes a fixed-point coordinate written without a decimal point: `digits` are the ASCII

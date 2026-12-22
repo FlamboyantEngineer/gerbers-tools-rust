@@ -3,11 +3,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, Shape, signed_area};
+use ecad_model::geometry::{
+    Contour, Coord, NM_PER_MM, PathSegment, Point, Polygon, Shape, signed_area,
+};
 use ecad_model::outline;
 
-use crate::aperture::{self, Aperture, Budget, Exposed, Hole, Macro, Piece};
-use crate::warning::{self, COORD_LIMIT, Warning, Warnings, to_coord};
+use crate::aperture::{
+    self, Aperture, Budget, Exposed, Hole, Macro, Piece, contours_cost, convex_hull, pieces_cost,
+    stadium,
+};
+use crate::warning::{self, COORD_LIMIT, NM_PER_INCH, Warning, Warnings, finite, to_coord};
 
 /// Most objects one image may hold, counting step-and-repeat copies and aperture block
 /// flashes. More is reported once and dropped.
@@ -183,25 +188,6 @@ fn shape_cost(shape: &Shape) -> usize {
     }
 }
 
-fn contours_cost(outline: &Contour, holes: &[Contour]) -> usize {
-    holes
-        .iter()
-        .map(|h| h.segments.len())
-        .fold(outline.segments.len(), usize::saturating_add)
-        .saturating_add(1)
-}
-
-/// The geometry of aperture pieces for [`MAX_MACRO_SEGMENTS`].
-fn pieces_cost(pieces: &[Exposed]) -> usize {
-    pieces
-        .iter()
-        .map(|(p, _)| match p {
-            Piece::Circle { .. } => 1,
-            Piece::Outline { outline, holes } => contours_cost(outline, holes),
-        })
-        .fold(0, usize::saturating_add)
-}
-
 /// Parses and plots a Gerber file.
 pub fn read(text: &str) -> Image {
     read_bytes(text.as_bytes())
@@ -246,7 +232,7 @@ fn read_limited(bytes: &[u8], limits: Limits) -> Image {
         macro_left: limits.macro_segments,
         exposure_left: Budget::new(limits.exposure_vertices),
         convex_sweep_left: limits.convex_sweep_points,
-        to_nm: 25_400_000.0,
+        to_nm: NM_PER_INCH,
         format_x: (2, 4),
         format_y: (2, 4),
         omit_trailing: false,
@@ -385,9 +371,9 @@ impl Plotter {
             }
             "MO" => {
                 self.to_nm = if rest.starts_with("MM") {
-                    1_000_000.0
+                    NM_PER_MM
                 } else {
-                    25_400_000.0
+                    NM_PER_INCH
                 }
             }
             "AD" => self.define_aperture(rest),
@@ -788,8 +774,8 @@ impl Plotter {
                     37 => self.end_region(),
                     74 => self.multi_quadrant = false,
                     75 => self.multi_quadrant = true,
-                    70 => self.to_nm = 25_400_000.0,
-                    71 => self.to_nm = 1_000_000.0,
+                    70 => self.to_nm = NM_PER_INCH,
+                    71 => self.to_nm = NM_PER_MM,
                     90 => self.incremental = false,
                     91 => self.incremental = true,
                     _ => {}
@@ -1022,9 +1008,8 @@ impl Plotter {
                         self.place_point(Point::new(-hw, hh), Point::ZERO),
                     ];
                     let corners = |p: Point| corner.map(|c| c + p);
-                    let mut pts: Vec<Point> =
-                        corners(from).into_iter().chain(corners(to)).collect();
-                    let hull = convex_hull(&mut pts);
+                    let pts: Vec<Point> = corners(from).into_iter().chain(corners(to)).collect();
+                    let hull = convex_hull(pts);
                     self.push_item(Item {
                         shape: Shape::Polygon(Polygon::simple(Contour::from_points(&hull))),
                         width: 0,
@@ -1166,12 +1151,12 @@ impl Plotter {
                     path
                 };
                 for seg in segments.windows(2) {
-                    let mut pts: Vec<Point> = ring
+                    let pts: Vec<Point> = ring
                         .iter()
                         .map(|&v| v + seg[0])
                         .chain(ring.iter().map(|&v| v + seg[1]))
                         .collect();
-                    let hull = convex_hull(&mut pts);
+                    let hull = convex_hull(pts);
                     subject.push(vec![hull.iter().map(|&v| xy(v)).collect()]);
                 }
                 continue;
@@ -1476,38 +1461,7 @@ fn append_item_pieces(it: &Item, pieces: &mut Vec<Exposed>) {
             holes: p.holes.clone(),
         }),
         _ if it.filled || h <= 0 => None,
-        Shape::Line { start, end } if start == end => Some(Piece::Circle {
-            center: *start,
-            radius: h,
-        }),
-        &Shape::Line { start: a, end: b } => {
-            let len = a.distance(b);
-            let n = warning::point(
-                -((b.y - a.y) as f64) / len * h as f64,
-                (b.x - a.x) as f64 / len * h as f64,
-            );
-            let outline = Contour {
-                start: a - n,
-                segments: vec![
-                    PathSegment::Line { to: b - n },
-                    PathSegment::Arc {
-                        center: b,
-                        to: b + n,
-                        sweep: 180.0,
-                    },
-                    PathSegment::Line { to: a + n },
-                    PathSegment::Arc {
-                        center: a,
-                        to: a - n,
-                        sweep: 180.0,
-                    },
-                ],
-            };
-            Some(Piece::Outline {
-                outline,
-                holes: Vec::new(),
-            })
-        }
+        &Shape::Line { start, end } => Some(stadium(start, end, it.width)),
         &Shape::Arc {
             center,
             radius,
@@ -1659,11 +1613,6 @@ fn aperture_modifiers(name: &str, params: &str) -> Option<Vec<f64>> {
     (values.len() >= required).then_some(values)
 }
 
-/// Parses a finite number.
-fn finite(s: &str) -> Option<f64> {
-    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
-}
-
 /// Clamps a coordinate to the accepted range.
 fn clamp(v: Coord) -> Coord {
     v.clamp(-COORD_LIMIT, COORD_LIMIT)
@@ -1674,33 +1623,6 @@ fn sweep(from: Point, to: Point, center: Point, ccw: bool) -> f64 {
         Shape::Arc { sweep, .. } => sweep,
         _ => 0.0,
     }
-}
-
-/// Andrew's monotone chain.
-fn convex_hull(pts: &mut [Point]) -> Vec<Point> {
-    pts.sort_by_key(|p| (p.x, p.y));
-    let cross = |o: Point, a: Point, b: Point| {
-        i128::from(a.x - o.x) * i128::from(b.y - o.y)
-            - i128::from(a.y - o.y) * i128::from(b.x - o.x)
-    };
-    let mut lower: Vec<Point> = Vec::new();
-    for &p in pts.iter() {
-        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0 {
-            lower.pop();
-        }
-        lower.push(p);
-    }
-    let mut upper: Vec<Point> = Vec::new();
-    for &p in pts.iter().rev() {
-        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0 {
-            upper.pop();
-        }
-        upper.push(p);
-    }
-    lower.pop();
-    upper.pop();
-    lower.extend(upper);
-    lower
 }
 
 /// Decodes the `\uXXXX` escapes of an X2 attribute field (the writer escapes `\ % * ,` and,

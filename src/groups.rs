@@ -289,9 +289,8 @@ struct Manifest<'a> {
 }
 
 fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manifest<'a>, String> {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    let value: Value =
-        serde_json::from_slice(bytes).map_err(|_| format!("{job} must contain valid JSON"))?;
+    let value: Value = serde_json::from_slice(crate::warning::strip_bom(bytes))
+        .map_err(|_| format!("{job} must contain valid JSON"))?;
     let entries = value
         .get("FilesAttributes")
         .and_then(Value::as_array)

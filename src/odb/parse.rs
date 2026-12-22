@@ -6,9 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon};
+use ecad_model::geometry::{Contour, Coord, NM_PER_MIL, NM_PER_MM, PathSegment, Point, Polygon};
 
-use crate::warning::{Warnings, point};
+use crate::warning::{NM_PER_INCH, Warnings, finite, point};
 
 /// The unit system of one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -33,15 +33,15 @@ impl Units {
     /// Nanometres per coordinate unit.
     pub fn coord_scale(self) -> f64 {
         match self {
-            Units::Inch => 25_400_000.0,
-            Units::Mm => 1_000_000.0,
+            Units::Inch => NM_PER_INCH,
+            Units::Mm => NM_PER_MM,
         }
     }
 
     /// Nanometres per symbol size unit (mil or micrometre).
     pub fn symbol_scale(self) -> f64 {
         match self {
-            Units::Inch => 25_400.0,
+            Units::Inch => NM_PER_MIL,
             Units::Mm => 1_000.0,
         }
     }
@@ -142,8 +142,7 @@ pub fn words(line: &str) -> Vec<&str> {
 }
 
 fn num(word: Option<&&str>) -> Option<f64> {
-    word.and_then(|w| w.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
+    finite(word?)
 }
 
 /// Attributes of a record: `(attribute index, value)`, plus its `ID`.

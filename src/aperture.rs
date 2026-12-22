@@ -250,6 +250,93 @@ pub fn obround(w: Coord, h: Coord) -> Contour {
     }
 }
 
+/// The area a disc of diameter `width` covers along a line: a stadium, or a disc when the ends
+/// are the same.
+pub fn stadium(a: Point, b: Point, width: Coord) -> Piece {
+    let r = width / 2;
+    if a == b {
+        return Piece::Circle {
+            center: a,
+            radius: r,
+        };
+    }
+    let len = a.distance(b);
+    let n = point(
+        -((b.y - a.y) as f64) / len * r as f64,
+        (b.x - a.x) as f64 / len * r as f64,
+    );
+    Piece::Outline {
+        outline: Contour {
+            start: a - n,
+            segments: vec![
+                PathSegment::Line { to: b - n },
+                PathSegment::Arc {
+                    center: b,
+                    to: b + n,
+                    sweep: 180.0,
+                },
+                PathSegment::Line { to: a + n },
+                PathSegment::Arc {
+                    center: a,
+                    to: a - n,
+                    sweep: 180.0,
+                },
+            ],
+        },
+        holes: Vec::new(),
+    }
+}
+
+/// Convex hull, counter-clockwise (Andrew's monotone chain).
+pub fn convex_hull(mut pts: Vec<Point>) -> Vec<Point> {
+    pts.sort_by_key(|p| (p.x, p.y));
+    pts.dedup();
+    if pts.len() < 3 {
+        return pts;
+    }
+    let cross = |o: Point, a: Point, b: Point| {
+        i128::from(a.x - o.x) * i128::from(b.y - o.y)
+            - i128::from(a.y - o.y) * i128::from(b.x - o.x)
+    };
+    let chain = |points: &mut dyn Iterator<Item = Point>| {
+        let mut out: Vec<Point> = Vec::new();
+        for p in points {
+            while let [.., a, b] = out[..]
+                && cross(a, b, p) <= 0
+            {
+                out.pop();
+            }
+            out.push(p);
+        }
+        // The other chain starts with this one's last point.
+        out.pop();
+        out
+    };
+    let mut hull = chain(&mut pts.iter().copied());
+    hull.extend(chain(&mut pts.iter().rev().copied()));
+    hull
+}
+
+/// The geometry of an outline and its holes: one, plus their segments.
+pub fn contours_cost(outline: &Contour, holes: &[Contour]) -> usize {
+    holes
+        .iter()
+        .map(|h| h.segments.len())
+        .fold(outline.segments.len(), usize::saturating_add)
+        .saturating_add(1)
+}
+
+/// The geometry of pieces: one for each, plus the segments of its outline and holes.
+pub fn pieces_cost(pieces: &[Exposed]) -> usize {
+    pieces
+        .iter()
+        .map(|(p, _)| match p {
+            Piece::Circle { .. } => 1,
+            Piece::Outline { outline, holes } => contours_cost(outline, holes),
+        })
+        .fold(0, usize::saturating_add)
+}
+
 /// An aperture macro body: statements separated by `*`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Macro {
@@ -920,6 +1007,17 @@ mod tests {
         assert_eq!(budget.0, 0);
         let mut budget = Budget::new(Budget::MAX_VERTICES);
         assert!(resolve_exposure(pieces, &mut budget).is_some_and(|p| !p.is_empty()));
+    }
+
+    /// G7-13: exact where a product of `f64` rounds, 100 m from the origin.
+    #[test]
+    fn convex_hulls_are_exact_far_from_the_origin() {
+        let f = crate::warning::COORD_LIMIT / 2;
+        // The turn at the middle point is one square nanometre.
+        let (a, m, b) = (Point::ZERO, Point::new(f, f - 1), Point::new(f + 1, f));
+        assert_eq!(convex_hull(vec![b, m, a, m]), [a, m, b]);
+        assert_eq!(convex_hull(vec![b, a, b]), [a, b]);
+        assert_eq!(convex_hull(vec![a, a]), [a]);
     }
 
     #[test]

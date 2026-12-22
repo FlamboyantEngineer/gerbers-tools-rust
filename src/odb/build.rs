@@ -355,7 +355,7 @@ impl Symbols<'_, '_> {
     }
 
     fn std(f: &Features, symbol: usize) -> Option<Std> {
-        let s = f.symbols.get(symbol)?;
+        let s = f.symbols.get(&symbol)?;
         Std::parse(&s.name, s.units)
     }
 
@@ -368,7 +368,7 @@ impl Symbols<'_, '_> {
             Kind::Pad {
                 at, symbol, orient, ..
             } => {
-                if let Some(s) = f.symbols.get(*symbol)
+                if let Some(s) = f.symbols.get(symbol)
                     && let Some(p) = self.pieces(&s.name, s.units)
                 {
                     out.extend(
@@ -801,7 +801,7 @@ pub(crate) fn read(
             let symbol_plating = match &item.kind {
                 Kind::Pad { symbol, .. } | Kind::Line { symbol, .. } => f
                     .symbols
-                    .get(*symbol)
+                    .get(symbol)
                     .and_then(|s| Std::parse(&s.name, s.units))
                     .and_then(|s| match s {
                         Std::Hole(_, plated) => plated,
@@ -817,7 +817,7 @@ pub(crate) fn read(
                 .unwrap_or(true);
             let width = |symbol: usize| {
                 f.symbols
-                    .get(symbol)
+                    .get(&symbol)
                     .and_then(|s| Std::parse(&s.name, s.units))
                     .and_then(Std::line_width)
                     .map(|(w, _)| w)
@@ -1110,7 +1110,7 @@ fn land_of(
         Kind::Pad {
             at, symbol, orient, ..
         } => {
-            let s = f.symbols.get(*symbol)?;
+            let s = f.symbols.get(symbol)?;
             let rotation = normalize_degrees(-orient.cw) + 0.0;
             if let Some((mut shape, size)) = Std::parse(&s.name, s.units).and_then(Std::pad_shape) {
                 if orient.mirror
@@ -1311,7 +1311,7 @@ fn emit(
                     "resized symbols are drawn at their nominal size",
                 );
             }
-            let Some(s) = f.symbols.get(*symbol) else {
+            let Some(s) = f.symbols.get(symbol) else {
                 warnings.warn(
                     "odb.features.symbol-index",
                     "pad refers to a missing symbol",

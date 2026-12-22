@@ -17,6 +17,7 @@ use ecad_model::{Design, Diagnostic};
 use super::Job;
 use super::parse::{self, Block, Comp, Eda, Feature, Features, Kind, Orient, SubnetKind, Units};
 use super::symbols::Std;
+use crate::Error;
 use crate::aperture::{Budget, Exposed, Piece, convex_hull, pieces_cost, stadium};
 use crate::warning::Warnings;
 
@@ -199,11 +200,7 @@ fn matrix_layers(blocks: &[Block], board: &mut Board) -> Vec<MLayer> {
 }
 
 /// Picks the step to read.
-fn choose_step(
-    job: &Job<'_>,
-    steps: &[String],
-    options: &super::Options,
-) -> Result<String, String> {
+fn choose_step(job: &Job<'_>, steps: &[String], options: &super::Options) -> Result<String, Error> {
     if let Some(want) = &options.step {
         return steps
             .iter()
@@ -213,7 +210,10 @@ fn choose_step(
                 let w = want.to_ascii_lowercase();
                 job.has_dir(&format!("steps/{w}")).then_some(want.clone())
             })
-            .ok_or_else(|| format!("the job has no step `{want}`; it has {}", steps.join(", ")));
+            .ok_or_else(|| Error::MissingStep {
+                wanted: want.clone(),
+                available: steps.to_vec(),
+            });
     }
     let with_data = |s: &String| {
         let k = s.to_ascii_lowercase();
@@ -233,7 +233,7 @@ fn choose_step(
         .or_else(|| steps.iter().find(|s| !is_panel(s)))
         .or_else(|| steps.first())
         .cloned()
-        .ok_or_else(|| "the matrix names no step".to_owned())
+        .ok_or(Error::Matrix("the matrix names no step"))
 }
 
 /// Symbol geometry, cached by name.
@@ -514,7 +514,7 @@ pub(crate) fn read(
     job: &Job<'_>,
     options: &super::Options,
     design: &mut Design,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let info = job.text("misc/info").unwrap_or_default();
     let (info_fields, _) = parse::structured(&info);
     let job_units = parse::get(&info_fields, "UNITS")
@@ -533,7 +533,7 @@ pub(crate) fn read(
 
     let matrix = job
         .text(super::MATRIX)
-        .ok_or("matrix/matrix cannot be read")?;
+        .ok_or(Error::Matrix("matrix/matrix cannot be read"))?;
     let (_, blocks) = parse::structured(&matrix);
     let steps = matrix_steps(&matrix);
     let step = choose_step(job, &steps, options)?;

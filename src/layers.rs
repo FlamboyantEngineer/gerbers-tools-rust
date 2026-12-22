@@ -192,13 +192,20 @@ pub(crate) fn plating_from_function(function: &str) -> Option<bool> {
     }
 }
 
+/// Whether a `FileFunction` value is that of a drill file (not of a drill map).
+pub(crate) fn is_drill_function(function: &str) -> bool {
+    let kind = function.split([',', '*']).next().unwrap_or("").trim();
+    ["plated", "nonplated", "mixedplating"]
+        .iter()
+        .any(|k| kind.eq_ignore_ascii_case(k))
+}
+
 /// The copper layer pair of a drill `FileFunction` such as `Plated,1,4,PTH`.
 pub(crate) fn layer_pair_from_function(function: &str) -> Option<(u8, u8)> {
-    let mut tokens = function.split([',', '*']).map(str::trim);
-    let kind = tokens.next()?.to_ascii_lowercase();
-    if !matches!(kind.as_str(), "plated" | "nonplated" | "mixedplating") {
+    if !is_drill_function(function) {
         return None;
     }
+    let mut tokens = function.split([',', '*']).map(str::trim).skip(1);
     pair(tokens.next()?, tokens.next()?)
 }
 
@@ -328,7 +335,7 @@ pub(crate) fn from_file_function(rest: &str) -> Option<Layer> {
         "profile" => Layer::BoardOutline,
         "assemblydrawing" | "component" => Layer::Fabrication(face),
         "keep-out" | "keepout" => Layer::KeepOut,
-        "plated" | "nonplated" | "drillmap" => Layer::Drill,
+        "plated" | "nonplated" | "mixedplating" | "drillmap" => Layer::Drill,
         _ => return None,
     })
 }

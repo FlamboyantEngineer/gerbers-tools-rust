@@ -37,7 +37,7 @@
 //! assert_eq!(odb::steps(&files)?, ["pcb"]);
 //! let design = odb::read_files("job", &files, &Options::default())?;
 //! assert_eq!(design.board.unwrap().tracks[0].width, 250_000);
-//! # Ok::<(), String>(())
+//! # Ok::<(), gerber_tools::Error>(())
 //! ```
 
 pub mod archive;
@@ -50,8 +50,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use ecad_model::{Design, Diagnostic, SourceFormat};
+use ecad_model::{Design, SourceFormat};
 
+use crate::Error;
 use crate::aperture::Budget;
 use crate::warning::Warnings;
 
@@ -144,7 +145,7 @@ pub(crate) struct Job<'a> {
 }
 
 impl<'a> Job<'a> {
-    fn new(files: &[OdbFile<'a>], limits: Limits) -> Result<Self, String> {
+    fn new(files: &[OdbFile<'a>], limits: Limits) -> Result<Self, Error> {
         let normalized: Vec<(String, bool, &'a [u8])> = files
             .iter()
             .map(|f| {
@@ -164,7 +165,7 @@ impl<'a> Job<'a> {
                 }
             })
             .min_by_key(String::len)
-            .ok_or_else(|| "not an ODB++ job: no matrix/matrix file".to_owned())?;
+            .ok_or(Error::NotAJob)?;
         let mut map: HashMap<String, (&'a [u8], bool)> = HashMap::new();
         for (p, packed, data) in normalized {
             let Some(rel) = p.strip_prefix(&root) else {
@@ -265,7 +266,7 @@ impl<'a> Job<'a> {
 /// # Errors
 ///
 /// When the files hold no ODB++ job.
-pub fn steps(files: &[OdbFile<'_>]) -> Result<Vec<String>, String> {
+pub fn steps(files: &[OdbFile<'_>]) -> Result<Vec<String>, Error> {
     let job = Job::new(files, Limits::default())?;
     let matrix = job.text(MATRIX).unwrap_or_default();
     Ok(build::matrix_steps(&matrix))
@@ -276,7 +277,7 @@ pub fn steps(files: &[OdbFile<'_>]) -> Result<Vec<String>, String> {
 /// # Errors
 ///
 /// When the files hold no ODB++ job (no `matrix/matrix`), or the step asked for is missing.
-pub fn read_files(name: &str, files: &[OdbFile<'_>], options: &Options) -> Result<Design, String> {
+pub fn read_files(name: &str, files: &[OdbFile<'_>], options: &Options) -> Result<Design, Error> {
     read_limited(name, files, options, Limits::default())
 }
 
@@ -285,7 +286,7 @@ fn read_limited(
     files: &[OdbFile<'_>],
     options: &Options,
     limits: Limits,
-) -> Result<Design, String> {
+) -> Result<Design, Error> {
     let job = Job::new(files, limits)?;
     let mut design = Design::new(SourceFormat::OdbPlusPlus, name);
     build::read(&job, options, &mut design)?;
@@ -300,34 +301,28 @@ fn read_limited(
 /// ```no_run
 /// use gerber_tools::odb;
 ///
-/// let bytes = std::fs::read("board.tgz").map_err(|e| e.to_string())?;
+/// let bytes = std::fs::read("board.tgz")?;
 /// let design = odb::read_archive("board.tgz", &bytes, &odb::Options::default())?;
-/// # Ok::<(), String>(())
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
 /// # Errors
 ///
 /// A damaged archive, one that holds no ODB++ job, or a missing step.
-pub fn read_archive(name: &str, bytes: &[u8], options: &Options) -> Result<Design, String> {
+pub fn read_archive(name: &str, bytes: &[u8], options: &Options) -> Result<Design, Error> {
     let entries = archive::unpack(name, bytes)?;
     let files: Vec<OdbFile<'_>> = entries
         .iter()
         .map(|(p, d)| OdbFile { path: p, data: d })
         .collect();
-    let mut design = read_files(name, &files, options)?;
-    if design.board.is_none() {
-        design.diagnostics.push(Diagnostic::error(
-            "odb.job.no-board",
-            "the job has no step to read",
-        ));
-    }
-    Ok(design)
+    read_files(name, &files, options)
 }
 
 #[cfg(test)]
 mod tests {
     use super::archive::tests::gzip;
     use super::*;
+    use ecad_model::Diagnostic;
     use std::fmt::Write as _;
 
     /// A job of one step with one copper layer, `top`, that holds `features`, and `more`

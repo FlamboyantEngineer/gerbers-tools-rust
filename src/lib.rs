@@ -13,10 +13,10 @@
 //! | an ODB++ archive or folder | [`odb::read_archive`] or [`odb::read_files`] |
 //!
 //! All give an [`ecad_model::Design`]: the board in `board`, and every problem in `diagnostics`
-//! with a stable code. In a set, each Gerber file becomes the graphics of one board layer,
-//! identified from its X2 `FileFunction` attribute or, failing that, its file name. Drill files
-//! become holes. The profile layer becomes the board outline. An IPC-D-356 netlist gives the
-//! copper its nets.
+//! with a stable code. Only a group or an ODB++ job can fail as a whole, with an [`Error`]. In a
+//! set, each Gerber file becomes the graphics of one board layer, identified from its X2
+//! `FileFunction` attribute or, failing that, its file name. Drill files become holes. The
+//! profile layer becomes the board outline. An IPC-D-356 netlist gives the copper its nets.
 //!
 //! ```
 //! use ecad_model::Layer;
@@ -52,6 +52,7 @@
 #![forbid(unsafe_code)]
 
 mod aperture;
+mod error;
 pub mod excellon;
 pub mod gerber;
 mod groups;
@@ -69,6 +70,7 @@ use ecad_model::layer::{Layer, LayerInfo, LayerSpan};
 use ecad_model::outline;
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
+pub use error::Error;
 pub use warning::Warning;
 
 pub use groups::{GerberGroup, group_files, read_group, read_group_with_test_points};
@@ -342,10 +344,24 @@ fn read_layers<'a>(
                 report(&mut design, f.name, &n.warnings);
                 netlists.push((f.name, n));
             }
-            FileKind::Unknown => design.diagnostics.push(Diagnostic::info(
-                "gerber.layers.unknown-file",
-                format!("{} is not a Gerber or drill file", f.name),
-            )),
+            FileKind::Unknown => {
+                let extension = f.name.rsplit_once('.').map_or("", |(_, e)| e);
+                design.diagnostics.push(Diagnostic::info(
+                    "gerber.layers.unknown-file",
+                    if layers::is_job_extension(extension) {
+                        format!(
+                            "{} is a job file, which counts only as the first file of a group; \
+                             left out",
+                            f.name
+                        )
+                    } else {
+                        format!(
+                            "{} is not a Gerber file, drill file or IPC-D-356 netlist; left out",
+                            f.name
+                        )
+                    },
+                ));
+            }
         }
     }
     number_inner_layers(&mut artwork, &mut design);
@@ -389,18 +405,16 @@ fn read_layers<'a>(
         }
         let items = std::mem::take(&mut art.image.items);
         let items = if layer == Layer::Drill
-            && let Some(plated) = art
-                .function
-                .as_deref()
-                .and_then(layers::plating_from_function)
+            && let Some(function) = art.function.as_deref()
+            && layers::is_drill_function(function)
         {
+            let plated = layers::plating_from_function(function)
+                .or_else(|| layers::plating_from_name(art.name));
             let (holes, rest) = gerber_holes(items, plated, &mut design, art.name);
             drills.push(Drills {
                 holes,
                 layers: DrillLayers::new(
-                    art.function
-                        .as_deref()
-                        .and_then(layers::layer_pair_from_function),
+                    layers::layer_pair_from_function(function),
                     false,
                     art.name,
                 ),
@@ -714,7 +728,7 @@ fn number_inner_layers(artwork: &mut [Artwork<'_>], design: &mut Design) {
 /// artwork.
 fn gerber_holes(
     items: Vec<gerber::Item>,
-    plated: bool,
+    plated: Option<bool>,
     design: &mut Design,
     file: &str,
 ) -> (Vec<excellon::Drilled>, Vec<gerber::Item>) {
@@ -733,7 +747,7 @@ fn gerber_holes(
                     start: center,
                     end: center,
                     diameter: radius * 2,
-                    plated: Some(plated),
+                    plated,
                 });
             }
             Shape::Line { start, end } if !it.filled && it.width > 0 => {
@@ -741,7 +755,7 @@ fn gerber_holes(
                     start,
                     end,
                     diameter: it.width,
-                    plated: Some(plated),
+                    plated,
                 });
             }
             Shape::Arc {
@@ -767,7 +781,7 @@ fn gerber_holes(
                     start: pair[0],
                     end: pair[1],
                     diameter: it.width,
-                    plated: Some(plated),
+                    plated,
                 }));
             }
             _ => rest.push(it),
@@ -1370,27 +1384,78 @@ mod set_tests {
 
     #[test]
     fn gerber_drill_files_become_holes() {
-        // KiCad's qa/data/cli/basic_test/basic_test-PTH-drl.gbr, shortened.
-        let pth = "%TF.FileFunction,Plated,1,2,PTH,Drill*%\n%FSLAX46Y46*%\n%MOMM*%\n\
-            %ADD10C,0.400000*%\n%ADD11C,1.000000*%\nD10*\nX1000000Y1000000D03*\nX2000000Y1000000D03*\n\
-            D11*\nX5000000Y5000000D02*\nX7000000Y5000000D01*\nM02*\n";
-        let b = set(&[("basic_test-PTH-drl.gbr", pth)]).board.unwrap();
-        assert_eq!(b.holes.len(), 3);
+        let pth = "%TF.FileFunction,Plated,1,2,PTH*%%FSLAX35Y35*%%MOMM*%%ADD20C,0.9*%\
+            %ADD21C,0.6*%D20*X250000Y-150000D03*D21*X1200000Y400000D03*Y700000D03*\
+            D20*X0Y0D02*Y200000D01*M02*";
+        let b = set(&[("panel-PTH-drl.gbr", pth)]).board.unwrap();
+        let holes: Vec<_> = b
+            .holes
+            .iter()
+            .map(|h| (h.position, h.drill.diameter, h.drill.slot_length))
+            .collect();
+        let p = Point::from_mm;
+        assert_eq!(
+            holes,
+            [
+                (p(2.5, -1.5), 900_000, None),
+                (p(12.0, 4.0), 600_000, None),
+                (p(12.0, 7.0), 600_000, None),
+                (p(0.0, 1.0), 900_000, Some(2_900_000)),
+            ]
+        );
         assert!(b.holes.iter().all(|h| h.drill.plated));
-        assert_eq!(b.holes[0].drill.diameter, 400_000);
-        assert_eq!(b.holes[2].drill.slot_length, Some(3_000_000));
         assert!(b.graphics.is_empty(), "{:?}", b.graphics);
         // With the Excellon file of the same holes, they count once.
-        let drl = "M48\nMETRIC\nT1C0.4\n%\nT1\nX1.0Y1.0\nX2.0Y1.0\nM30\n";
-        let b = set(&[("b-PTH-drl.gbr", pth), ("b-PTH.drl", drl)])
+        let drl = "M48\nMETRIC\nT1C0.6\n%\nT1\nX12.0Y4.0\nX12.0Y7.0\nM30\n";
+        let b = set(&[("panel-PTH-drl.gbr", pth), ("panel-PTH.drl", drl)])
             .board
             .unwrap();
-        assert_eq!(b.holes.len(), 3);
+        assert_eq!(b.holes.len(), 4);
         // A drill map stays artwork.
-        let map = pth.replace("Plated,1,2,PTH,Drill", "Drillmap");
+        let map = pth.replace("Plated,1,2,PTH", "Drillmap");
         let b = set(&[("b-drl_map.gbr", &map)]).board.unwrap();
         assert!(b.holes.is_empty(), "{:?}", b.holes);
-        assert_eq!(b.graphics.len(), 3);
+        assert_eq!(b.graphics.len(), 4);
+    }
+
+    /// GT-DRILL-7.2: a file of plated and unplated holes gives holes too. Its name or a matching
+    /// Excellon file may say which they are.
+    #[test]
+    fn gerber_drill_files_of_mixed_plating_become_holes() {
+        let mixed = "%TF.FileFunction,MixedPlating,1,2*%%FSLAX35Y35*%%MOMM*%%ADD10C,0.6*%\
+            D10*X100000Y200000D03*X300000Y200000D03*M02*";
+        let d = set(&[("holes.gbr", mixed)]);
+        assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+        let b = d.board.unwrap();
+        assert_eq!(b.layers[0].layer, Layer::Drill);
+        assert!(b.graphics.is_empty(), "{:?}", b.graphics);
+        assert_eq!(b.holes.len(), 2);
+        assert!(b.holes.iter().all(|h| h.drill.plated));
+        let b = set(&[("holes-NPTH.gbr", mixed)]).board.unwrap();
+        assert!(b.holes.iter().all(|h| !h.drill.plated));
+        // The Excellon file knows one of the two.
+        let drill = "METRIC,TZ\n;TYPE=NON_PLATED\nT1C0.6\nX3000Y2000\nM30\n";
+        let b = set(&[("holes.gbr", mixed), ("holes.drl", drill)])
+            .board
+            .unwrap();
+        let plated: Vec<_> = b
+            .holes
+            .iter()
+            .map(|h| (h.position.x, h.drill.plated))
+            .collect();
+        assert_eq!(plated.len(), 2, "{plated:?}");
+        assert!(plated.contains(&(1_000_000, true)), "{plated:?}");
+        assert!(plated.contains(&(3_000_000, false)), "{plated:?}");
+    }
+
+    /// GT-LAYER-1.5: the note says what the reader takes, and where a job file belongs.
+    #[test]
+    fn files_left_out_of_a_set_are_explained() {
+        let d = set(&[("notes.txt", "hello"), ("amp.gbrjob", "{}")]);
+        assert_eq!(codes(&d), ["gerber.layers.unknown-file"; 2]);
+        let text = |k: usize| d.diagnostics[k].message.as_str();
+        assert!(text(0).contains("netlist"), "{}", text(0));
+        assert!(text(1).contains("job file"), "{}", text(1));
     }
 
     #[test]

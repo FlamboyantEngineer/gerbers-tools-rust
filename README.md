@@ -86,7 +86,7 @@ let bytes = std::fs::read("board.tgz").unwrap();
 let design = odb::read_archive("board.tgz", &bytes, &odb::Options::default())?;
 let board = design.board.unwrap();
 println!("{} parts, {} nets", board.components.len(), board.nets.len());
-# Ok::<(), String>(())
+# Ok::<(), gerber_tools::Error>(())
 ```
 
 Find the boards in a folder, with their job files, and read the first.
@@ -103,7 +103,7 @@ let texts: Vec<(&str, String)> = groups[0].documents.iter()
     .collect();
 let files: Vec<_> = texts.iter().map(|(name, text)| SourceFile { name, text }).collect();
 let design = read_group(&files)?;
-# Ok::<(), String>(())
+# Ok::<(), gerber_tools::Error>(())
 ```
 
 To read one format without a board, see the modules `gerber`, `excellon` and `ipc356`.
@@ -120,7 +120,7 @@ To read one format without a board, see the modules `gerber`, `excellon` and `ip
 Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of
 [pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) so Cargo can
 resolve `../pcb-viewer-rust/crates/ecad-model`. Run the following commands from
-`gerbers-tools-rust`. This repository includes its own build script.
+`gerbers-tools-rust`. The build script is a launcher for the one in `pcb-viewer-rust`.
 
 ### PowerShell
 
@@ -129,7 +129,6 @@ python scripts/clean-build.py --preview build --locked
 python scripts/clean-build.py build --locked
 python scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
 python scripts/clean-build.py test --locked --test input_integrity
-python scripts/test_clean_build.py
 ```
 
 ### Linux and WSL
@@ -139,7 +138,6 @@ python3 scripts/clean-build.py --preview build --locked
 python3 scripts/clean-build.py build --locked
 python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
 python3 scripts/clean-build.py test --locked --test input_integrity
-python3 scripts/test_clean_build.py
 ```
 
 Every top-level compilation starts with a clean local `target`. The script takes
@@ -173,8 +171,9 @@ Licensed under either of
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. This is a clean-room implementation written from file format documentation
-and observed file contents; it contains no code from GPL-licensed ECAD libraries.
+at your option. It is written from the Gerber, Excellon, IPC-D-356
+and ODB++ specifications and from files other tools write. gerbview was used as a behaviour
+reference; no code from it is included.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
 in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,

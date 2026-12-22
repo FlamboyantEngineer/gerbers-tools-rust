@@ -47,9 +47,6 @@ jobs:
       - name: Format
         working-directory: gerbers-tools-rust
         run: cargo fmt --check
-      - name: Check cleanup behavior on disposable workspaces
-        working-directory: gerbers-tools-rust
-        run: python3 scripts/test_clean_build.py
       - name: Lint, test, document and check the reader for the web in one clean build
         working-directory: gerbers-tools-rust
         env:

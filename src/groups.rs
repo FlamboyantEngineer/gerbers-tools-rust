@@ -1,7 +1,7 @@
 //! Group fabrication files by manifest and board name, without opening artwork.
 
 use crate::{
-    SourceFile,
+    Error, SourceFile,
     layers::{
         altium_layer, is_drill_extension, is_gerber_extension, is_job_extension,
         is_netlist_extension,
@@ -160,6 +160,7 @@ fn board_name_of_layer(path: &str) -> &str {
             | "npth"
             | "drill"
             | "outline"
+            | "profile"
             | "top"
             | "bottom"
             | "roundholes"
@@ -177,8 +178,8 @@ fn board_name_of_layer(path: &str) -> &str {
     match (prev.as_str(), last.as_str()) {
         (
             _,
-            "cu" | "mask" | "paste" | "silks" | "silkscreen" | "fab" | "crtyd" | "courtyard"
-            | "adhes" | "adhesive",
+            "cu" | "mask" | "paste" | "silk" | "silks" | "silkscreen" | "fab" | "crtyd"
+            | "courtyard" | "adhes" | "adhesive",
         ) if layer => base,
         ("edge", "cuts")
         | ("user", "drawings" | "comments" | "eco1" | "eco2")
@@ -289,13 +290,17 @@ struct Manifest<'a> {
     specs: crate::JobSpecs,
 }
 
-fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manifest<'a>, String> {
+fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manifest<'a>, Error> {
     let value: Value = serde_json::from_slice(crate::warning::strip_bom(bytes))
-        .map_err(|_| format!("{job} must contain valid JSON"))?;
+        .map_err(|_| Error::Manifest(format!("{job} must contain valid JSON")))?;
     let entries = value
         .get("FilesAttributes")
         .and_then(Value::as_array)
-        .ok_or_else(|| format!("{job} must list its fabrication layers in FilesAttributes"))?;
+        .ok_or_else(|| {
+            Error::Manifest(format!(
+                "{job} must list its fabrication layers in FilesAttributes"
+            ))
+        })?;
     let mut paths = Vec::new();
     let mut functions = BTreeMap::new();
     for item in entries {
@@ -327,7 +332,9 @@ fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manife
         }
     }
     if paths.is_empty() {
-        return Err(format!("{job} has no available fabrication layers"));
+        return Err(Error::Manifest(format!(
+            "{job} has no available fabrication layers"
+        )));
     }
     let general = value.get("GeneralSpecs");
     let specs = crate::JobSpecs {
@@ -555,14 +562,14 @@ pub fn group_files(
 ///     SourceFile { name: "top.gbr", text: "%FSLAX46Y46*%%MOMM*%M02*" },
 /// ])?;
 /// assert_eq!(design.board.unwrap().thickness, 800_000);
-/// # Ok::<(), String>(())
+/// # Ok::<(), gerber_tools::Error>(())
 /// ```
 ///
 /// # Errors
 ///
 /// Returns an error for no files, a second job, malformed JSON, or a job none of whose layers
 /// is among the files.
-pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, String> {
+pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, Error> {
     read_group_into(files, None)
 }
 
@@ -575,7 +582,7 @@ pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, String> {
 /// Returns the same group and manifest errors as [`read_group`].
 pub fn read_group_with_test_points(
     files: &[SourceFile<'_>],
-) -> Result<(Design, Vec<crate::ipc356::TestPoint>), String> {
+) -> Result<(Design, Vec<crate::ipc356::TestPoint>), Error> {
     let mut points = Vec::new();
     let design = read_group_into(files, Some(&mut points))?;
     Ok((design, points))
@@ -584,12 +591,12 @@ pub fn read_group_with_test_points(
 fn read_group_into(
     files: &[SourceFile<'_>],
     points: Option<&mut Vec<crate::ipc356::TestPoint>>,
-) -> Result<Design, String> {
+) -> Result<Design, Error> {
     let Some(first) = files.first() else {
-        return Err("No fabrication files available".to_owned());
+        return Err(Error::NoFiles);
     };
     if files[1..].iter().any(|f| is_job(f.name)) {
-        return Err("Expected a single Gerber job as the first document".to_owned());
+        return Err(Error::MisplacedJob);
     }
     let name = file_name(first.name);
     if !is_job(first.name) {

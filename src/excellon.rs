@@ -883,20 +883,31 @@ mod review_tests {
         d.warnings.iter().map(|w| w.code).collect()
     }
 
-    /// KiCad's `qa/data/gerbview/excellon/repeat_holes.drl` (GB1).
+    /// GB1: repeats along X, Y and both, one after another, and after a tool change.
     #[test]
     fn repeat_codes_add_holes() {
         let d = read(
-            "M48\nMETRIC,TZ\nT01C0.500\nT02C0.800\n%\nG90\nT01\nX5000Y5000\nR07X5000\n\
-             X5000Y10000\nR07X5000\nX5000Y15000\nR07X5000\nX5000Y20000\nR07X5000\n\
-             X5000Y25000\nR07X5000\nT02\nX50000Y5000\nR03Y5000\nM30\n",
+            "M48\nMETRIC,TZ\nT1C0.4\nT2C1.2\n%\nT1\nX2000Y3000\nR4X1500\nR2Y-1000\nT2\n\
+             X-4000Y0\nR03X250Y500\nM30\n",
         );
-        assert_eq!(d.holes.len(), 44);
-        for (k, h) in d.holes[..8].iter().enumerate() {
-            assert_eq!(h.start, Point::new(5_000_000 * (k as i64 + 1), 5_000_000));
-        }
-        assert_eq!(d.holes[43].start, Point::new(50_000_000, 20_000_000));
-        assert_eq!(d.holes[43].diameter, 800_000);
+        let holes: Vec<_> = d.holes.iter().map(|h| (h.start, h.diameter)).collect();
+        let p = Point::from_mm;
+        assert_eq!(
+            holes,
+            [
+                (p(2., 3.), 400_000),
+                (p(3.5, 3.), 400_000),
+                (p(5., 3.), 400_000),
+                (p(6.5, 3.), 400_000),
+                (p(8., 3.), 400_000),
+                (p(8., 2.), 400_000),
+                (p(8., 1.), 400_000),
+                (p(-4., 0.), 1_200_000),
+                (p(-3.75, 0.5), 1_200_000),
+                (p(-3.5, 1.), 1_200_000),
+                (p(-3.25, 1.5), 1_200_000),
+            ]
+        );
         // Absurd repeat counts are capped.
         let d = read(
             "M48\nMETRIC,TZ\nT01C0.5\n%\nT01\nX0Y0\nR4000000000X1\nG03I1000000\nJ1000000\nM30\n",

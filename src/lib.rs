@@ -1370,27 +1370,38 @@ mod set_tests {
 
     #[test]
     fn gerber_drill_files_become_holes() {
-        // KiCad's qa/data/cli/basic_test/basic_test-PTH-drl.gbr, shortened.
-        let pth = "%TF.FileFunction,Plated,1,2,PTH,Drill*%\n%FSLAX46Y46*%\n%MOMM*%\n\
-            %ADD10C,0.400000*%\n%ADD11C,1.000000*%\nD10*\nX1000000Y1000000D03*\nX2000000Y1000000D03*\n\
-            D11*\nX5000000Y5000000D02*\nX7000000Y5000000D01*\nM02*\n";
-        let b = set(&[("basic_test-PTH-drl.gbr", pth)]).board.unwrap();
-        assert_eq!(b.holes.len(), 3);
+        let pth = "%TF.FileFunction,Plated,1,2,PTH*%%FSLAX35Y35*%%MOMM*%%ADD20C,0.9*%\
+            %ADD21C,0.6*%D20*X250000Y-150000D03*D21*X1200000Y400000D03*Y700000D03*\
+            D20*X0Y0D02*Y200000D01*M02*";
+        let b = set(&[("panel-PTH-drl.gbr", pth)]).board.unwrap();
+        let holes: Vec<_> = b
+            .holes
+            .iter()
+            .map(|h| (h.position, h.drill.diameter, h.drill.slot_length))
+            .collect();
+        let p = Point::from_mm;
+        assert_eq!(
+            holes,
+            [
+                (p(2.5, -1.5), 900_000, None),
+                (p(12.0, 4.0), 600_000, None),
+                (p(12.0, 7.0), 600_000, None),
+                (p(0.0, 1.0), 900_000, Some(2_900_000)),
+            ]
+        );
         assert!(b.holes.iter().all(|h| h.drill.plated));
-        assert_eq!(b.holes[0].drill.diameter, 400_000);
-        assert_eq!(b.holes[2].drill.slot_length, Some(3_000_000));
         assert!(b.graphics.is_empty(), "{:?}", b.graphics);
         // With the Excellon file of the same holes, they count once.
-        let drl = "M48\nMETRIC\nT1C0.4\n%\nT1\nX1.0Y1.0\nX2.0Y1.0\nM30\n";
-        let b = set(&[("b-PTH-drl.gbr", pth), ("b-PTH.drl", drl)])
+        let drl = "M48\nMETRIC\nT1C0.6\n%\nT1\nX12.0Y4.0\nX12.0Y7.0\nM30\n";
+        let b = set(&[("panel-PTH-drl.gbr", pth), ("panel-PTH.drl", drl)])
             .board
             .unwrap();
-        assert_eq!(b.holes.len(), 3);
+        assert_eq!(b.holes.len(), 4);
         // A drill map stays artwork.
-        let map = pth.replace("Plated,1,2,PTH,Drill", "Drillmap");
+        let map = pth.replace("Plated,1,2,PTH", "Drillmap");
         let b = set(&[("b-drl_map.gbr", &map)]).board.unwrap();
         assert!(b.holes.is_empty(), "{:?}", b.holes);
-        assert_eq!(b.graphics.len(), 3);
+        assert_eq!(b.graphics.len(), 4);
     }
 
     #[test]

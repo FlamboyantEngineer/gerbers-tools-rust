@@ -2464,10 +2464,10 @@ mod behaviour_tests {
     /// GB18: `%SF%` and `%OF%` move coordinates; other image transforms are reported.
     #[test]
     fn deprecated_image_transforms() {
-        // KiCad's qa/data/gerbview/fractional_scale.gbr.
+        // Each scale replaces the last one, per axis, with a fraction on either.
         let img = read(
-            "%FSLAX24Y24*%\n%MOMM*%\n%ADD10C,0.1*%\nD10*\n%SFA0.5B1.5*%\nX20000Y20000D03*\n\
-             %SFA1.5B0.5*%\nX20000Y20000D03*\nM02*\n",
+            "%FSLAX25Y25*%%MOMM*%%ADD11C,0.3*%D11*%SFA2B0.25*%X300000Y800000D03*\
+             %SFA0.75B3*%X400000Y-100000D03*M02*",
         );
         let centers: Vec<_> = img
             .items
@@ -2480,8 +2480,8 @@ mod behaviour_tests {
         assert_eq!(
             centers,
             [
-                Point::new(1_000_000, 3_000_000),
-                Point::new(3_000_000, 1_000_000)
+                Point::new(6_000_000, 2_000_000),
+                Point::new(3_000_000, -3_000_000)
             ]
         );
         let img = read("%FSLAX24Y24*%%MOMM*%%OFA1B2*%%ADD10C,0.1*%D10*X0Y0D03*M02*");

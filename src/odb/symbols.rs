@@ -1,7 +1,7 @@
 //! ODB++ standard symbols: names such as `r10`, `rect20x10xr2`, `donut_r30x20` or
 //! `thr40x30x45x4x5`, turned into geometry and, where the model has one, a pad shape.
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, SQRT_2};
 
 use ecad_model::board::PadShape;
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Size};
@@ -59,8 +59,10 @@ pub enum Std {
     Ellipse(Coord, Coord),
     /// Round thermals `thr`/`ths`: outer and inner diameter, angle, spokes, gap.
     ThermalRound(Coord, Coord, f64, u32, Coord),
-    /// Square thermals `s_ths`/`s_tho`/`sr_ths`: outer and inner size, angle, spokes, gap.
+    /// Square thermals `s_ths`/`s_tho`: outer and inner size, angle, spokes, gap.
     ThermalSquare(Coord, Coord, f64, u32, Coord),
+    /// `sr_ths`: a square thermal with a round inside.
+    ThermalSquareRound(Coord, Coord, f64, u32, Coord),
     /// Rectangular thermals `rc_ths`/`rc_tho`: width, height, angle, spokes, gap, ring width.
     ThermalRect(Coord, Coord, f64, u32, Coord, Coord),
     /// `moire<ring w>x<ring gap>x<rings>x<line w>x<line len>x<angle>`.
@@ -197,9 +199,10 @@ impl Std {
                 "rc_ths" | "rc_tho" => {
                     Std::ThermalRect(s(v[0]), s(v[1]), v[2], spokes(v[3]), s(v[4]), s(v[5]))
                 }
-                "s_ths" | "s_tho" | "sr_ths" => {
+                "s_ths" | "s_tho" => {
                     Std::ThermalSquare(s(v[0]), s(v[1]), v[2], spokes(v[3]), s(v[4]))
                 }
+                "sr_ths" => Std::ThermalSquareRound(s(v[0]), s(v[1]), v[2], spokes(v[3]), s(v[4])),
                 "thr" | "ths" => Std::ThermalRound(s(v[0]), s(v[1]), v[2], spokes(v[3]), s(v[4])),
                 "hex_l" => Std::Hexagon(s(v[0]), s(v[1]), s(v[2]), true),
                 "hex_s" => Std::Hexagon(s(v[0]), s(v[1]), s(v[2]), false),
@@ -283,6 +286,36 @@ impl Std {
         let rect = |w: Coord, h: Coord| {
             Contour::rect(Point::new(-w / 2, -h / 2), Point::new(w / 2, h / 2))
         };
+        // A hole without a size leaves the outline solid. A hole that covers the outline
+        // leaves nothing.
+        let round = |od: Coord, id: Coord| {
+            let outer = Contour::circle(Point::ZERO, od / 2);
+            if id <= 0 {
+                vec![outline(outer)]
+            } else if id >= od {
+                Vec::new()
+            } else {
+                vec![ring(outer, Contour::circle(Point::ZERO, id / 2))]
+            }
+        };
+        let square_round = |od: Coord, id: Coord| {
+            if id <= 0 {
+                vec![outline(rect(od, od))]
+            } else if id as f64 >= od as f64 * SQRT_2 {
+                Vec::new()
+            } else {
+                vec![ring(rect(od, od), Contour::circle(Point::ZERO, id / 2))]
+            }
+        };
+        let square = |w: Coord, h: Coord, (iw, ih): (Coord, Coord)| {
+            if iw <= 0 || ih <= 0 {
+                vec![outline(rect(w, h))]
+            } else if iw >= w && ih >= h {
+                Vec::new()
+            } else {
+                vec![ring(rect(w, h), rect(iw, ih))]
+            }
+        };
         match self {
             Std::Null => Vec::new(),
             Std::Round(d) | Std::Hole(d, _) => vec![(
@@ -304,26 +337,21 @@ impl Std {
             Std::Octagon(w, h, r) => {
                 vec![outline(rect_contour(w, h, Corners::Chamfer(r, [true; 4])))]
             }
-            Std::DonutRound(od, id) => {
-                if id <= 0 {
-                    Std::Round(od).pieces()
+            Std::DonutRound(od, id) if id <= 0 => Std::Round(od).pieces(),
+            Std::DonutRound(od, id) => round(od, id),
+            Std::DonutSquare(od, id) => square(od, od, (id, id)),
+            Std::DonutSquareRound(od, id) => square_round(od, id),
+            Std::DonutRect(w, h, lw) => square(w, h, (w - 2 * lw, h - 2 * lw)),
+            Std::DonutOval(w, h, lw) => {
+                let (iw, ih) = (w - 2 * lw, h - 2 * lw);
+                if iw <= 0 || ih <= 0 {
+                    vec![outline(obround(w, h))]
+                } else if lw <= 0 {
+                    Vec::new()
                 } else {
-                    vec![ring(
-                        Contour::circle(Point::ZERO, od / 2),
-                        Contour::circle(Point::ZERO, id / 2),
-                    )]
+                    vec![ring(obround(w, h), obround(iw, ih))]
                 }
             }
-            Std::DonutSquare(od, id) => vec![ring(rect(od, od), rect(id, id))],
-            Std::DonutSquareRound(od, id) => {
-                if id <= 0 {
-                    Std::Square(od).pieces()
-                } else {
-                    vec![ring(rect(od, od), Contour::circle(Point::ZERO, id / 2))]
-                }
-            }
-            Std::DonutRect(w, h, lw) => vec![ring(rect(w, h), rect(w - 2 * lw, h - 2 * lw))],
-            Std::DonutOval(w, h, lw) => vec![ring(obround(w, h), obround(w - 2 * lw, h - 2 * lw))],
             Std::Hexagon(w, h, r, horizontal) => {
                 let (w, h) = if horizontal { (w, h) } else { (h, w) };
                 let pts = [
@@ -408,21 +436,15 @@ impl Std {
                     .collect();
                 vec![outline(Contour::from_points(&pts))]
             }
-            Std::ThermalRound(od, id, angle, n, gap) => thermal(
-                ring(
-                    Contour::circle(Point::ZERO, od / 2),
-                    Contour::circle(Point::ZERO, id / 2),
-                ),
-                od,
-                angle,
-                n,
-                gap,
-            ),
+            Std::ThermalRound(od, id, angle, n, gap) => thermal(round(od, id), od, angle, n, gap),
             Std::ThermalSquare(os, is, angle, n, gap) => {
-                thermal(ring(rect(os, os), rect(is, is)), os, angle, n, gap)
+                thermal(square(os, os, (is, is)), os, angle, n, gap)
+            }
+            Std::ThermalSquareRound(os, id, angle, n, gap) => {
+                thermal(square_round(os, id), os, angle, n, gap)
             }
             Std::ThermalRect(w, h, angle, n, gap, air) => thermal(
-                ring(rect(w, h), rect(w - 2 * air, h - 2 * air)),
+                square(w, h, (w - 2 * air, h - 2 * air)),
                 w.max(h),
                 angle,
                 n,
@@ -468,8 +490,7 @@ impl Std {
 
 /// A ring with `n` straight gaps of width `gap`, the first at `angle` degrees
 /// (counter-clockwise from +X, as ODB++ measures spoke angles).
-fn thermal(ring: Exposed, size: Coord, angle: f64, n: u32, gap: Coord) -> Vec<Exposed> {
-    let mut pieces = vec![ring];
+fn thermal(mut pieces: Vec<Exposed>, size: Coord, angle: f64, n: u32, gap: Coord) -> Vec<Exposed> {
     if n > 0 && gap > 0 {
         let len = size;
         for k in 0..n {
@@ -638,6 +659,57 @@ mod tests {
         assert!((square - 2.5e11).abs() < 1.0, "{square}");
         let circle = PI * 2.5e5 * 2.5e5;
         assert!((round - circle).abs() < circle * 0.01, "{round}");
+    }
+
+    /// The area the pieces of a symbol cover, in square micrometres.
+    fn area(name: &str) -> f64 {
+        let pieces = Std::parse(name, Units::Mm).unwrap().pieces();
+        let one = |c: &Contour| signed_area(&c.flatten(10.0)).abs();
+        pieces
+            .iter()
+            .map(|(p, _)| match p {
+                Piece::Circle { radius, .. } => PI * (*radius as f64).powi(2),
+                Piece::Outline { outline, holes } => {
+                    one(outline) - holes.iter().map(one).sum::<f64>()
+                }
+            })
+            .sum::<f64>()
+            / 1e6
+    }
+
+    /// GO8-18 (b): no hole of negative size, and none larger than the outline.
+    #[test]
+    fn rings_without_room_for_a_hole_are_solid() {
+        let near = |name: &str, want: f64| {
+            let got = area(name);
+            assert!((got - want).abs() <= want * 0.001, "{name}: {got} {want}");
+        };
+        near("donut_rc1000x200x150", 200_000.0);
+        near("rc_ths1000x200x0x0x0x150", 200_000.0);
+        near("donut_rc1000x500x100", 500_000.0 - 800.0 * 300.0);
+        near("donut_o1000x200x150", 800.0 * 200.0 + PI * 1e4);
+        for empty in [
+            "donut_r500x1000",
+            "donut_s500x1000",
+            "donut_sr500x1000",
+            "donut_r500x500",
+            "thr500x1000x0x4x50",
+            "s_ths500x1000x0x4x50",
+            "sr_ths500x1000x0x4x50",
+        ] {
+            let pieces = Std::parse(empty, Units::Mm).unwrap().pieces();
+            assert!(pieces.is_empty(), "{empty}: {pieces:?}");
+        }
+    }
+
+    /// GO8-18 (c): the square-round thermal has a round inside, as `donut_sr` has.
+    #[test]
+    fn a_square_round_thermal_is_round_inside() {
+        let ring = area("sr_ths1000x600x0x0x0");
+        let want = 1e6 - PI * 9e4;
+        assert!((ring - want).abs() < 1_000.0, "{ring} {want}");
+        let square = area("s_ths1000x600x0x0x0");
+        assert!((square - 640_000.0).abs() < 1.0, "{square}");
     }
 
     #[test]

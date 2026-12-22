@@ -66,7 +66,8 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   `oval` `di` `oct` `donut_r` `donut_s` `donut_sr` `donut_rc` `donut_o` `hex_l` `hex_s` `bfr` `bfs` `tri`
   `oval_h` `el` `thr` `ths` `s_ths` `s_tho` `sr_ths` `rc_ths` `rc_tho` `moire` `hole` `null`.
 - **6.3** Rounded and square thermal forms are drawn alike: `thr` as `ths`, `s_tho` as `s_ths`, `rc_tho` as
-  `rc_ths`, all with straight gaps.
+  `rc_ths`, all with straight gaps. `sr_ths` is a square with a round inside, like `donut_sr`. A ring whose hole
+  has no size is solid; one whose hole covers the outline draws nothing.
 - **6.4** Any other symbol is not drawn; `odb.symbols.unknown` counts the features and gives five names.
 - **6.5** Symbols nest up to 8 deep. A deeper one, or one that holds itself, is not drawn, with
   `odb.symbols.recursive`.

@@ -22,7 +22,8 @@ wants to look into a packed Gerber set.
 - **2.2** ZIP: stored and deflated entries, by the central directory; size and CRC-32 must match. ZIP64,
   encryption and other methods are not supported.
 - **2.3** tar: regular files, with GNU long names, pax `path` records, `ustar` prefixes and base-256 sizes. Links
-  and devices are skipped. A GNU header (`ustar  `) has no prefix: it can hold access times there. Header checksums are only used to recognise an old tar.
+  and devices are skipped. A GNU header (`ustar  `) has no prefix: it can hold access times there.
+  Header checksums are only used to recognise an old tar.
 - **2.4** `compress`: 9 to 16 bits, with and without block mode.
 
 ## GT-ARCHIVE-3 Limits and errors

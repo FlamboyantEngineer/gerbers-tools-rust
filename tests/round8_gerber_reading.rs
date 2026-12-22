@@ -1,4 +1,4 @@
-//! Gerber files whose meaning was read wrongly or whose defects were not named (review round 8).
+//! Gerber files whose meaning was read wrongly or whose defects were not named.
 use ecad_model::Severity;
 use ecad_model::geometry::{Point, Shape};
 use gerber_tools::gerber::{Image, read};

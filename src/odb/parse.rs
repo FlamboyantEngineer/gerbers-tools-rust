@@ -1272,7 +1272,7 @@ pub fn components(text: &str, default_units: Units, quota: &Quota) -> (Vec<Comp>
                         part: String::new(),
                         properties: Vec::new(),
                         attributes: Vec::new(),
-                        id: attrs.id.clone(),
+                        id: attrs.id,
                         pins: Vec::new(),
                         unreadable: true,
                     });

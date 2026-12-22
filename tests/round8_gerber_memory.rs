@@ -1,4 +1,4 @@
-//! Small files that asked for gigabytes stay inside a bound (review round 8: GB8-1 to GB8-4,
+//! Small files that asked for gigabytes stay inside a bound (GB8-1 to GB8-4,
 //! FZ8-7). One test, alone in its process, since it measures the memory of the process.
 #![cfg(target_os = "linux")]
 

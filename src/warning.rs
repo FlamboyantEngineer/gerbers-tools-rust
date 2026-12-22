@@ -1,4 +1,8 @@
 //! Problems found while reading one file, merged by kind.
+//!
+//! The readers of single files return [`Warning`]s. [`crate::read_set`] turns each into one
+//! diagnostic of the design, with the file name in front of [`Warning::text`]. All codes are in
+//! the [specification](https://github.com/FlamboyantEngineer/gerbers-tools-rust/blob/main/specs/DIAGNOSTICS.md).
 
 use std::collections::HashMap;
 

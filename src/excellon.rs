@@ -1,4 +1,22 @@
 //! Excellon drill files: tools, holes, slots, repeats and routed paths.
+//!
+//! [`read`] gives a [`DrillFile`]; [`read_named`] also uses the file name and the function a job
+//! file gives it for the plating and the layer pair. A file that does not declare the number
+//! format of its integer coordinates is read with the default of the program that wrote it, with
+//! a note. Only a set ([`crate::read_set`]) can check that guess, against the artwork.
+//!
+//! ```
+//! use gerber_tools::excellon;
+//!
+//! let file = excellon::read_named(
+//!     "board-NPTH.drl",
+//!     b"M48\nMETRIC,TZ\nT1C1.0\n%\nT1\nX2.0Y3.0\nX5.0Y3.0G85X7.0\nM30\n",
+//!     None,
+//! );
+//! let slot = &file.holes[1];
+//! assert_eq!((slot.start.x, slot.end.x, slot.diameter), (5_000_000, 7_000_000, 1_000_000));
+//! assert_eq!(slot.plated, Some(false));
+//! ```
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -41,7 +59,8 @@ pub struct DrillFile {
     pub warnings: Vec<Warning>,
 }
 
-/// Parses an Excellon drill file.
+/// Parses an Excellon drill file. Never fails: what cannot be read is left out and named in
+/// [`DrillFile::warnings`].
 pub fn read(text: &str) -> DrillFile {
     read_named("", text.as_bytes(), None)
 }

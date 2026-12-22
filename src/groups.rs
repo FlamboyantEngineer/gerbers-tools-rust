@@ -12,7 +12,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-/// One board's ordered fabrication sources, relative to the workspace root.
+/// One board's ordered fabrication sources, relative to the workspace root. [`group_files`]
+/// makes them; load [`GerberGroup::documents`] in order and give them to [`read_group`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GerberGroup {
     /// Manifest or first loose layer.
@@ -405,8 +406,19 @@ fn matching_netlists<'a>(
 }
 
 /// Discovers jobs and loose sets from workspace-relative, slash-separated paths.
-/// Only job manifests are fetched. Broken jobs are kept individually, so
+/// Only job manifests are fetched, with `read_job`. Broken jobs are kept individually, so
 /// [`read_group`] reports their errors when opened. Jobs can share artwork.
+///
+/// ```
+/// use gerber_tools::group_files;
+///
+/// let paths = ["out/amp-F_Cu.gbr", "out/amp-PTH.drl", "out/psu-F_Cu.gbr", "out/psu-B_Cu.gbr"]
+///     .map(String::from);
+/// let groups = group_files(&paths, |_job| None);
+/// assert_eq!(groups[0].name, "amp");
+/// assert_eq!(groups[0].documents, ["out/amp-F_Cu.gbr", "out/amp-PTH.drl"]);
+/// assert_eq!(groups[1].name, "psu");
+/// ```
 pub fn group_files(
     paths: &[String],
     mut read_job: impl FnMut(&str) -> Option<Arc<Vec<u8>>>,
@@ -531,11 +543,25 @@ pub fn group_files(
 }
 
 /// Reads one [`GerberGroup`] from its ordered workspace-relative documents.
-/// X2 attributes take precedence over manifest file functions.
+/// A job file must come first. X2 attributes take precedence over manifest file functions.
+///
+/// ```
+/// use gerber_tools::{SourceFile, read_group};
+///
+/// let job = r#"{"GeneralSpecs": {"BoardThickness": 0.8}, "FilesAttributes": [
+///     {"Path": "top.gbr", "FileFunction": "Copper,L1,Top"}]}"#;
+/// let design = read_group(&[
+///     SourceFile { name: "amp.gbrjob", text: job },
+///     SourceFile { name: "top.gbr", text: "%FSLAX46Y46*%%MOMM*%M02*" },
+/// ])?;
+/// assert_eq!(design.board.unwrap().thickness, 800_000);
+/// # Ok::<(), String>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns an error for missing layers, malformed JSON or multiple jobs.
+/// Returns an error for no files, a second job, malformed JSON, or a job none of whose layers
+/// is among the files.
 pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, String> {
     read_group_into(files, None)
 }

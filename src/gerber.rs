@@ -1,4 +1,25 @@
 //! RS-274X Gerber (with X2 attributes): parsing and plotting into shapes.
+//!
+//! [`read`] draws one file into an [`Image`]: its objects ([`Item`]) in file order, its file
+//! attributes and its polarity. Apertures, macros, blocks, regions, step and repeat and the
+//! aperture transformations are resolved, so an item is a plain shape, stroked or filled. Clear
+//! items stay items: draw them in order to erase what lies below.
+//!
+//! ```
+//! use ecad_model::geometry::Shape;
+//! use gerber_tools::gerber;
+//!
+//! let image = gerber::read(
+//!     "%TF.FileFunction,Copper,L1,Top*%%FSLAX24Y24*%%MOMM*%%ADD10C,0.25*%D10*\
+//!      %TO.N,GND*%X0Y0D02*X100000Y0D01*M02*",
+//! );
+//! let track = &image.items[0];
+//! assert!(matches!(track.shape, Shape::Line { .. }));
+//! assert_eq!((track.width, track.net.as_deref()), (250_000, Some("GND")));
+//! assert_eq!(image.file_attributes["FileFunction"], ["Copper", "L1", "Top"]);
+//! ```
+//!
+//! [`crate::read_set`] turns images into board layers.
 
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -188,7 +209,8 @@ fn shape_cost(shape: &Shape) -> usize {
     }
 }
 
-/// Parses and plots a Gerber file.
+/// Parses and plots a Gerber file. Never fails: what cannot be read is left out and named in
+/// [`Image::warnings`]. Text that is no Gerber file gives an image without items.
 pub fn read(text: &str) -> Image {
     read_bytes(text.as_bytes())
 }

@@ -219,3 +219,60 @@ fn obround_flashes_of_a_gerber_drill_file_are_slots() {
     assert!(d.diagnostics[0].message.contains("2 drawing(s)"));
     assert_eq!(d.board.unwrap().graphics.len(), 2);
 }
+
+fn profile(body: &str) -> Design {
+    let text =
+        format!("%TF.FileFunction,Profile,NP*%%FSLAX24Y24*%%MOMM*%%ADD10C,0.1*%D10*{body}M02*");
+    set(&[("a.GKO", &text)])
+}
+
+/// GT-LAYER-7.1: two boards of a panel that share an edge are two outlines when each is
+/// drawn whole.
+#[test]
+fn a_panel_without_a_gap_has_two_outlines() {
+    let left = "X0Y0D02*X200000D01*Y300000D01*X0D01*Y0D01*";
+    let twice = format!("{left}X200000Y0D02*X400000D01*Y300000D01*X200000D01*Y0D01*");
+    // With notes far beside it that do not close, neither board covers half the drawing.
+    let notes = format!("{twice}X0Y-20000D02*X400000D01*X0Y-60000D02*Y-10000D01*");
+    for (body, open) in [(twice, false), (notes, true)] {
+        let d = profile(&body);
+        let expected: &[&str] = if open {
+            &["gerber.layers.open-outline"]
+        } else {
+            &[]
+        };
+        assert_eq!(codes(&d), expected, "{body} {:?}", d.diagnostics);
+        let b = d.board.unwrap();
+        assert!(b.cutouts.is_empty(), "{:?}", b.cutouts);
+        let mut boxes: Vec<_> = b
+            .outlines
+            .iter()
+            .map(ecad_model::geometry::Contour::bbox)
+            .collect();
+        boxes.sort_by_key(|b| b.min.x);
+        let sides: Vec<_> = boxes.iter().map(|b| (b.min.x, b.width())).collect();
+        assert_eq!(sides, [(0, 20_000_000), (20_000_000, 20_000_000)]);
+    }
+}
+
+/// GT-LAYER-7.1, 7.3
+#[test]
+fn drawings_without_an_area_are_no_outline() {
+    let d = profile("X0Y0D02*X500000D01*");
+    assert_eq!(codes(&d), ["gerber.layers.open-outline"]);
+    let outlines = d.board.unwrap().outlines;
+    assert!(outlines.is_empty(), "{outlines:?}");
+    // Mechanical layer 1 can serve then.
+    let line = "%FSLAX24Y24*%%MOMM*%%ADD10C,0.1*%D10*X0Y0D02*X500000D01*M02*";
+    let rect =
+        "%FSLAX24Y24*%%MOMM*%%ADD10C,0.1*%D10*X0Y0D02*X200000D01*Y300000D01*X0D01*Y0D01*M02*";
+    let d = set(&[("a.GKO", line), ("a.GM1", rect)]);
+    assert_eq!(d.board.unwrap().outlines.len(), 1);
+    // A region without an area beside a good outline is counted (it is drawn all the same).
+    let d = profile(
+        "X0Y0D02*X200000D01*Y300000D01*X0D01*Y0D01*\
+         G36*X300000Y0D02*X350000D01*X400000D01*X300000D01*G37*",
+    );
+    assert_eq!(codes(&d), ["gerber.layers.flat-outline"]);
+    assert_eq!(d.board.unwrap().outlines.len(), 1);
+}

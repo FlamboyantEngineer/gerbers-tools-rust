@@ -111,9 +111,10 @@ Folders and case do not matter. The first rule that fits decides.
 
 - **7.1** The dark strokes, regions and drawn centre lines of the outline layer are joined at end points
   up to 10 µm apart into closed contours; nested ones are cut-outs. Flashes take no part. The drawings
-  also stay graphics of the layer.
+  also stay graphics of the layer. Boards of a panel that touch are outlines of their own when each is drawn
+  whole. Closed drawings without an area are left out, with `gerber.layers.flat-outline`.
 - **7.2** When the outline layer has nothing to join, mechanical layer 1 is used if it closes, with the note
   `gerber.layers.outline-from-mechanical`; then a netlist's `BOARD_EDGE` (GT-NET-7).
 - **7.3** Strokes that do not close give `gerber.layers.open-outline`. If a closed contour covers the whole
-  drawing or at least half its box, the closed contours are the outline. If not, the box of the drawing
-  is the outline and the closed contours are cut-outs.
+  drawing, or they cover at least half its box together, the closed contours are the outline. If not, the box of the drawing
+  is the outline and the closed contours are cut-outs. A box without an area is no outline: 7.2 goes on.

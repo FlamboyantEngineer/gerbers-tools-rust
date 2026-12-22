@@ -1075,7 +1075,7 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
 /// zero-length draws do not. When the profile does not close, closed contours that cover most
 /// of the drawing are kept (the open strokes are notes or dimensions beside the board);
 /// otherwise the bounding box becomes the outline and the closed contours become cut-outs.
-/// Either way one warning says so.
+/// Either way one warning says so. Closed drawings without an area are left out and counted.
 fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut Design) {
     let shapes_of = |layer: Layer| -> Vec<Shape> {
         board
@@ -1092,12 +1092,24 @@ fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut 
             .collect()
     };
     let shapes = shapes_of(Layer::BoardOutline);
-    if shapes.is_empty() {
+    let mut all = BBox::EMPTY;
+    for s in &shapes {
+        all.union(&s.bbox());
+    }
+    // A box without an area (a single line) is no board either.
+    let flat = all.is_empty() || all.width() == 0 || all.height() == 0;
+    if flat && !shapes.is_empty() {
+        design.diagnostics.push(Diagnostic::warning(
+            "gerber.layers.open-outline",
+            "board outline does not close: the profile drawings enclose no area",
+        ));
+    }
+    if flat {
         let shapes = shapes_of(Layer::Mechanical(1));
         if shapes.is_empty() {
             return;
         }
-        let o = outline::assemble(&shapes, outline::DEFAULT_TOLERANCE);
+        let (o, _) = outline::assemble_counted(&shapes, outline::DEFAULT_TOLERANCE);
         if !o.outlines.is_empty() {
             let has_profile = board.layers.iter().any(|l| l.layer == Layer::BoardOutline);
             design.diagnostics.push(Diagnostic::info(
@@ -1114,32 +1126,34 @@ fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut 
         }
         return;
     }
-    let o = outline::assemble(&shapes, outline::DEFAULT_TOLERANCE);
+    let (o, without_area) = outline::assemble_counted(&shapes, outline::DEFAULT_TOLERANCE);
+    if without_area > 0 {
+        design.diagnostics.push(Diagnostic::warning(
+            "gerber.layers.flat-outline",
+            format!("{without_area} closed drawing(s) of the profile enclose no area; left out"),
+        ));
+    }
     if o.open_segments == 0 {
         board.outlines = o.outlines;
         board.cutouts = o.cutouts;
         return;
     }
-    let mut all = BBox::EMPTY;
-    for s in &shapes {
-        all.union(&s.bbox());
-    }
     let area = |b: &BBox| b.width() as f64 * b.height() as f64;
     let covered = o.outlines.iter().any(|c| {
         let b = c.bbox();
         let t = outline::DEFAULT_TOLERANCE;
-        // Covers the whole drawing, or most of it: what is left open lies beside the board.
+        // One covers the whole drawing, or together (a panel) they cover most of it: what is left
+        // open lies beside the board.
         b.min.x - t <= all.min.x
             && b.min.y - t <= all.min.y
             && b.max.x + t >= all.max.x
             && b.max.y + t >= all.max.y
-            || area(&b) >= area(&all) / 2.0
-    });
+    }) || o.outlines.iter().map(|c| area(&c.bbox())).sum::<f64>() >= area(&all) / 2.0;
     let mut message = format!(
         "board outline does not close: {} drawing(s) in {} open chain(s)",
         o.open_segments, o.open_chains
     );
-    if covered || all.is_empty() {
+    if covered {
         board.outlines = o.outlines;
         board.cutouts = o.cutouts;
     } else {

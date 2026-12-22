@@ -66,6 +66,7 @@
 | `gerber.layers.positive-mask` | warning | A mask that shows the material drawn as openings |
 | `gerber.layers.unidentified` | note | Artwork kept on a user layer |
 | `gerber.layers.unknown-file` | note | A file that is none of the formats, or a job file outside a group, left out |
+| `gerber.layers.flat-outline` | warning | Closed drawings of the profile without an area left out |
 
 ## GT-DIAG-5 Netlists
 

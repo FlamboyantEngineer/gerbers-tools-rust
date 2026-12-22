@@ -117,6 +117,8 @@
 | `odb.symbols.too-large` | warning | A symbol, or all placed ones, past a limit |
 | `odb.symbols.unknown` | warning | Symbols that are not known |
 | `odb.vias.shape` | warning | Via lands that are not round drawn as circles |
+| `odb.stackup.copper-weight` | note | A metric copper weight that can be ounces or micrometres |
+| `odb.stackup.partial` | note | Copper layers that touch: the stack-up is left out |
 
 ## GT-LIMIT-1 Limits
 

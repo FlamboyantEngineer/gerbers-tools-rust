@@ -34,6 +34,13 @@ const MAX_PLACED_SEGMENTS: usize = 5_000_000;
 const FONT_LINE: Coord = 304_800;
 /// Copper thickness for one ounce per square foot.
 const COPPER_OZ: f64 = 34_798.0;
+/// A `.copper_weight` of a metric file is a thickness in micrometres. Some writers keep ounces
+/// there. The copper of a board is thicker than this many micrometres, so a smaller value is in
+/// ounces.
+const MIN_FOIL_UM: f64 = 5.0;
+/// Up to this many, a metric `.copper_weight` could be ounces (heavy copper) as well as
+/// micrometres (a thin foil), so how it is read is reported.
+const MAX_WEIGHT_OZ: f64 = 10.0;
 
 /// The steps named in the matrix, in column order.
 pub(crate) fn matrix_steps(matrix: &str) -> Vec<String> {
@@ -992,7 +999,7 @@ pub(crate) fn read(
     }
 
     read_profile(job, &sdir, job_units, &mut board, design);
-    stackup(job, &sdir, &mlayers, job_units, &mut board);
+    stackup(job, &sdir, &mlayers, job_units, &mut board, &mut warnings);
 
     if !symbols.unknown.is_empty() {
         let n: usize = symbols.unknown.values().sum();
@@ -1778,9 +1785,33 @@ fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, desi
     }
 }
 
+/// The thickness a `.copper_weight` gives: ounces per square foot, or micrometres in a metric
+/// file (see [`MIN_FOIL_UM`]).
+fn copper_thickness(weight: f64, units: Units, layer: &str, warnings: &mut Warnings) -> Coord {
+    let ounces = units == Units::Inch || weight < MIN_FOIL_UM;
+    if units == Units::Mm && weight <= MAX_WEIGHT_OZ {
+        warnings.info(
+            "odb.stackup.copper-weight",
+            format!(
+                "the metric copper weight {weight} of {layer} can be ounces or micrometres; read \
+                 as {}",
+                if ounces { "ounces" } else { "micrometres" }
+            ),
+        );
+    }
+    crate::warning::to_coord(weight * if ounces { COPPER_OZ } else { 1_000.0 })
+}
+
 /// The stack-up from the layer attributes: dielectric thickness (`.layer_dielectric`),
-/// copper weight (`.copper_weight`, ounces), permittivity and loss tangent.
-fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &mut Board) {
+/// copper weight (`.copper_weight`), permittivity and loss tangent.
+fn stackup(
+    job: &Job<'_>,
+    sdir: &str,
+    layers: &[MLayer],
+    units: Units,
+    board: &mut Board,
+    warnings: &mut Warnings,
+) {
     let mut entries = Vec::new();
     for l in layers.iter().filter(|l| l.board) {
         let material = match l.class {
@@ -1806,7 +1837,7 @@ fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &m
         };
         let thickness = match material {
             StackMaterial::Copper => value(".copper_weight")
-                .map(|oz| crate::warning::to_coord(oz * COPPER_OZ))
+                .map(|w| copper_thickness(w, au, &l.name, warnings))
                 .filter(|&t| t > 0),
             StackMaterial::Silkscreen => None,
             _ => value(".layer_dielectric").map(|t| au.coord(t)),
@@ -1840,15 +1871,20 @@ fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &m
         .iter()
         .filter(|e| e.material == StackMaterial::Dielectric)
         .peekable();
-    if dielectrics.peek().is_some() && dielectrics.all(|e| e.thickness > 0) {
-        board.thickness = entries
-            .iter()
-            .filter(|e| e.material.structural() || e.material == StackMaterial::SolderMask)
-            .map(|e| e.thickness)
-            .sum();
-        board.stackup = entries;
-        return;
-    }
+    let known = dielectrics.peek().is_some() && dielectrics.all(|e| e.thickness > 0);
+    // Two coppers without a dielectric between them: the matrix may miss the core.
+    let touching = entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.material,
+                StackMaterial::Copper | StackMaterial::Dielectric
+            )
+        })
+        .map(|e| e.material == StackMaterial::Copper)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|w| w[0] && w[1]);
     // Only full-depth tool tables describe the entire board. Ignore
     // backdrills and explicit blind/buried pairs, in either direction.
     let outer = |name: &str| {
@@ -1858,7 +1894,7 @@ fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &m
             .and_then(|l| l.layer)
             .and_then(Layer::side)
     };
-    board.thickness = layers
+    let drilled = layers
         .iter()
         .filter(|l| l.board && l.class == Class::Drill && l.add_type != "BACKDRILL")
         .filter(|l| match (l.start.as_deref(), l.end.as_deref()) {
@@ -1875,6 +1911,25 @@ fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &m
             (t.is_finite() && t > 0.0)
                 .then(|| u.size(t))
                 .filter(|&t| t > 0)
-        })
-        .unwrap_or(ecad_model::layer::DEFAULT_BOARD_THICKNESS);
+        });
+    if known {
+        let sum: Coord = entries
+            .iter()
+            .filter(|e| e.material.structural() || e.material == StackMaterial::SolderMask)
+            .map(|e| e.thickness)
+            .sum();
+        // Coppers that touch are fine when the tool table agrees on the board's thickness.
+        let whole = drilled.is_some_and(|t| (t - sum).abs() <= t / 10);
+        if !touching || whole {
+            board.thickness = sum;
+            board.stackup = entries;
+            return;
+        }
+        warnings.info(
+            "odb.stackup.partial",
+            "copper layers without a dielectric between them: the stack-up is not complete and \
+             is left out",
+        );
+    }
+    board.thickness = drilled.unwrap_or(ecad_model::layer::DEFAULT_BOARD_THICKNESS);
 }

@@ -117,10 +117,13 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 - **10.1** The step's `profile` gives outlines and cut-outs, also drawn on the outline layer. Without one, or with
   an empty one, `odb.profile.missing` or `odb.profile.empty` warns.
 - **10.2** The stack-up comes from the matrix order and each layer's `attrlist`: `.copper_weight` (ounces, 34.8 µm
-  each, 1 without it), `.layer_dielectric`, `.dielectric_constant`, `.loss_tangent`.
+  each, 1 without it), `.layer_dielectric`, `.dielectric_constant`, `.loss_tangent`. In a metric file a
+  `.copper_weight` is in micrometres, but one below 5 is in ounces: some writers keep them, and the copper of
+  a board is thicker than that. The note `odb.stackup.copper-weight` tells how one up to 10 is read.
 - **10.3** It is kept only when there are dielectric layers and all have a thickness; the board thickness is then
   the sum of the copper, dielectric and mask thicknesses. If not, `THICKNESS` of a through drill
-  layer's tool table counts, else 1.6 mm.
+  layer's tool table counts, else 1.6 mm. Nor is it kept when two copper layers have no dielectric between
+  them, unless `THICKNESS` agrees with the sum within 10 %; the note is `odb.stackup.partial`.
 
 ## Known gaps
 

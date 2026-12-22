@@ -17,8 +17,8 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
 - Input is read as bytes: a byte order mark is skipped and nothing outside ASCII can make the
   reader fail. Expansion is bounded (step and repeat, nested blocks, macro expressions, and the
   vertices an image and its macro apertures hold), with a diagnostic when a limit is hit.
-  Diagnostics use `gerber.<gerber|drill|layers|group>.<name>` codes, one per kind with a
-  count.
+  Diagnostics use `gerber.<gerber|drill|layers|netlist>.<name>` codes, one per kind with a
+  count (at most eight per code and file when the messages quote the file).
 - Excellon drill files: units and zero suppression (with the generator's default and a note
   when undeclared; when such a file's holes fall outside the artwork, the decimal point is
   moved by one or two places to the reading that fits, with a note), tool tables, plating per tool, repeat codes, slots (`G85`), routed lines and

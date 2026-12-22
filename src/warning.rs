@@ -8,7 +8,8 @@ use ecad_model::Severity;
 /// one entry with a count, so a file with a thousand identical defects yields one warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warning {
-    /// Diagnostic code, `gerber.<gerber|drill|layers|group>.<kebab-name>`.
+    /// Diagnostic code: `gerber.<gerber|drill|layers|netlist>.<kebab-name>`, or
+    /// `odb.<area>.<kebab-name>` for an ODB++ job.
     pub code: &'static str,
     /// Severity of the diagnostic made from it.
     pub severity: Severity,

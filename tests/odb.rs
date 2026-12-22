@@ -628,7 +628,7 @@ fn a_trace_drawn_after_a_negative_clearance_is_not_erased() {
     let notes: Vec<_> = d
         .diagnostics
         .iter()
-        .filter(|x| x.code == "odb.layer.negative-order")
+        .filter(|x| x.code == "odb.layers.negative-order")
         .collect();
     assert_eq!(notes.len(), 1, "{:?}", d.diagnostics);
     assert_eq!(notes[0].severity, ecad_model::Severity::Info);

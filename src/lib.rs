@@ -1,6 +1,6 @@
-//! Reads Gerber (RS-274X with X2 attributes) and Excellon drill files into the format-neutral
-//! [`ecad_model`] board, so a fabrication set shows in the same 2D viewer as a KiCad or Altium
-//! board.
+//! Reads fabrication outputs into the format-neutral [`ecad_model`] board, so they show in the
+//! same 2D viewer as a KiCad or Altium board: Gerber (RS-274X with X2 attributes), Excellon
+//! drill files, IPC-D-356 netlists, and ODB++ jobs ([`odb`]).
 //!
 //! Each Gerber file becomes the graphics of one board layer, identified from its X2
 //! `FileFunction` attribute or, failing that, its file name. Drill files become holes. The
@@ -1366,7 +1366,8 @@ mod set_tests {
         assert!(!b.bbox().is_empty());
     }
 
-    /// CX23: every diagnostic code is `gerber.<gerber|drill|layers|group>.<kebab-name>`.
+    /// CX23: every diagnostic code of a set is
+    /// `gerber.<gerber|drill|layers|netlist>.<kebab-name>`.
     #[test]
     fn diagnostic_codes_follow_the_grammar() {
         let d = set(&[
@@ -1380,13 +1381,15 @@ mod set_tests {
             ("b.GP1", FLASH),
             ("gap-Edge_Cuts.gbr", GAP),
             ("readme.txt", "hello"),
+            ("b.ipc", "P  UNITS CUST 1\n317broken\n378broken\n999\n"),
         ]);
+        assert!(codes(&d).iter().any(|c| c.starts_with("gerber.netlist.")));
         assert!(d.diagnostics.len() >= 8, "{:?}", d.diagnostics);
         for diag in &d.diagnostics {
             let parts: Vec<&str> = diag.code.split('.').collect();
             assert_eq!(parts.len(), 3, "{}", diag.code);
             assert_eq!(parts[0], "gerber");
-            assert!(["gerber", "drill", "layers", "group"].contains(&parts[1]));
+            assert!(["gerber", "drill", "layers", "netlist"].contains(&parts[1]));
             assert!(
                 !parts[2].is_empty()
                     && parts[2]

@@ -1001,7 +1001,7 @@ pub(crate) fn read(
     }
     if !late_copper.is_empty() {
         design.diagnostics.push(Diagnostic::info(
-            "odb.layer.negative-order",
+            "odb.layers.negative-order",
             format!(
                 "copper drawn after a negative feature stays in file order as graphics, not \
                  tracks or zones, so the clearance does not erase it: {}",

@@ -2,6 +2,7 @@
 use ecad_model::layer::{LayerSpan, Side};
 use ecad_model::{Design, Layer, Point};
 use gerber_tools::{FileKind, SourceFile, excellon, gerber, identify, read_set};
+use std::fmt::Write as _;
 
 const F: &str = "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
 const D: &str = "M48\nMETRIC\nT1C0.8\n%\nT1\nX1.0Y1.0\nM30\n";
@@ -16,6 +17,47 @@ fn set(files: &[(&str, &str)]) -> Design {
 
 fn codes(d: &Design) -> Vec<&str> {
     d.diagnostics.iter().map(|d| d.code.as_str()).collect()
+}
+
+/// GX8-4, GT-DRILL-7.3
+#[test]
+fn the_same_holes_in_both_drill_formats_count_once() {
+    for inch in [false, true] {
+        let mut g = String::from(
+            "%TF.FileFunction,NonPlated,1,2,NPTH*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.8*%\nD10*\n",
+        );
+        let mut e = String::from(if inch {
+            "M48\nINCH\nT1C0.0315\n%\nT1\n"
+        } else {
+            "M48\nMETRIC\nT1C0.800\n%\nT1\n"
+        });
+        for k in 0..100 {
+            // A 12.5 mil grid.
+            let x = 100.0 + 0.3175 * f64::from(k);
+            writeln!(g, "X{:.0}Y-50000000D03*", x * 1e6).unwrap();
+            if inch {
+                writeln!(e, "X{:.4}Y-{:.4}", x / 25.4, 50.0 / 25.4).unwrap();
+            } else {
+                writeln!(e, "X{x:.3}Y-50.000").unwrap();
+            }
+        }
+        // A slot, drawn the other way round: its ends differ by a rounding step in x.
+        g.push_str("X10000400Y9000000D02*\nX10000000Y5000000D01*\nM02*\n");
+        e.push_str(if inch {
+            "X0.3937Y0.1969G85X0.3937Y0.3543\nM30\n"
+        } else {
+            "X10.0Y5.0G85X10.0Y9.0\nM30\n"
+        });
+        let b = set(&[("a-drl.gbr", &g), ("a.drl", &e)]).board.unwrap();
+        assert_eq!(b.holes.len(), 101, "inch: {inch}");
+        // The plating of the Gerber file is not lost.
+        assert!(b.holes.iter().all(|h| !h.drill.plated));
+    }
+    // 10 µm apart are two holes.
+    let g = "%TF.FileFunction,Plated,1,2,PTH*%%FSLAX46Y46*%%MOMM*%%ADD10C,0.8*%D10*\
+        X1010000Y1000000D03*M02*";
+    let b = set(&[("a-drl.gbr", g), ("a.drl", D)]).board.unwrap();
+    assert_eq!(b.holes.len(), 2);
 }
 
 /// GX8-7, GT-DRILL-2.6

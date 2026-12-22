@@ -96,8 +96,8 @@ holes and slots, plating, layer pair, warnings.
   circles, and lines and arcs drawn with a round aperture. Clear and other objects stay artwork on the
   drill layer. In a `MixedPlating` file a word of the file name decides the plating (GT-DRILL-5.1), else the
   same hole in an Excellon file, else 5.2.
-- **7.3** A hole in both an Excellon and a Gerber drill file (same span, same place, ends and diameter to
-  the micrometre, either direction) counts once, from the Excellon file. When that file does not say
+- **7.3** A hole in both an Excellon and a Gerber drill file (same span, ends within 3 µm in X and in Y,
+  diameter within 4 µm, either direction) counts once, from the Excellon file. When that file does not say
   whether it is plated, the Gerber file does; plated wins when Gerber files disagree.
 
 ## Known gaps

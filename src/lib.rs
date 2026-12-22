@@ -820,42 +820,119 @@ fn copper_number(n: u8, count: u8) -> Layer {
     }
 }
 
+/// Finds the Excellon hole that a hole of a Gerber drill file repeats. The two formats round
+/// differently: an inch file with four decimals steps by 2.54 µm.
+#[derive(Default)]
+struct HoleIndex<'a> {
+    entries: Vec<IndexedHole<'a>>,
+    cells: std::collections::HashMap<HoleCell, Vec<usize>>,
+}
+
+struct IndexedHole<'a> {
+    hole: &'a excellon::Drilled,
+    /// Whether matching Gerber holes are plated, and whether some are not.
+    plated: bool,
+    non_plated: bool,
+}
+
+/// The span, then the start, the end and the diameter in steps of [`HoleIndex::CELL`].
+type HoleCell = (Option<LayerSpan>, [Coord; 5]);
+
+impl<'a> HoleIndex<'a> {
+    /// Largest difference of a coordinate of the same hole.
+    const TOLERANCE: Coord = 3_000;
+    /// Largest difference of its diameter.
+    const DIAMETER_TOLERANCE: Coord = 4_000;
+    /// Edge of a cell of the index.
+    const CELL: Coord = 10_000;
+    /// Most different holes kept in one cell, so that a crowded one stays cheap to search. A
+    /// real board has one or two.
+    const MAX_PER_CELL: usize = 64;
+
+    fn values(h: &excellon::Drilled) -> [Coord; 5] {
+        [h.start.x, h.start.y, h.end.x, h.end.y, h.diameter]
+    }
+
+    fn insert(&mut self, span: Option<LayerSpan>, hole: &'a excellon::Drilled) {
+        let cell = Self::values(hole).map(|v| v.div_euclid(Self::CELL));
+        let list = self.cells.entry((span, cell)).or_default();
+        let known = list
+            .iter()
+            .any(|&k| Self::values(self.entries[k].hole) == Self::values(hole));
+        if !known && list.len() < Self::MAX_PER_CELL {
+            list.push(self.entries.len());
+            self.entries.push(IndexedHole {
+                hole,
+                plated: false,
+                non_plated: false,
+            });
+        }
+    }
+
+    /// The entries that are the same hole as `h`, in either direction of a slot.
+    fn find(&self, span: Option<LayerSpan>, h: &excellon::Drilled) -> Vec<usize> {
+        let mut found = Vec::new();
+        let forward = Self::values(h);
+        let backward = [h.end.x, h.end.y, h.start.x, h.start.y, h.diameter];
+        let ways = if h.start == h.end { 1 } else { 2 };
+        for values in [forward, backward].into_iter().take(ways) {
+            let mut cells = vec![[0; 5]];
+            for (k, v) in values.into_iter().enumerate() {
+                let t = if k == 4 {
+                    Self::DIAMETER_TOLERANCE
+                } else {
+                    Self::TOLERANCE
+                };
+                let low = (v - t).div_euclid(Self::CELL);
+                let high = (v + t).div_euclid(Self::CELL);
+                for cell in &mut cells {
+                    cell[k] = low;
+                }
+                if high != low {
+                    let mut other = cells.clone();
+                    for cell in &mut other {
+                        cell[k] = high;
+                    }
+                    cells.extend(other);
+                }
+            }
+            for cell in cells {
+                let Some(list) = self.cells.get(&(span, cell)) else {
+                    continue;
+                };
+                found.extend(list.iter().copied().filter(|&e| {
+                    let other = Self::values(self.entries[e].hole);
+                    let near = |k: usize, t| (values[k] - other[k]).abs() <= t;
+                    (0..4).all(|k| near(k, Self::TOLERANCE)) && near(4, Self::DIAMETER_TOLERANCE)
+                }));
+            }
+        }
+        found
+    }
+}
+
 /// Adds the holes of all drill files. A Gerber drill file's hole is dropped when an Excellon
 /// file has the same hole (both are usually exported). Keep the Excellon
 /// geometry and prefer its explicit plating, but retain unambiguous Gerber
 /// plating when the drill program lacks that information.
 fn add_holes(board: &mut Board, drills: &[Drills]) {
-    #[derive(Default)]
-    struct MatchingArtwork {
-        plated: bool,
-        non_plated: bool,
-    }
-    let key = |h: &excellon::Drilled| {
-        // Round to micrometres. The same slot can be routed in either direction.
-        let r = |v: Coord| (v as f64 / 1000.0).round() as i64;
-        let a = (r(h.start.x), r(h.start.y));
-        let b = (r(h.end.x), r(h.end.y));
-        (a.min(b), a.max(b), r(h.diameter))
-    };
     let count = board.copper_layer_count;
-    let mut excellon = std::collections::HashMap::new();
+    let mut excellon = HoleIndex::default();
     if drills.iter().any(|d| d.from_gerber && !d.holes.is_empty())
         && drills.iter().any(|d| !d.from_gerber && !d.holes.is_empty())
     {
         for d in drills.iter().filter(|d| !d.from_gerber) {
             let span = d.layers.span(count);
-            excellon.extend(
-                d.holes
-                    .iter()
-                    .map(|h| ((span, key(h)), MatchingArtwork::default())),
-            );
+            for h in &d.holes {
+                excellon.insert(span, h);
+            }
         }
         for d in drills.iter().filter(|d| d.from_gerber) {
             let span = d.layers.span(count);
             for h in &d.holes {
-                if let Some(m) = excellon.get_mut(&(span, key(h))) {
-                    m.plated |= h.plated == Some(true);
-                    m.non_plated |= h.plated == Some(false);
+                for k in excellon.find(span, h) {
+                    excellon.entries[k].plated |= h.plated == Some(true);
+                    excellon.entries[k].non_plated |= h.plated == Some(false);
                 }
             }
         }
@@ -863,10 +940,15 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
     for d in drills {
         let span = d.layers.span(count);
         for h in &d.holes {
-            let duplicate = if excellon.is_empty() || !d.from_gerber && h.plated.is_some() {
+            // An Excellon hole finds itself, and with it what the Gerber files say.
+            let duplicate = if excellon.entries.is_empty() || !d.from_gerber && h.plated.is_some() {
                 None
             } else {
-                excellon.get(&(span, key(h)))
+                excellon
+                    .find(span, h)
+                    .into_iter()
+                    .map(|k| &excellon.entries[k])
+                    .reduce(|a, b| if a.hole == h { a } else { b })
             };
             if d.from_gerber && duplicate.is_some() {
                 continue;

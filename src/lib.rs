@@ -1,14 +1,53 @@
 //! Reads fabrication outputs into the format-neutral [`ecad_model`] board, so they show in the
-//! same 2D viewer as a KiCad or Altium board: Gerber (RS-274X with X2 attributes), Excellon
-//! drill files, IPC-D-356 netlists, and ODB++ jobs ([`odb`]).
+//! same viewer as a KiCad or Altium board: Gerber (RS-274X with X2 attributes), Excellon
+//! drill files, IPC-D-356 netlists, and ODB++ jobs.
 //!
-//! Each Gerber file becomes the graphics of one board layer, identified from its X2
-//! `FileFunction` attribute or, failing that, its file name. Drill files become holes. The
-//! profile (outline) layer becomes the board outline. An IPC-D-356 netlist in the set gives the
-//! copper its nets ([`ipc356`]).
+//! # Reading a board
 //!
-//! This is a clean implementation of the published Gerber and Excellon formats, dual-licensed
-//! MIT OR Apache-2.0.
+//! | You have | Call |
+//! | --- | --- |
+//! | the files of one board | [`read_set`] |
+//! | one file | [`read_file`] |
+//! | a folder with any number of boards, with or without job files (`.gbrjob`) | [`group_files`], then [`read_group`] for one of its groups |
+//! | the same, and the netlist's points with it | [`read_group_with_test_points`] |
+//! | an ODB++ archive or folder | [`odb::read_archive`] or [`odb::read_files`] |
+//!
+//! All give an [`ecad_model::Design`]: the board in `board`, and every problem in `diagnostics`
+//! with a stable code. In a set, each Gerber file becomes the graphics of one board layer,
+//! identified from its X2 `FileFunction` attribute or, failing that, its file name. Drill files
+//! become holes. The profile layer becomes the board outline. An IPC-D-356 netlist gives the
+//! copper its nets.
+//!
+//! ```
+//! use ecad_model::Layer;
+//! use gerber_tools::{SourceFile, read_set};
+//!
+//! let copper = "%FSLAX46Y46*%%MOMM*%%ADD10C,1.6*%D10*X5000000Y2000000D03*M02*";
+//! let drill = "M48\nMETRIC\nT1C0.8\n%\nT1\nX5.0Y2.0\nM30\n";
+//! let design = read_set(&[
+//!     SourceFile { name: "board-F_Cu.gbr", text: copper },
+//!     SourceFile { name: "board-PTH.drl", text: drill },
+//! ]);
+//! let board = design.board.unwrap();
+//! assert_eq!(board.graphics[0].layer, Layer::TOP_COPPER);
+//! // Nanometres.
+//! assert_eq!(board.holes[0].drill.diameter, 800_000);
+//! assert!(board.holes[0].drill.plated);
+//! assert!(design.diagnostics.is_empty());
+//! ```
+//!
+//! # Reading one format
+//!
+//! [`gerber`], [`excellon`] and [`ipc356`] read a single file into its own types, without a
+//! board. [`layers`] tells what a file is. [`odb::archive`] unpacks archives in memory. A
+//! [`Warning`] is one problem these report.
+//!
+//! # Conventions
+//!
+//! Lengths are integer nanometres, Y up, angles in degrees counter-clockwise. Input is taken
+//! from memory only, so the crate also runs in a browser. Damaged input never panics, and what
+//! a small file can expand to is bounded. The requirements, limits and all diagnostic codes are
+//! in the [specification](https://github.com/FlamboyantEngineer/gerbers-tools-rust/tree/main/specs).
 
 #![forbid(unsafe_code)]
 
@@ -35,12 +74,18 @@ pub use warning::Warning;
 pub use groups::{GerberGroup, group_files, read_group, read_group_with_test_points};
 pub use layers::{FileKind, identify};
 
+/// The README's examples, compiled as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 /// One input file: its name and contents.
 #[derive(Debug, Clone, Copy)]
 pub struct SourceFile<'a> {
     /// File name, used to identify the layer when the file has no X2 attributes.
     pub name: &'a str,
-    /// File text.
+    /// File text. The formats are ASCII; decode other bytes with
+    /// [`String::from_utf8_lossy`].
     pub text: &'a str,
 }
 
@@ -63,8 +108,21 @@ pub(crate) struct JobSpecs {
 
 /// Reads a set of Gerber and drill files as one board.
 ///
-/// Files that are neither Gerber nor Excellon are skipped with a diagnostic. Unidentified
-/// Gerber layers are kept as user layers, named after their file.
+/// The order of the files does not matter, except that it is the order of the layer list. Their
+/// names matter: they identify layers, plating and layer pairs where the files do not say
+/// ([`layers`]). An IPC-D-356 netlist among them gives the copper its nets ([`ipc356`]).
+///
+/// Files that are none of these are skipped with a diagnostic, job files (`.gbrjob`) too: use
+/// [`read_group`] for those. Unidentified Gerber layers are kept as user layers, named after
+/// their file. The design always has a board, empty when nothing could be read.
+///
+/// ```
+/// use gerber_tools::{SourceFile, read_set};
+///
+/// let design = read_set(&[SourceFile { name: "notes.txt", text: "hello" }]);
+/// assert_eq!(design.diagnostics[0].code, "gerber.layers.unknown-file");
+/// assert!(design.board.unwrap().graphics.is_empty());
+/// ```
 pub fn read_set(files: &[SourceFile<'_>]) -> Design {
     let name = files.first().map_or("gerbers", |f| f.name);
     read_layers(
@@ -914,7 +972,7 @@ fn report_into(diagnostics: &mut Vec<Diagnostic>, file: &str, warnings: &[Warnin
     }
 }
 
-/// Reads a single Gerber or drill file as a board with one layer.
+/// Reads a single Gerber or drill file as a board with one layer: [`read_set`] with one file.
 pub fn read_file(name: &str, text: &str) -> Design {
     read_set(&[SourceFile { name, text }])
 }

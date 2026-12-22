@@ -7,8 +7,8 @@
 //! - `P` parameter records: `UNITS` (`CUST 0`/`CUST`: inches, `CUST 1` or `SI`: millimetres,
 //!   `CUST 2`: inches and radians; no record means inches) and `NNAME<n>` aliases for net names
 //!   longer than the 14-character field.
-//! - Test records `317` (through hole), `307` (blind or buried via), `327` (surface mount), `367` (tooling hole) and their
-//!   `0xx` forms: net (columns 4–17), reference designator (21–26), pin (28–31), mid-point flag
+//! - Test records `317` (through hole), `307` (blind or buried via), `327` (surface mount),
+//!   `367` (tooling hole) and their `0xx` forms: net (columns 4–17), reference designator (21–26), pin (28–31), mid-point flag
 //!   (32), then letter-tagged fields: `D` hole diameter with `P`/`U` plating, `A` access side,
 //!   `X`/`Y` position, a second `X`/`Y` pair for the feature size, `R` rotation and `S` solder
 //!   mask code. The tagged fields are read in order rather than by column, so slightly shifted
@@ -20,6 +20,23 @@
 //!
 //! `099` test location records and anything else are skipped; unknown record kinds are counted
 //! in one warning. Coordinates are 0.0001 inch or 0.001 mm by the units, Y up as in Gerber.
+//!
+//! [`read`] gives a [`Netlist`] of [`TestPoint`]s, [`Conductor`]s and [`Outline`]s.
+//!
+//! ```
+//! use gerber_tools::ipc356;
+//!
+//! let netlist = ipc356::read(
+//!     "P  UNITS CUST 1\n\
+//!      317GND              J1    -1    D0800PA00X+005000Y+025000X1600Y1600R000 S0\n\
+//!      999\n",
+//! );
+//! let pin = &netlist.points[0];
+//! assert_eq!((pin.refdes.as_str(), pin.pin.as_str()), ("J1", "1"));
+//! assert_eq!(pin.position, ecad_model::Point::from_mm(5.0, 25.0));
+//! assert!(pin.is_through());
+//! assert_eq!(netlist.nets(), ["GND"]);
+//! ```
 
 use std::collections::HashMap;
 

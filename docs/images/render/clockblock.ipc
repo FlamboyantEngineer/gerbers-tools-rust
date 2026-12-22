@@ -1,0 +1,5 @@
+C  One net for the clockblock artwork, written by hand, the name made up. One via is
+C  enough: the reader follows the copper from there.
+P  UNITS CUST 0
+317LED_RING         VIA   -MD0200PA00X+011450Y+034900X0350Y0000R000 S0
+999

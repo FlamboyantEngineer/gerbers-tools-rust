@@ -1,0 +1,86 @@
+# IPC-D-356 netlists and nets
+
+Code: `src/ipc356.rs` reads the records, `src/netlist.rs` gives their nets to the copper. A Gerber file
+says what copper there is; the netlist says which net it is at a few points. The reader works out the
+connected copper and names it.
+
+## GT-IPC-1 Records
+
+- **1.1** Records are lines with fixed columns, read up to `999`. `C` lines are comments.
+- **1.2** `P  UNITS`: `CUST 0` or `CUST` 0.0001 inch, `CUST 1` or `SI` 0.001 mm, `CUST 2` 0.0001 inch with angles
+  in radians. Without a record: inches, with a note. An unknown or a second, different value gives
+  `gerber.netlist.units`; the first one is used.
+- **1.3** `P  NNAME<n>` gives the full name for the short one in the net field; KiCad's `NNAMEM0000` for `M0000`
+  too. Other parameters are ignored.
+- **1.4** `317`, `307`, `327`, `367` and their `0xx` forms are test points: net (columns 4 to 17), reference (21
+  to 26), pin (28 to 31), `M` for a mid-net point (32). Then, by letter and in any column: `D` hole diameter
+  with `P` or `U`, `A` access side, `X` `Y` position, a second `X` `Y` size, `R` rotation, `S` mask, and
+  `L<a>L<b>` the layers of a blind or buried via. A long reference may push the rest to the right.
+- **1.5** A test point without a position is skipped with `gerber.netlist.bad-record`, as is a line that cannot
+  be read and a continuation of nothing. A size without Y takes its X.
+- **1.6** `378` and `078` are conductors: net, layer, width and paths. Coordinates keep the last X or Y; a space
+  goes on, `*` starts a new path.
+- **1.7** `389` and `089` are outlines, by kind: `BOARD_EDGE`, `PANEL_EDGE`, …
+- **1.8** `099` is skipped; another number gives `gerber.netlist.unknown-record`.
+- **1.9** An empty net name and `N/C` mean no net.
+
+## GT-NET-1 Which points count
+
+- **1.1** All netlists of a set are used; more than one gives `gerber.netlist.several`.
+- **1.2** Tooling holes (`367`) and points with an unplated hole give no net.
+- **1.3** A plated hole with access 0 (or none) counts on all layers, one with a layer pair on the layers
+  between. Another point counts on its access layer, 1 at the top. Access 2 on a surface pad means the
+  bottom, unless the file also uses a higher layer number within the stack.
+
+## GT-NET-2 Lining up
+
+- **2.1** Up to 400 points are compared with plated holes and flash centres, within 50 µm. When at least half
+  match, the netlist is used as it is.
+- **2.2** Otherwise a shift is looked for, also with X, Y or both mirrored. One that matches at least half the
+  points, and 20 points in a hundred more than before, is used, with the note `gerber.netlist.aligned`.
+  If there is none, `gerber.netlist.misaligned` warns and the netlist is used as it is.
+- **2.3** Turned or scaled netlists are not supported.
+
+## GT-NET-3 Connected copper
+
+- **3.1** Each positive copper layer is drawn into a grid in file order, so clear objects cut copper. Pixels
+  that touch by an edge are one island.
+- **3.2** The grid is 10 µm, or coarser so that the largest layer has at most 16 million pixels. Above 40 µm
+  the note `gerber.netlist.coarse` says that narrow gaps may close.
+- **3.3** Plated holes and slots join the islands at their centre, within their radius, on the layers they span.
+- **3.4** Negative planes are left out: they get no nets and join nothing, with the note
+  `gerber.netlist.negative-planes`.
+
+## GT-NET-4 Naming islands
+
+- **4.1** An island takes the net of the points on it: of the copper at the point, or the nearest within half
+  the land or the hole's radius, at least one pixel and at most 5 mm. Vertices of conductor records count as
+  points. So do objects with an X2 net.
+- **4.2** An island with one net gives it to its objects that have none. An object cut in parts gets a net only
+  when all parts agree. An X2 net is never changed.
+- **4.3** An island with several nets gives none, with `gerber.netlist.short` and at most five examples.
+- **4.4** A net on islands that nothing joins gives the note `gerber.netlist.open`, not when the board has
+  negative planes.
+- **4.5** Points with a net that are on no copper are counted in `gerber.netlist.unplaced`.
+
+## GT-NET-5 Board nets
+
+- **5.1** Every net named in a netlist is in `Board::nets`, on copper or not. Without a netlist the board has
+  the X2 nets only and nothing in this file applies.
+
+## GT-NET-6 Shortened KiCad names
+
+- **6.1** When all X2 net names come from KiCad files, a netlist name that is a shortened form of one X2 name
+  (capitals, the last 14 characters, the last 10 with `#<n>`, or the last 58) takes the full name, if the two
+  share copper and neither shares copper with another candidate.
+
+## GT-NET-7 Outline
+
+- **7.1** When the set gives no board outline, the netlist's `BOARD_EDGE` paths are it, if they close, with the
+  note `gerber.netlist.outline`.
+
+## Known gaps
+
+- Designators and pins are returned by `ipc356::read` and `read_group_with_test_points`; the board gets no
+  components or pads from them.
+- Adjacency data (`379`) and resistance or tolerance parameters are not read.

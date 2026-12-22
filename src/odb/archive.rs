@@ -1,7 +1,12 @@
 //! Unpacking an ODB++ job from memory: `.tgz` / `.tar.gz`, `.tar`, `.zip`, and single files
 //! compressed with gzip or Unix `compress` (`.z`, `.Z`), as ODB++ writers store `features.z`.
 //!
-//! Nothing here touches a file system, so the reader works the same in a browser.
+//! Nothing here touches a file system, so the reader works the same in a browser. [`unpack`]
+//! gives all files of an archive, [`entry_names`] only their names, [`sniff`] tells what some
+//! bytes are, and [`decompress`] undoes gzip or `compress` of a single file.
+//!
+//! Paths come out as the archive has them. They may be absolute or hold `..`, so check them
+//! before writing files.
 
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};

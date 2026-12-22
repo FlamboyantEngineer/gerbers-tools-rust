@@ -1,4 +1,8 @@
-//! Telling which board layer a fabrication file draws.
+//! Telling what a fabrication file is, and which board layer it draws.
+//!
+//! [`identify`] decides from the contents, and for the layer from the X2 `FileFunction`
+//! attribute, then the file name as KiCad, Altium, Protel, Eagle and `OrCAD` write it. The
+//! `is_…_extension` functions only help choose which files to load.
 
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
@@ -103,6 +107,18 @@ pub fn is_job_extension(extension: &str) -> bool {
 }
 
 /// Identifies a file from its contents (X2 attributes first) and then its name.
+///
+/// ```
+/// use ecad_model::Layer;
+/// use gerber_tools::{FileKind, identify};
+///
+/// let text = "%FSLAX46Y46*%%MOMM*%M02*";
+/// assert_eq!(identify("amp.GTL", text), FileKind::Gerber(Some(Layer::TOP_COPPER)));
+/// // The attribute counts more than the name.
+/// let text = "%TF.FileFunction,Copper,L2,Bot*%%FSLAX46Y46*%%MOMM*%M02*";
+/// assert_eq!(identify("amp.GTL", text), FileKind::Gerber(Some(Layer::BOTTOM_COPPER)));
+/// assert_eq!(identify("amp.drl", "M48\nMETRIC\n"), FileKind::Drill { plated: None });
+/// ```
 pub fn identify(name: &str, text: &str) -> FileKind {
     identify_with(name, text, None)
 }

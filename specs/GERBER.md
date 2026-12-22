@@ -1,0 +1,113 @@
+# Gerber: RS-274X and X2
+
+Code: `src/gerber.rs`. Entry points: `gerber::read`, `gerber::read_bytes`. The result is an `Image`:
+the drawn objects in file order, the file attributes, the image polarity and the warnings. How an
+image becomes a board layer is in [LAYERS.md](LAYERS.md).
+
+## GT-GERBER-1 Syntax
+
+- **1.1** The file is read as bytes. Text between `%` signs is one block of extended commands, split
+  at `*`; everything else is words ended by `*`. Line breaks may stand between words, and
+  anywhere in an extended command.
+- **1.2** Word letters may be lower case, except in `G04`, `M00` and `M02`. Other bytes outside ASCII in a word are ignored with
+  `gerber.gerber.syntax`. Attribute values are read as UTF-8, invalid bytes replaced.
+- **1.3** `M02` and `M00` end the image; what follows is not read. `M01` does nothing. A missing `M02`
+  is not reported.
+- **1.4** `G04` is a comment. A comment that starts with `#@!` and then `TF`, `TA`, `TO` or `TD` is
+  read as that X2 command.
+- **1.5** The prefixes `G54` and `G55` are dropped. Unknown G codes are ignored.
+- **1.6** An unknown extended command gives `gerber.gerber.unsupported-command` with at most 40 of its
+  characters. `TA`, `IN` and `LN` are accepted and ignored.
+
+## GT-GERBER-2 Units, format and coordinates
+
+- **2.1** `%MOMM*%` selects millimetres, `%MOIN*%` (or anything else) inches; `G70` and `G71` select
+  inches and millimetres. Without any of them the unit is inch.
+- **2.2** `%FS…X<i><d>Y<i><d>*%` sets integer and decimal digits, 0 to 9 each, for X (and I) and Y
+  (and J) apart. Y takes X's digits when missing. Without `%FS` the format is 2.4.
+- **2.3** `L` means leading zeros omitted (the default), `T` trailing zeros omitted: short numbers are
+  then filled up on the right.
+- **2.4** A number with a decimal point is read as written, whatever `%FS` says.
+- **2.5** `A` or `G90` selects absolute, `I` or `G91` incremental coordinates. A missing X or Y keeps
+  the current position (absolute) or adds nothing (incremental).
+- **2.6** A coordinate beyond 100 m is clamped with `gerber.gerber.coordinate-range`.
+
+## GT-GERBER-3 Operations
+
+- **3.1** `D01` draws from the current point with the selected aperture, `D02` moves, `D03` flashes.
+  `D10` and above select an aperture. `D00` and `D04` to `D09` are ignored.
+- **3.2** A block with coordinates and no D code repeats the last operation (`D01` at the start).
+  When that is not `D01`, `gerber.gerber.modal-operation` says so.
+- **3.3** `G01` draws lines, `G02` clockwise and `G03` counter-clockwise arcs. An arc block with
+  neither I nor J draws a line.
+- **3.4** A draw or flash with no aperture selected gives `gerber.gerber.no-aperture`, with an
+  undefined D code `gerber.gerber.undefined-aperture`; nothing is drawn.
+- **3.5** Each object takes the polarity in force: `%LPC*%` clear, `%LPD*%` dark (the default). A clear
+  object is kept as a clear graphic in its place in the order; it is not cut from earlier ones.
+
+## GT-GERBER-4 Arcs
+
+- **4.1** `G75` (multi quadrant, the default) puts the centre at the start point plus (I, J). Equal end
+  points make a full circle.
+- **4.2** `G74` (single quadrant) ignores the signs of I and J and picks, of the four possible centres,
+  the one with the best matching radii whose arc is at most half a turn. When none fits the draw is a
+  line. Equal end points draw nothing but the aperture itself.
+
+## GT-GERBER-5 Draws
+
+- **5.1** A solid circular aperture gives a line or arc stroked with its diameter. A draw of no length
+  gives a disc.
+- **5.2** A solid rectangle along a line gives the filled convex area it covers. Along an arc, and for
+  every other aperture, see [APERTURES.md](APERTURES.md), GT-APERTURE-5.
+- **5.3** A zero-size aperture draws no image. Its path is kept, not stroked (`gerber::NOT_STROKED`, a
+  negative width), since it may be a board profile, with one note `gerber.gerber.zero-size-draw`.
+
+## GT-GERBER-6 Regions
+
+- **6.1** `G36` to `G37` collects contours; `D02` ends one contour and starts the next. Every contour
+  gives one filled polygon with the net and polarity in force at `G37`. Arc segments stay arcs.
+- **6.2** No aperture is needed inside a region, and none is applied. A flash there is ignored with
+  `gerber.gerber.region-flash`.
+- **6.3** Contours are not checked for closing or for crossing themselves; a cut-in stays part of the
+  contour. A region open at the end of the file, or at another `G36`, is dropped with
+  `gerber.gerber.unclosed-region`. `G37` alone gives `gerber.gerber.unmatched-region-end`.
+
+## GT-GERBER-7 Aperture transformations
+
+- **7.1** `%LM` (`N`, `X`, `Y`, `XY`), `%LR<degrees>` and `%LS<factor>` change flashes and draws made
+  after them: first mirror and scale, then rotate, about the aperture's origin.
+- **7.2** The scale is clamped to ±1000 (`MAX_APERTURE_SCALE`) with `gerber.gerber.coordinate-range`.
+
+## GT-GERBER-8 Step and repeat
+
+- **8.1** `%SRX<n>Y<m>I<dx>J<dy>*%` repeats the objects up to the next `%SR` command `n` by `m` times,
+  column by column; polarity order is kept inside each copy and copies follow each other. The end of
+  the file also closes it.
+- **8.2** A step and repeat opened in an aperture block ends with the block. One that crosses the edge
+  of a block is not repeated and gives `gerber.gerber.step-repeat`.
+
+## GT-GERBER-9 X2 attributes
+
+- **9.1** `%TF.<Name>,<values>*%` is stored in `Image::file_attributes` under the name without its dot;
+  a later value replaces an earlier one. All names are kept, standard or not.
+- **9.2** `%TO.N,<net>*%` sets the net of the objects after it, until `%TO.N` again, `%TD.N*%` or
+  `%TD*%`. An empty name and `N/C` mean no net. Only the first name of a list is used.
+- **9.3** `\uXXXX` escapes are decoded, UTF-16 pairs included; control characters are dropped and a
+  malformed escape stays as written.
+- **9.4** Aperture attributes (`TA`) and the object attributes `.P` and `.C` (pins and components) are
+  ignored: a Gerber set has no components and no pads.
+
+## GT-GERBER-10 Deprecated image commands
+
+- **10.1** `%IPNEG*%` marks the image negative (`Image::image_negative`).
+- **10.2** `%SF` scales X by its A and Y by its B value, and `%OF` moves the image by an offset. Contents of
+  an aperture block are not moved.
+- **10.3** `%MI`, `%IR` and `%AS` are read only to see whether they change anything; one that does
+  gives `gerber.gerber.image-transform` and is ignored.
+
+## Known gaps
+
+- X3 component layers are not turned into components.
+- `%IF` (include file), `%KO` (knockout), `%PF` and the other obsolete RS-274-D additions are not
+  supported (GT-GERBER-1.6).
+- Contours that cross themselves are passed on as they are.

@@ -6,6 +6,10 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/FlamboyantEngineer/gerbers-tools-rust"
+documentation = "https://github.com/FlamboyantEngineer/gerbers-tools-rust/tree/main/specs"
+readme = "README.md"
+keywords = ["gerber", "excellon", "odb", "ipc-d-356", "pcb"]
+categories = ["parser-implementations", "wasm"]
 
 [dependencies]
 ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0", default-features = false }

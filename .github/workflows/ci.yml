@@ -50,11 +50,14 @@ jobs:
       - name: Check cleanup behavior on disposable workspaces
         working-directory: gerbers-tools-rust
         run: python3 scripts/test_clean_build.py
-      - name: Lint, test and check the reader for the web in one clean build
+      - name: Lint, test, document and check the reader for the web in one clean build
         working-directory: gerbers-tools-rust
+        env:
+          RUSTDOCFLAGS: -D warnings
         run: >-
           python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings
           ::: test --locked
+          ::: doc --locked --no-deps --all-features
           ::: check --locked --target wasm32-unknown-unknown
       # `rust-version` in Cargo.toml.
       - name: Check the reader with the oldest supported Rust

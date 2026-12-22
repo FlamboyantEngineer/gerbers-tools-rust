@@ -9,8 +9,8 @@
 //! What the board gets:
 //!
 //! - layers from the matrix in row order: copper (`SIGNAL`, `POWER_GROUND`, `MIXED`), solder
-//!   mask, paste and silkscreen on the side they lie on, drill and rout layers, documents as
-//!   user layers. Negative copper layers are listed in `Board::negative_planes`;
+//!   mask, paste and silkscreen on the side they lie on, rout layers and documents as user
+//!   layers. Negative copper layers are listed in `Board::negative_planes`;
 //! - every feature (lines, arcs, pads, surfaces, text) with standard and user-defined symbols;
 //!   negative features are clear graphics;
 //! - from `eda/data`: nets, and which copper features are component pins, vias, traces and
@@ -21,6 +21,24 @@
 //!   plating from the tool table), a stack-up from the layer attributes.
 //!
 //! Diagnostics use `odb.<area>.<name>` codes, one per kind with a count.
+//!
+//! Panels are not expanded: [`Options::step`] picks the step to read, and [`steps`] lists them.
+//!
+//! ```
+//! use gerber_tools::odb::{self, OdbFile, Options};
+//!
+//! let matrix = b"STEP {\n COL=1\n NAME=pcb\n}\nLAYER {\n ROW=1\n CONTEXT=BOARD\n \
+//!     TYPE=SIGNAL\n NAME=top\n POLARITY=POSITIVE\n}\n";
+//! let features = b"UNITS=MM\n$0 r250\nL 0 0 10 0 0 P 0\n";
+//! let files = [
+//!     OdbFile { path: "job/matrix/matrix", data: matrix },
+//!     OdbFile { path: "job/steps/pcb/layers/top/features", data: features },
+//! ];
+//! assert_eq!(odb::steps(&files)?, ["pcb"]);
+//! let design = odb::read_files("job", &files, &Options::default())?;
+//! assert_eq!(design.board.unwrap().tracks[0].width, 250_000);
+//! # Ok::<(), String>(())
+//! ```
 
 pub mod archive;
 mod build;
@@ -80,7 +98,7 @@ pub fn is_odb_tree<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
 }
 
 /// Whether a file name looks like an ODB++ archive by its extension: `.tgz`, `.tar.gz`,
-/// `.tar`, `.zip`. Ask [`is_job_archive`] to be sure; a Gerber set can be zipped too.
+/// `.tar`, `.tar.z`, `.zip`. Ask [`is_job_archive`] to be sure; a Gerber set can be zipped too.
 pub fn is_archive_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     [".tgz", ".tar.gz", ".tar", ".zip", ".tar.z"]
@@ -253,7 +271,7 @@ pub fn steps(files: &[OdbFile<'_>]) -> Result<Vec<String>, String> {
     Ok(build::matrix_steps(&matrix))
 }
 
-/// Reads an unpacked ODB++ tree.
+/// Reads an unpacked ODB++ tree. `name` is the name the design gets.
 ///
 /// # Errors
 ///
@@ -276,7 +294,16 @@ fn read_limited(
 }
 
 /// Reads an ODB++ archive (`.tgz`, `.tar.gz`, `.tar`, `.zip`, also with nested
-/// compression) from memory.
+/// compression) from memory. `name` is the name the design gets; the format is told from the
+/// bytes.
+///
+/// ```no_run
+/// use gerber_tools::odb;
+///
+/// let bytes = std::fs::read("board.tgz").map_err(|e| e.to_string())?;
+/// let design = odb::read_archive("board.tgz", &bytes, &odb::Options::default())?;
+/// # Ok::<(), String>(())
+/// ```
 ///
 /// # Errors
 ///

@@ -23,4 +23,5 @@ cargo clean against shared outputs. No automatic retries after a safety error.
 - Wait for conflicting builds to finish. Investigate unknown files, locked
   outputs and redirects before retrying. Never bypass a failed cleanup or
   clean a sibling target. Keep verification reports outside `target`.
+- A change of behaviour updates its requirement in [specs/](specs/README.md) in the same pull request.
 - Keep fabrication archives, Gerber files, drills, layer stack definitions, reference plots and expected hashes in `tests/fixtures` read-only. Generate job manifests in memory and discard temporary data after failures as well as successful reads.

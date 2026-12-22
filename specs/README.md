@@ -1,0 +1,40 @@
+# Specifications
+
+Each file specifies one area: what is accepted, how it maps into the board model
+([`ecad-model`](https://github.com/FlamboyantEngineer/pcb-viewer-rust/tree/main/crates/ecad-model)),
+defaults, limits, diagnostics and known gaps. A requirement has an id, `GT-<AREA>-<n>.<m>`. A
+change of behaviour updates its requirement and its tests in the same pull request.
+
+| File | Area | Main tests |
+| --- | --- | --- |
+| [GERBER.md](GERBER.md) | RS-274X and X2: commands, draws, arcs, regions, step and repeat, attributes | `src/gerber.rs` |
+| [APERTURES.md](APERTURES.md) | Standard, macro and block apertures, exposure, sweeps | `src/aperture.rs`, `src/gerber.rs` |
+| [EXCELLON.md](EXCELLON.md) | Drill files: formats, tools, slots, routes, plating, layer pairs | `src/excellon.rs`, `src/lib.rs` |
+| [LAYERS.md](LAYERS.md) | What a file is, which layer it draws, and how a set becomes a board | `src/layers.rs`, `src/lib.rs` |
+| [GROUPS.md](GROUPS.md) | Finding boards among files, job files (`.gbrjob`) | `tests/groups.rs` |
+| [NETLIST.md](NETLIST.md) | IPC-D-356 records, and net assignment to copper | `tests/netlist.rs`, `src/netlist.rs` |
+| [ODB.md](ODB.md) | ODB++ jobs | `tests/odb.rs`, `src/odb/` |
+| [ARCHIVES.md](ARCHIVES.md) | ZIP, tar, gzip and `compress` | `src/odb/archive.rs`, `tests/odb.rs` |
+| [DIAGNOSTICS.md](DIAGNOSTICS.md) | Every diagnostic code, how repeats merge, and every limit | `src/warning.rs` |
+
+## Conventions
+
+These hold in every area.
+
+- **GT-CORE-1.1** Everything is read from memory. No function opens a file, uses the network or a
+  clock, or runs a program; the crate builds for `wasm32-unknown-unknown`.
+- **GT-CORE-1.2** Lengths are integer nanometres, Y up. Angles are degrees, counter-clockwise. One
+  inch is 25 400 000 nm. Values are rounded to the nearest nanometre.
+- **GT-CORE-1.3** Coordinates are clamped to ±100 m (`COORD_LIMIT`), so sums cannot overflow. A
+  number that is not finite reads as 0.
+- **GT-CORE-1.4** The Gerber, Excellon and IPC-D-356 readers never fail and never panic on input: a
+  part that cannot be read is skipped with a diagnostic. Only a group ([GROUPS.md](GROUPS.md)) and an
+  ODB++ job ([ODB.md](ODB.md)) can return an error, a message as `String`.
+- **GT-CORE-1.5** A UTF-8 byte order mark at the start of a file is skipped.
+- **GT-CORE-1.6** The result of a set is an `ecad_model::Design` with source format `Gerber`, named
+  after the first file; of a job, `OdbPlusPlus`, named as the caller says. Problems are in
+  `Design::diagnostics`.
+- **GT-CORE-1.7** The crate only reads. Writing Gerber, Excellon, IPC-D-356 or ODB++ is not
+  supported.
+- **GT-CORE-1.8** The crate has no feature flags. To serialise a board, depend on `ecad-model` with
+  its default `serde` feature.

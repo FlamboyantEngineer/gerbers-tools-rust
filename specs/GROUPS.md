@@ -1,0 +1,54 @@
+# Groups and job files
+
+Code: `src/groups.rs`. `group_files` finds the boards among many paths; `read_group` reads one of them;
+`read_group_with_test_points` also returns its IPC-D-356 points.
+
+## GT-GROUP-1 Paths
+
+- **1.1** Paths are relative and use `/`. A path with `:`, `\`, a NUL, or an empty, `.` or `..` part is
+  left out.
+- **1.2** Files count by extension only: Gerber, drill, netlist and job extensions (`src/layers.rs`). A `txt`
+  file counts only beside artwork of the same board name. `group_files` asks its callback for job files and
+  opens nothing else.
+- **1.3** The board name of a file is its name without the part that names a layer, plating, a drill layer
+  pair, `-job`, or Altium's `Fabrication Testpoint Report for`. Case does not matter. A drill file whose
+  whole name is that of some artwork keeps its digits (`amp_1_2.drl`).
+
+## GT-GROUP-2 Loose files
+
+- **2.1** Files of one folder that no job claims form one group, unless two or more board names in it have
+  more than one file each: then each name forms a group.
+- **2.2** A group takes the board name, or, when it holds several names, the folder's (`Gerbers` at the root).
+- **2.3** A netlist joins the group of its name, else the only group of a folder without job files, else it
+  stands alone.
+- **2.4** Drill files in a folder `NC Drill` and netlists in `Test Points` join the artwork of the same name in
+  the folder `Gerber` beside them, when only one such folder has it.
+- **2.5** Groups come sorted by the path of their first file.
+
+## GT-GROUP-3 Job files
+
+- **3.1** A `.gbrjob` file is JSON. Read are `FilesAttributes[].Path`, `FileFunction` (a string or a list of
+  strings), `FilePolarity`, and `GeneralSpecs.LayerNumber`, `BoardThickness` (mm, above 0 and below 1000)
+  and `Finish`. The rest is ignored, `MaterialStackup` and `DesignRules` too.
+- **3.2** A `Path` is taken from the job's folder; `..` works inside the given files. An absolute path, or
+  one with `:`, is not followed. Case is ignored when that leaves one file. An entry whose file is missing
+  is left out without a note.
+- **3.3** The documents of the group are the job file, its files in order, then the drill files and netlists
+  of the same board name in its folder. A netlist of another name is taken when it is the only one and
+  nothing else in the folder could own it.
+- **3.4** Jobs may share files. A job that cannot be read is a group of its own, so that opening it shows why.
+
+## GT-GROUP-4 Reading
+
+- **4.1** The first document is the job file, if there is one. Then its files are read with the functions and
+  polarity it gives, after the files' own attributes (GT-LAYER-2.1). Without a job file the documents are
+  read as a set.
+- **4.2** Errors: no documents; a second job file; a job that is not JSON, has no `FilesAttributes` list, or
+  none of whose files is given.
+- **4.3** `read_group_with_test_points` returns every point of the netlists, at the positions of the file, with
+  the net names of the board (GT-NET-6).
+
+## Known gaps
+
+- `F_Silk` and `B_Silk` name a layer (GT-LAYER-3.2) but are not taken off to find the board name, so such a file
+  can end up in a group of its own.

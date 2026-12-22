@@ -1,0 +1,144 @@
+# Diagnostics and limits
+
+## GT-DIAG-1 Form
+
+- **1.1** A diagnostic has a severity, a code and a message that names the file or, for a job, the layer or
+  step. Codes are `gerber.<gerber|drill|layers|netlist>.<name>` and `odb.<area>.<name>`; they are stable, the
+  messages are not.
+- **1.2** Note is `Severity::Info`: the input was read as intended, or a guess was made and named. A warning
+  means something is missing or may be wrong. Only `odb.job.too-large` and `odb.job.no-board` are errors.
+- **1.3** Equal messages of one file merge into one with a count. At most 8 different messages of one code are
+  kept for a file; the last one counts the rest (`Warning::others`).
+- **1.4** Text quoted from a file is cut at 40 characters where it can be long.
+
+## GT-DIAG-2 Gerber files
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `gerber.gerber.aperture-draw` | note | A draw with an aperture other than a solid circle or rectangle, shown as the area it sweeps |
+| `gerber.gerber.aperture-parameter` | warning | An aperture without a number it needs; undefined |
+| `gerber.gerber.coordinate-range` | warning | A coordinate or an aperture scale was clamped |
+| `gerber.gerber.image-transform` | warning | `%MI`, `%IR` or `%AS` ignored |
+| `gerber.gerber.limit` | warning | A limit below was hit |
+| `gerber.gerber.macro` | warning | A macro expression too deep, or an outline with too few vertices |
+| `gerber.gerber.modal-operation` | warning | Coordinates without an operation repeat `D02` or `D03` |
+| `gerber.gerber.no-aperture` | warning | A draw before any aperture is selected |
+| `gerber.gerber.region-flash` | warning | A flash inside a region ignored |
+| `gerber.gerber.step-repeat` | warning | A step and repeat across a block edge not repeated |
+| `gerber.gerber.syntax` | warning | Bytes outside ASCII in a command |
+| `gerber.gerber.unclosed-block` | warning | An aperture block without its end dropped |
+| `gerber.gerber.unclosed-region` | warning | A region without `G37` dropped |
+| `gerber.gerber.undefined-aperture` | warning | A D code that is not defined |
+| `gerber.gerber.unknown-macro` | warning | An aperture that names no macro |
+| `gerber.gerber.unmatched-region-end` | warning | `G37` without `G36` |
+| `gerber.gerber.unsupported-command` | warning | An extended command that is not known |
+| `gerber.gerber.zero-size-draw` | note | Draws of a zero-size aperture kept as paths |
+
+## GT-DIAG-3 Drill files
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `gerber.drill.coordinate-range` | warning | A coordinate was clamped |
+| `gerber.drill.format-from-artwork` | note | The decimal point was moved to fit the artwork |
+| `gerber.drill.layer-pair-ignored` | note | Numbers in a name are not a layer pair of this set |
+| `gerber.drill.limit` | warning | More than `MAX_HOLES` holes |
+| `gerber.drill.no-tools` | warning | Holes without any tool definition |
+| `gerber.drill.outside-artwork` | warning | Holes outside the artwork, and no format that fits |
+| `gerber.drill.undeclared-format` | note | The number format was assumed |
+| `gerber.drill.undefined-tool` | warning | Holes of an undefined tool dropped |
+| `gerber.drill.unsupported` | warning | Program lines that are not drawn |
+
+## GT-DIAG-4 Layers and sets
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `gerber.layers.duplicate-layer` | warning | Two files draw one layer |
+| `gerber.layers.layer-order` | warning | The order of the inner layers is a guess |
+| `gerber.layers.negative-image` | warning | A negative image drawn as positive |
+| `gerber.layers.open-outline` | warning | The board outline does not close |
+| `gerber.layers.outline-from-mechanical` | note | The outline comes from mechanical layer 1 |
+| `gerber.layers.positive-mask` | warning | A mask that shows the material drawn as openings |
+| `gerber.layers.unidentified` | note | Artwork kept on a user layer |
+| `gerber.layers.unknown-file` | note | A file that is none of the formats left out |
+
+## GT-DIAG-5 Netlists
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `gerber.netlist.aligned` | note | The netlist was moved or mirrored to fit the artwork |
+| `gerber.netlist.bad-record` | warning | A line or test record that cannot be read |
+| `gerber.netlist.coarse` | note | Copper is compared on a grid coarser than 40 µm |
+| `gerber.netlist.limit` | note | Too many points away from copper to look around each |
+| `gerber.netlist.misaligned` | warning | Fewer than half the points match the artwork |
+| `gerber.netlist.negative-planes` | note | Negative planes get no nets |
+| `gerber.netlist.open` | note | Nets on copper that nothing joins |
+| `gerber.netlist.outline` | note | The outline comes from `BOARD_EDGE` |
+| `gerber.netlist.several` | warning | More than one netlist |
+| `gerber.netlist.short` | warning | Copper that touches several nets |
+| `gerber.netlist.units` | note or warning | No units (note), or unknown or contradicting ones |
+| `gerber.netlist.unknown-record` | warning | A record kind that is not read |
+| `gerber.netlist.unplaced` | warning | Points that are on no copper |
+
+## GT-DIAG-6 ODB++ jobs
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `odb.components.frame` | warning | Pins of a bottom part fit its package in neither view |
+| `odb.components.mirror` | warning | A mirrored part on the top placed unmirrored |
+| `odb.components.record` | warning | A component without a position left out |
+| `odb.drill.backdrill` | note | A backdrill layer left out |
+| `odb.drill.symbol` | warning | A drill feature whose symbol is neither round nor square |
+| `odb.drill.unsupported` | warning | Drill arcs, surfaces or text left out |
+| `odb.eda.missing` | warning | No `eda/data`: no nets and no pads |
+| `odb.features.bad-record` | warning | A feature that cannot be read |
+| `odb.features.barcode` | warning | Barcodes not drawn |
+| `odb.features.line-symbol` | warning | A line or arc whose symbol is not round or square |
+| `odb.features.resized` | warning | A resized symbol drawn at its own size |
+| `odb.features.symbol-index` | warning | A pad whose symbol number is not defined |
+| `odb.features.unclosed-surface` | warning | A surface without `SE` |
+| `odb.features.unknown-record` | warning | A record that is no feature |
+| `odb.job.damaged-file` | warning | A compressed file that cannot be unpacked |
+| `odb.job.no-board` | error | No step to read |
+| `odb.job.panel` | note | A panel step; its copies are not read |
+| `odb.job.step` | note | Which of several steps was read |
+| `odb.job.too-large` | error | The compressed files pass their limit |
+| `odb.layers.misc` | note | Rows outside the board context not read |
+| `odb.layers.negative-order` | note | Copper after a negative feature kept as graphics |
+| `odb.profile.empty` | warning | A profile without an outline |
+| `odb.profile.missing` | warning | No profile |
+| `odb.symbols.recursive` | warning | A symbol that holds itself or nests too deep |
+| `odb.symbols.too-large` | warning | A symbol, or all placed ones, past a limit |
+| `odb.symbols.unknown` | warning | Symbols that are not known |
+| `odb.vias.shape` | warning | Via lands that are not round drawn as circles |
+
+## GT-LIMIT-1 Limits
+
+A small file can ask for a lot of work (repeats, nested blocks, macros), so every expansion is bounded.
+Past a limit the rest is left out, or drawn more simply, as the requirement of its area says, with one
+diagnostic; an archive is refused.
+
+| Limit | Value | Constant |
+| --- | --- | --- |
+| Coordinates | ±100 m | `COORD_LIMIT` |
+| Objects of one image, copies counted | 2 000 000 | `gerber::MAX_ITEMS` |
+| Objects and segments of one image | 20 000 000 | `gerber::MAX_SEGMENTS` |
+| Pieces and segments of all macro apertures of one image | 2 000 000 | `MAX_MACRO_SEGMENTS` |
+| Depth of a macro expression | 64 | `MAX_EXPRESSION_DEPTH` |
+| Depth of aperture blocks | 32 | `MAX_BLOCK_DEPTH` |
+| Aperture scale | ±1000 | `MAX_APERTURE_SCALE` |
+| Vertices combined for exposure, per image or job | 50 000 000 | `Budget::MAX_VERTICES` |
+| Points swept for convex apertures, per image | 50 000 000 | `MAX_CONVEX_SWEEP_POINTS` |
+| Edges swept for other apertures, per image | 200 000 | `MAX_SWEEP_EDGES` |
+| Holes and slot pieces of one drill file | 1 000 000 | `excellon::MAX_HOLES` |
+| Netlist grid, pixels per layer | 16 000 000 | `MAX_PIXELS` |
+| Search around a netlist point | 5 mm | `MAX_SEARCH` |
+| Pixels searched per layer | 200 000 000 | `MAX_SEARCH_PIXELS` |
+| Bytes of an archive, and of a job's packed files | 1 GiB each | `odb::archive::MAX_UNPACKED` |
+| Files of an archive | 500 000 | `odb::archive::MAX_ENTRIES` |
+| Depth of ODB++ symbols | 8 | `MAX_SYMBOL_DEPTH` |
+| Pieces and segments of one ODB++ symbol | 100 000 | `MAX_SYMBOL_SEGMENTS` |
+| Pieces and segments of all placed ODB++ symbols | 5 000 000 | `MAX_PLACED_SEGMENTS` |
+| Different messages of one code and file | 8 | `MAX_VARIANTS` |
+
+- **1.1** Only `MAX_ITEMS`, `MAX_SEGMENTS`, `MAX_HOLES`, `MAX_UNPACKED` and `MAX_ENTRIES` are public. No limit can
+  be changed by the caller.

@@ -144,7 +144,7 @@ diagnostic; an archive is refused.
 | Aperture scale | ±1000 | `MAX_APERTURE_SCALE` |
 | Vertices combined for exposure, per image or job | 50 000 000 | `Budget::MAX_VERTICES` |
 | Points swept for convex apertures, per image | 20 000 000 | `MAX_CONVEX_SWEEP_POINTS` |
-| Edges swept for other apertures, per image | 200 000 | `MAX_SWEEP_EDGES` |
+| Edges swept for other apertures, times the points of the path, per image | 200 000 | `MAX_SWEEP_EDGES` |
 | Holes and slot pieces of one drill file | 1 000 000 | `excellon::MAX_HOLES` |
 | Netlist grid, pixels per layer | 16 000 000 | `MAX_PIXELS` |
 | Search around a netlist point | 5 mm | `MAX_SEARCH` |

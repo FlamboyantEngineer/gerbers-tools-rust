@@ -59,8 +59,7 @@ const MAX_CONVEX_SWEEP_POINTS: usize = 20_000_000;
 /// Deepest nesting of aperture blocks (`%AB`).
 const MAX_BLOCK_DEPTH: usize = 32;
 /// Most aperture edges one image may sweep for non-convex aperture pieces (macro and block
-/// apertures), counting the copies of each piece at the points of the flattened path as well
-/// as the swept edges. Past it, the rest of the image's such draws only show the aperture at
+/// apertures): the edges of each piece times the points of the flattened path. Past it, the rest of the image's such draws only show the aperture at
 /// their two ends, with one warning.
 const MAX_SWEEP_EDGES: usize = 200_000;
 /// Largest aperture scale (`%LS`) accepted; larger factors are clamped, so that scaled
@@ -906,6 +905,7 @@ impl Plotter {
         let item = Item {
             shape,
             width,
+        // A file of a set may have less than its own limit left.
             filled,
             region: false,
             clear: self.clear,
@@ -1420,9 +1420,9 @@ impl Plotter {
     }
 
     /// The area the polygons of `shapes` cover as they move along `path`: the union of each
-    /// one at each point of the path and of every edge swept along every path segment (for a
-    /// convex one, the hull of its two end copies per segment), which is exact for straight
-    /// paths; arcs are flattened within [`SWEEP_TOLERANCE`]. `None`, with a warning, when it
+    /// one at the start and of the edges that lead its way, swept along every path segment (for
+    /// a convex one, the hull of its two end copies per segment). What a piece covers later it
+    /// entered through such an edge, so this is exact for straight paths; arcs are flattened within [`SWEEP_TOLERANCE`]. `None`, with a warning, when it
     /// takes more work than the image has left.
     fn swept_union(&mut self, shapes: &[Shape], path: &[Point]) -> Option<Vec<Area>> {
         use i_overlay::core::fill_rule::FillRule;
@@ -1475,9 +1475,9 @@ impl Plotter {
             pieces.push((rings, convex));
         }
         // A convex piece sweeps the hull of its two end copies per segment. Another piece needs
-        // a copy at every path point and a quad per edge and segment.
+        // its copy at the start, and at most a quad per edge and segment.
         let convex_cost = convex_points.saturating_mul(2 * (path.len() - 1));
-        let other_cost = other_points.saturating_mul(2 * path.len() - 1);
+        let other_cost = other_points.saturating_mul(path.len());
         if convex_cost > self.convex_sweep_left {
             self.convex_sweep_left = 0;
             self.warnings.warn(
@@ -1510,27 +1510,24 @@ impl Plotter {
                 }
                 continue;
             }
-            for &p in path {
-                subject.push(
-                    rings
-                        .iter()
-                        .map(|r| r.iter().map(|&q| xy(q + p)).collect())
-                        .collect(),
-                );
-            }
+            subject.push(
+                rings
+                    .iter()
+                    .map(|r| r.iter().map(|&q| xy(q + path[0])).collect())
+                    .collect(),
+            );
             for seg in path.windows(2) {
                 let (p, q) = (seg[0], seg[1]);
                 for r in rings {
                     for (k, &u) in r.iter().enumerate() {
                         let w = r[(k + 1) % r.len()];
                         let mut quad = [u + p, w + p, w + q, u + q];
-                        let area = signed_area(&quad);
-                        if area.abs() < 1.0 {
+                        // The area lies to the left of every edge, so an edge that leads
+                        // sweeps clockwise. Behind the others is only what was covered before.
+                        if signed_area(&quad) > -1.0 {
                             continue;
                         }
-                        if area < 0.0 {
-                            quad.reverse();
-                        }
+                        quad.reverse();
                         subject.push(vec![quad.iter().map(|&v| xy(v)).collect()]);
                     }
                 }
@@ -3067,9 +3064,9 @@ mod behaviour_tests {
     #[test]
     fn the_sweep_budget_bounds_the_whole_image() {
         use std::fmt::Write;
-        let mut star = String::from("%FSLAX46Y46*%%MOMM*%%AMSTAR*4,1,400");
-        for k in 0..=400 {
-            let a = std::f64::consts::TAU * f64::from(k % 400) / 400.0;
+        let mut star = String::from("%FSLAX46Y46*%%MOMM*%%AMSTAR*4,1,500");
+        for k in 0..=500 {
+            let a = std::f64::consts::TAU * f64::from(k % 500) / 500.0;
             let r = if k % 2 == 0 { 1.0 } else { 0.6 };
             write!(star, ",{:.4},{:.4}", r * a.cos(), r * a.sin()).unwrap();
         }
@@ -3255,6 +3252,43 @@ mod round8_tests {
                 (i.shape.bbox().width(), i.shape.bbox().height()),
                 (1_000_100, 1_000_000)
             );
+    /// A star of `corners` corners and 1 mm radius drawn along half a circle of 50 mm.
+    fn star_on_an_arc(corners: u32) -> String {
+        let mut t = format!("{HEAD}%AMA*4,1,{corners}");
+        for k in 0..=corners {
+            let turn = f64::from(k % corners) / f64::from(corners);
+            let (sin, cos) = (std::f64::consts::TAU * turn).sin_cos();
+            let r = if k % 2 == 0 { 1.0 } else { 0.6 };
+            write!(t, ",{:.4},{:.4}", r * cos, r * sin).unwrap();
+        }
+        t + ",0*%%ADD10A*%D10*G75*X500000Y0D02*G03X-500000Y0I-500000J0D01*M02*"
+    }
+
+    #[test]
+    fn a_round_macro_on_an_arc_is_drawn_in_full() {
+        let img = read(&star_on_an_arc(200));
+        assert_eq!(limits_hit(&img), [] as [&Warning; 0]);
+        let [item] = img.items.as_slice() else {
+            panic!("{} items", img.items.len());
+        };
+        let Shape::Polygon(band) = &item.shape else {
+            panic!("{:?}", item.shape);
+        };
+        // Half a ring as wide as the star, and half the star at each end: at the start the
+        // half behind the way, at the end the one ahead.
+        assert_eq!(band.holes.len(), 0);
+        let mm2 = signed_area(&band.outline.flatten(SWEEP_TOLERANCE)).abs() / 1e12;
+        // Tips fill the gaps beside them, so the ends lie between a star and a disc.
+        let ends = mm2 - std::f64::consts::PI * 50.0 * 2.0;
+        let star = 100.0 * 0.6 * (std::f64::consts::TAU / 200.0).sin();
+        assert!(ends > star && ends < std::f64::consts::PI, "{ends}");
+        assert_eq!(band.outline.bbox().min.x, Point::from_mm(-51.0, 0.0).x);
+        // Four times the crossings: only the two ends.
+        let img = read(&star_on_an_arc(400));
+        assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
+        assert_eq!(img.items.len(), 2);
+    }
+
         }
     }
 

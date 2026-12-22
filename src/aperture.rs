@@ -10,7 +10,7 @@ use ecad_model::geometry::{Contour, Coord, PathSegment, Point, signed_area};
 use crate::warning::{point, to_coord};
 
 /// Deepest nesting of parentheses and signs in a macro expression.
-pub const MAX_EXPRESSION_DEPTH: usize = 64;
+const MAX_EXPRESSION_DEPTH: usize = 64;
 
 fn too_deep() -> String {
     format!("expression nested deeper than {MAX_EXPRESSION_DEPTH} levels is read as 0")
@@ -285,7 +285,7 @@ impl Macro {
                 if let Some((var, expr)) = rest.split_once('=')
                     && let Ok(n) = var.trim().parse::<u32>()
                 {
-                    let v = eval_checked(expr, &vars).unwrap_or_else(|| {
+                    let v = eval(expr, &vars).unwrap_or_else(|| {
                         problems.push(too_deep());
                         0.0
                     });
@@ -296,7 +296,7 @@ impl Macro {
             let args: Vec<f64> = st
                 .split(',')
                 .map(|a| {
-                    eval_checked(a, &vars).unwrap_or_else(|| {
+                    eval(a, &vars).unwrap_or_else(|| {
                         problems.push(too_deep());
                         0.0
                     })
@@ -599,15 +599,8 @@ fn thermal(center: Point, ro: f64, ri: f64, gap: f64, rotation: f64) -> Vec<Piec
 }
 
 /// Evaluates a macro arithmetic expression: numbers, `$n`, `+ - x X /`, unary minus and
-/// parentheses. An expression nested deeper than [`MAX_EXPRESSION_DEPTH`] gives 0.
-#[allow(clippy::implicit_hasher)]
-pub fn eval(expr: &str, vars: &HashMap<u32, f64>) -> f64 {
-    eval_checked(expr, vars).unwrap_or(0.0)
-}
-
-/// Like [`eval`], but `None` when the expression is nested too deeply.
-#[allow(clippy::implicit_hasher)]
-pub fn eval_checked(expr: &str, vars: &HashMap<u32, f64>) -> Option<f64> {
+/// parentheses. `None` when it is nested deeper than [`MAX_EXPRESSION_DEPTH`].
+fn eval(expr: &str, vars: &HashMap<u32, f64>) -> Option<f64> {
     let tokens: Vec<u8> = expr.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
     let mut e = Eval {
         t: &tokens,
@@ -732,9 +725,9 @@ mod tests {
     #[test]
     fn expressions() {
         let vars: HashMap<u32, f64> = [(1, 2.0), (2, 3.0)].into();
-        assert!((eval("$1x$2+1", &vars) - 7.0).abs() < 1e-12);
-        assert!((eval("-($1+$2)/2", &vars) + 2.5).abs() < 1e-12);
-        assert!((eval("1.5", &vars) - 1.5).abs() < 1e-12);
+        assert!((eval("$1x$2+1", &vars).unwrap() - 7.0).abs() < 1e-12);
+        assert!((eval("-($1+$2)/2", &vars).unwrap() + 2.5).abs() < 1e-12);
+        assert!((eval("1.5", &vars).unwrap() - 1.5).abs() < 1e-12);
     }
 
     #[test]

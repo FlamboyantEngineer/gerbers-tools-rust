@@ -19,19 +19,19 @@ pub const MAX_SEGMENTS: usize = 20_000_000;
 /// Most geometry (pieces plus their outline segments) the macro apertures of one image may
 /// hold: a macro is worked out at every `%AD` that uses it, flashed or not. Past it, further
 /// macro apertures are left undefined, with one warning.
-pub const MAX_MACRO_SEGMENTS: usize = 2_000_000;
+const MAX_MACRO_SEGMENTS: usize = 2_000_000;
 /// Most points one image may sweep for convex aperture pieces (obround, polygon, rectangle
 /// along an arc, octagon macros), counting both end copies of a piece per path segment. Such
 /// a sweep is linear in its input, so the budget is generous; past it, a convex piece sweeps
 /// the hull of its copies at the two ends of the draw, with one warning.
-pub const MAX_CONVEX_SWEEP_POINTS: usize = 50_000_000;
+const MAX_CONVEX_SWEEP_POINTS: usize = 50_000_000;
 /// Deepest nesting of aperture blocks (`%AB`).
-pub const MAX_BLOCK_DEPTH: usize = 32;
+const MAX_BLOCK_DEPTH: usize = 32;
 /// Most aperture edges one image may sweep for non-convex aperture pieces (macro and block
 /// apertures), counting the copies of each piece at the points of the flattened path as well
 /// as the swept edges. Past it, the rest of the image's such pieces only show the aperture at
 /// the two ends of their draws, with one warning.
-pub const MAX_SWEEP_EDGES: usize = 200_000;
+const MAX_SWEEP_EDGES: usize = 200_000;
 /// Largest aperture scale (`%LS`) accepted; larger factors are clamped, so that scaled
 /// apertures stay far inside the coordinate range.
 const MAX_APERTURE_SCALE: f64 = 1_000.0;

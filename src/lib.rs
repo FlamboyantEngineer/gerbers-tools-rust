@@ -12,7 +12,7 @@
 
 #![forbid(unsafe_code)]
 
-pub mod aperture;
+mod aperture;
 pub mod excellon;
 pub mod gerber;
 mod groups;

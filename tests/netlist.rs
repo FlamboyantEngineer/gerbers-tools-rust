@@ -255,7 +255,7 @@ fn a_clearance_separates_the_two_ends_of_a_single_trace() {
             },
         ])
     };
-    let d = read(drawing);
+    let d = read(&format!("{drawing}M02*"));
     assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
     let b = d.board.unwrap();
     let net = |i: usize| b.graphics[i].net.map(|n| b.nets[n].name.as_str());

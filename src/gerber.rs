@@ -197,6 +197,9 @@ struct Plotter {
     sweep_left: Budget,
     /// Points convex sweeps may still use (see [`MAX_CONVEX_SWEEP_POINTS`]).
     convex_sweep_left: usize,
+    /// Whether a unit and a number format are declared, or their absence was noted.
+    unit_known: bool,
+    format_known: bool,
     image_negative: bool,
     /// The last operation code (1, 2 or 3), repeated by blocks with coordinates only.
     last_op: i32,
@@ -321,6 +324,8 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
         exposure_left: limits.exposure,
         sweep_left: limits.sweep,
         convex_sweep_left: limits.convex_sweep_points,
+        unit_known: false,
+        format_known: false,
         to_nm: NM_PER_INCH,
         format_x: (2, 4),
         format_y: (2, 4),
@@ -357,8 +362,15 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
         warnings: Warnings::default(),
         out: Image::default(),
     };
-    p.run(warning::strip_bom(bytes));
+    let bytes = warning::strip_bom(bytes);
+    let ended = p.run(bytes);
     p.finish_step_repeat();
+    if !ended && !bytes.trim_ascii().is_empty() {
+        p.warnings.warn(
+            "gerber.gerber.no-end",
+            "the file ends without M02; its end may be missing",
+        );
+    }
     if p.region.is_some() {
         p.warnings.warn(
             "gerber.gerber.unclosed-region",
@@ -389,7 +401,8 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
 }
 
 impl Plotter {
-    fn run(&mut self, bytes: &[u8]) {
+    /// Reads the commands up to the end of the program: false when there is none.
+    fn run(&mut self, bytes: &[u8]) -> bool {
         let mut i = 0;
         while i < bytes.len() {
             match bytes[i] {
@@ -410,12 +423,13 @@ impl Plotter {
                         .map_or(bytes.len(), |e| i + e);
                     let word = bytes[i..end].trim_ascii();
                     if !word.is_empty() && self.word(word) {
-                        return;
+                        return true;
                     }
                     i = end + 1;
                 }
             }
         }
+        false
     }
 
     /// One `%…%` block, which may hold several `*`-terminated commands. A macro definition
@@ -446,6 +460,26 @@ impl Plotter {
         );
     }
 
+    /// Names a command whose value cannot be read, and what is done instead.
+    fn unreadable(&mut self, cmd: &str, instead: &str) {
+        let shown: String = cmd.chars().take(40).collect();
+        self.warnings.warn(
+            "gerber.gerber.unreadable-command",
+            format!("%{shown}% cannot be read; {instead}"),
+        );
+    }
+
+    /// Notes once that sizes are used before the file declares their unit.
+    fn need_unit(&mut self) {
+        if !self.unit_known {
+            self.unit_known = true;
+            self.warnings.info(
+                "gerber.gerber.undeclared-format",
+                "no unit (%MO) before the first size or coordinate; read as inches",
+            );
+        }
+    }
+
     fn command(&mut self, cmd: &str) {
         let Some(code) = cmd.get(..2) else {
             self.unsupported(cmd);
@@ -467,14 +501,21 @@ impl Plotter {
                 if let Some(x) = digits('X') {
                     self.format_x = x;
                     self.format_y = digits('Y').unwrap_or(x);
+                } else {
+                    self.unreadable(cmd, "the number format stays as it was");
                 }
+                self.format_known = true;
             }
             "MO" => {
                 self.to_nm = if rest.starts_with("MM") {
                     NM_PER_MM
                 } else {
+                    if !rest.starts_with("IN") {
+                        self.unreadable(cmd, "the unit is taken to be the inch");
+                    }
                     NM_PER_INCH
-                }
+                };
+                self.unit_known = true;
             }
             "AD" => self.define_aperture(rest),
             "LP" => self.clear = rest.starts_with('C'),
@@ -482,9 +523,20 @@ impl Plotter {
                 self.mirror_x = rest.contains('X');
                 self.mirror_y = rest.contains('Y');
             }
-            "LR" => self.rotation = finite(rest).unwrap_or(0.0),
+            "LR" => {
+                let rotation = finite(rest);
+                if rotation.is_none() {
+                    self.unreadable(cmd, "apertures are not rotated");
+                }
+                self.rotation = rotation.unwrap_or(0.0);
+            }
             "LS" => {
-                let scale = finite(rest).unwrap_or(1.0);
+                // A scale of 0 would make every aperture vanish.
+                let scale = finite(rest).filter(|s| *s != 0.0);
+                if scale.is_none() {
+                    self.unreadable(cmd, "apertures are not scaled");
+                }
+                let scale = scale.unwrap_or(1.0);
                 if scale.abs() > MAX_APERTURE_SCALE {
                     self.warnings.warn(
                         "gerber.gerber.coordinate-range",
@@ -572,6 +624,7 @@ impl Plotter {
                 {
                     self.finish_step_repeat();
                 }
+                // The content of a block without a readable number is dropped here.
                 if let Some((Some(d), items)) = self.stack.pop() {
                     self.blocks.push(items);
                     self.forget_aperture(d);
@@ -579,7 +632,15 @@ impl Plotter {
                         .insert(d, Aperture::Block(self.blocks.len() - 1));
                 }
             }
-        } else if let Some(d) = rest.strip_prefix('D').and_then(|d| d.parse().ok()) {
+        } else {
+            let d = rest.strip_prefix('D').and_then(|d| d.parse().ok());
+            if d.is_none() {
+                let shown: String = rest.chars().take(40).collect();
+                self.warnings.warn(
+                    "gerber.gerber.aperture-parameter",
+                    format!("%AB{shown}% has no readable number; the block is dropped"),
+                );
+            }
             if self.stack.len() > MAX_BLOCK_DEPTH {
                 self.ignored_blocks += 1;
                 self.warnings.warn(
@@ -588,7 +649,7 @@ impl Plotter {
                 );
                 return;
             }
-            self.stack.push((Some(d), Vec::new()));
+            self.stack.push((d, Vec::new()));
         }
     }
 
@@ -597,6 +658,11 @@ impl Plotter {
         let rest = rest.strip_prefix('D').unwrap_or(rest);
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
         let Ok(d) = rest[..digits].parse::<i32>() else {
+            let shown: String = rest.chars().take(40).collect();
+            self.warnings.warn(
+                "gerber.gerber.aperture-parameter",
+                format!("%ADD{shown}% has no readable number; aperture left undefined"),
+            );
             return;
         };
         // A bad replacement must not leave the previous pad or its cached
@@ -631,6 +697,7 @@ impl Plotter {
                 format!("negative hole size in D{d}; drawn without the hole"),
             );
         }
+        self.need_unit();
         let nm = |i: usize| vals.get(i).map(|v| to_coord(v * self.to_nm));
         let ap = match name {
             "C" => Aperture::Circle {
@@ -851,6 +918,13 @@ impl Plotter {
     /// One word block such as `G01X100Y200D01`. Returns true at the end of the program.
     fn word(&mut self, w: &[u8]) -> bool {
         let mut w = w;
+        // A sequence number.
+        if let [b'N' | b'n', rest @ ..] = w {
+            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                w = rest[digits..].trim_ascii_start();
+            }
+        }
         // Deprecated prefixes and modes.
         for prefix in [b"G54", b"G55"] {
             if let Some(r) = w.strip_prefix(prefix) {
@@ -871,12 +945,9 @@ impl Plotter {
             }
             return false;
         }
-        if w == b"M02" || w == b"M00" {
-            // End of program: gerbview stops reading here too.
-            return true;
-        }
-        if w == b"M01" {
-            return false;
+        if let Some(m) = w.strip_prefix(b"M").and_then(warning::int::<u32>) {
+            // `M02`, `M00` and their short forms end the program: gerbview stops there too.
+            return m == 0 || m == 2;
         }
         let mut x = None;
         let mut y = None;
@@ -901,8 +972,10 @@ impl Plotter {
                     37 => self.end_region(),
                     74 => self.multi_quadrant = false,
                     75 => self.multi_quadrant = true,
-                    70 => self.to_nm = NM_PER_INCH,
-                    71 => self.to_nm = NM_PER_MM,
+                    unit @ (70 | 71) => {
+                        self.to_nm = if unit == 70 { NM_PER_INCH } else { NM_PER_MM };
+                        self.unit_known = true;
+                    }
                     90 => self.incremental = false,
                     91 => self.incremental = true,
                     _ => {}
@@ -911,7 +984,14 @@ impl Plotter {
                 b'Y' => y = Some(self.coord(num, self.image_scale.1, self.format_y)),
                 b'I' => i = Some(self.coord(num, self.image_scale.0, self.format_x)),
                 b'J' => j = Some(self.coord(num, self.image_scale.1, self.format_y)),
-                b'D' => d = warning::int::<i32>(num),
+                b'D' => match warning::int::<i32>(num) {
+                    // The aperture holds for an operation in the same block.
+                    Some(n) if n >= 10 => {
+                        self.aperture = Some(n);
+                        d = d.or(Some(n));
+                    }
+                    n => d = n,
+                },
                 0 => self.warnings.warn(
                     "gerber.gerber.syntax",
                     "bytes outside ASCII in a command are ignored",
@@ -978,7 +1058,6 @@ impl Plotter {
                 self.pos = target;
                 self.flash(self.image_point(target));
             }
-            Some(n) if n >= 10 => self.aperture = Some(n),
             _ => {}
         }
         false
@@ -987,6 +1066,14 @@ impl Plotter {
     /// Decodes a coordinate and applies the deprecated `%SF` scale factor of its axis.
     fn coord(&mut self, s: &[u8], scale: f64, digits: (usize, usize)) -> Coord {
         let v = warning::fixed_point(s, digits.0, digits.1, self.omit_trailing);
+        self.need_unit();
+        if !self.format_known && !s.contains(&b'.') {
+            self.format_known = true;
+            self.warnings.info(
+                "gerber.gerber.undeclared-format",
+                "no number format (%FS) before the first coordinate; read as 2.4",
+            );
+        }
         let nm = v * self.to_nm * scale;
         if nm.abs() > COORD_LIMIT as f64 {
             self.warnings.warn(
@@ -1107,7 +1194,7 @@ impl Plotter {
             }
             return;
         }
-        let width = to_coord(ap.draw_width() as f64 * self.scale);
+        let width = to_coord(ap.draw_width() as f64 * self.scale.abs());
         match arc {
             None if from == to => {
                 if matches!(ap, Aperture::Circle { .. }) {
@@ -1572,7 +1659,7 @@ impl Plotter {
                 let source = &self.blocks[b][k];
                 let mut it = source.mapped(|s| self.place(s, at));
                 if it.width > 0 {
-                    it.width = to_coord(it.width as f64 * self.scale);
+                    it.width = to_coord(it.width as f64 * self.scale.abs());
                 }
                 it.clear ^= self.clear;
                 if it.net.is_none() {
@@ -1862,35 +1949,39 @@ fn sweep(from: Point, to: Point, center: Point, ccw: bool) -> f64 {
     }
 }
 
-/// Decodes the `\uXXXX` escapes of an X2 attribute field (the writer escapes `\ % * ,` and,
-/// in KiCad, every non-ASCII character). A UTF-16 surrogate pair becomes one character; a
-/// control character is dropped, as in gerbview; a malformed escape stays as written.
+/// Decodes the `\uXXXX` and `\UXXXXXXXX` escapes of an X2 attribute field (the writer escapes
+/// `\ % * ,` and, in KiCad, every non-ASCII character). A UTF-16 surrogate pair becomes one
+/// character; a control character is dropped, as in gerbview; a malformed escape stays as
+/// written.
 fn x2_unescape(text: &str) -> String {
-    fn unit(s: &str) -> Option<u32> {
-        let hex = s.strip_prefix("\\u")?.get(..4)?;
+    /// The value and the length of the escape `s` starts with.
+    fn unit(s: &str) -> Option<(u32, usize)> {
+        let (hex, len) = if let Some(hex) = s.strip_prefix("\\u") {
+            (hex.get(..4)?, 6)
+        } else {
+            (s.strip_prefix("\\U")?.get(..8)?, 10)
+        };
         hex.bytes()
             .all(|b| b.is_ascii_hexdigit())
             .then(|| u32::from_str_radix(hex, 16).ok())
             .flatten()
-    }
-    if !text.contains("\\u") {
-        return text.to_owned();
+            .map(|code| (code, len))
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find("\\u") {
+    while let Some(at) = rest.find('\\') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(hi) = unit(rest) else {
+        let Some((hi, mut used)) = unit(rest) else {
             out.push('\\');
             rest = &rest[1..];
             continue;
         };
-        let mut used = 6;
         let code = if (0xD800..0xDC00).contains(&hi)
-            && let Some(lo) = unit(&rest[6..]).filter(|lo| (0xDC00..0xE000).contains(lo))
+            && let Some((lo, more)) =
+                unit(&rest[used..]).filter(|(lo, _)| (0xDC00..0xE000).contains(lo))
         {
-            used = 12;
+            used += more;
             0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
         } else {
             hi
@@ -2261,6 +2352,7 @@ mod robustness_tests {
         for k in 0..50 {
             write!(text, "X{k}0000Y0D01*").unwrap();
         }
+        text.push_str("M02*");
         let img = read(&text);
         assert_eq!(img.warnings.len(), 1);
         assert_eq!(img.warnings[0].count, 50);
@@ -2270,6 +2362,7 @@ mod robustness_tests {
         for d in 10..110 {
             write!(text, "D{d}*X0Y0D03*").unwrap();
         }
+        text.push_str("M02*");
         let img = read(&text);
         assert!(img.warnings.len() < 10, "{:?}", img.warnings);
         let all: usize = img.warnings.iter().map(|w| w.count + w.others).sum();

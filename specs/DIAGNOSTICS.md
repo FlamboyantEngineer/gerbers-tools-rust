@@ -33,6 +33,9 @@
 | `gerber.gerber.unmatched-region-end` | warning | `G37` without `G36` |
 | `gerber.gerber.unsupported-command` | warning | An extended command that is not known |
 | `gerber.gerber.zero-size-draw` | note | Draws of a zero-size aperture kept as paths |
+| `gerber.gerber.no-end` | warning | The file ends without `M02`; its end may be missing |
+| `gerber.gerber.undeclared-format` | note | No unit or no number format; inches or 2.4 assumed |
+| `gerber.gerber.unreadable-command` | warning | `FS`, `MO`, `LR` or `LS` with a value that cannot be read |
 
 ## GT-DIAG-3 Drill files
 

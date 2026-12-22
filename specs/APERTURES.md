@@ -8,7 +8,8 @@ Code: `src/aperture.rs` (shapes, macros, exposure) and `src/gerber.rs` (definiti
   `X`, in file units. Defining a number again replaces the aperture for later objects only.
 - **1.2** `C` needs a diameter, `R` and `O` a width and a height, `P` an outer diameter and a number of
   vertices. A missing or unreadable modifier gives `gerber.gerber.aperture-parameter`, and the number
-  is left undefined, even when it was defined before.
+  is left undefined, even when it was defined before. So does a negative size. A definition or a block
+  (`%AB`) whose D number cannot be read gives the same warning and is dropped, a block with its content.
 - **1.3** Empty optional modifiers read as 0, and trailing `X` signs are dropped.
 - **1.4** A template that is no standard letter names a macro. An unknown name gives
   `gerber.gerber.unknown-macro`. A macro must be defined before it is used.

@@ -73,18 +73,19 @@
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `gerber.netlist.aligned` | note | The netlist was moved or mirrored to fit the artwork |
-| `gerber.netlist.bad-record` | warning | A line or test record that cannot be read |
+| `gerber.netlist.bad-record` | warning | A line or test record that cannot be read, or a conductor without a layer |
 | `gerber.netlist.coarse` | note | Copper is compared on a grid coarser than 40 µm |
-| `gerber.netlist.limit` | note | Too many points away from copper to look around each |
+| `gerber.netlist.limit` | note or warning | Too many points away from copper to look around each, or a layer compared on a coarser grid (note); copper left without nets (warning) |
 | `gerber.netlist.misaligned` | warning | Fewer than half the points match the artwork |
 | `gerber.netlist.negative-planes` | note | Negative planes get no nets |
 | `gerber.netlist.open` | note | Nets on copper that nothing joins |
-| `gerber.netlist.outline` | note | The outline comes from `BOARD_EDGE` |
+| `gerber.netlist.outline` | note or warning | The outline comes from `BOARD_EDGE` (note), or parts of it do not close |
 | `gerber.netlist.several` | warning | More than one netlist |
 | `gerber.netlist.short` | warning | Copper that touches several nets |
 | `gerber.netlist.units` | note or warning | No units (note), or unknown or contradicting ones |
 | `gerber.netlist.unknown-record` | warning | A record kind that is not read |
 | `gerber.netlist.unplaced` | warning | Points that are on no copper |
+| `gerber.netlist.split` | note or warning | Objects cut into parts, some not named (note) or on different nets |
 
 ## GT-DIAG-6 ODB++ jobs
 
@@ -151,6 +152,10 @@ diagnostic; an archive is refused.
 | The same, per image (exposure and draws apart) or job | 4 000 000 | `Budget::MAX_CROSSINGS` |
 | Pairs of edges looked at to find them, per image (apart) or job | 400 000 000 | `Budget::MAX_PAIRS` |
 | All limits of one image, for the Gerber files read with one `gerber::SetBudget` | 4 times | `SET_FILES` |
+| Pixels painted for the netlist, all layers of a set | 4 000 000 000 | `MAX_PAINT` |
+| Grid of a layer over that budget | 200 µm | `MAX_RAISED_PITCH` |
+| Parts of copper objects on islands, per set | 10 000 000 | `MAX_PARTS` |
+| Artwork positions tried for the shift of a netlist | 50 000 | `MAX_ANCHORS` |
 
 - **1.1** Only `MAX_ITEMS`, `MAX_SEGMENTS`, `MAX_HOLES`, `MAX_UNPACKED` and `MAX_ENTRIES` are public. No limit can
   be changed by the caller.

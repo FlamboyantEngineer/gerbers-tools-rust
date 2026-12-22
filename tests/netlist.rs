@@ -256,7 +256,9 @@ fn a_clearance_separates_the_two_ends_of_a_single_trace() {
         ])
     };
     let d = read(&format!("{drawing}M02*"));
-    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    // Its net cannot be told, which is said once.
+    let codes: Vec<&str> = d.diagnostics.iter().map(|d| d.code.as_ref()).collect();
+    assert_eq!(codes, ["gerber.netlist.split"], "{:?}", d.diagnostics);
     let b = d.board.unwrap();
     let net = |i: usize| b.graphics[i].net.map(|n| b.nets[n].name.as_str());
     assert_eq!(net(0), Some("LEFT"));
@@ -329,11 +331,14 @@ fn erased_x2_copper_does_not_seed_later_artwork() {
 fn shifted_board_edges_use_the_measured_translation() {
     let ipc = "P  UNITS CUST 1\n\
         327SIG              R1    -1          A01X+011018Y+011026X0600Y0600R000 S0\n\
+        327SIG              R1    -2          A01X+012018Y+011026X0600Y0600R000 S0\n\
+        327SIG              R2    -1          A01X+011018Y+012526X0600Y0600R000 S0\n\
         389BOARD_EDGE        X0100 X10018Y10026 X13018 Y13026 X10018 Y10026\n999\n";
     let d = read_set(&[
         SourceFile {
             name: "b.gtl",
-            text: "%FSLAX33Y33*%%MOMM*%%ADD10C,0.6*%D10*X1000Y1000D03*M02*",
+            text: "%FSLAX33Y33*%%MOMM*%%ADD10C,0.6*%D10*X1000Y1000D03*X2000Y1000D03*\
+                X1000Y2500D03*M02*",
         },
         SourceFile {
             name: "b.ipc",

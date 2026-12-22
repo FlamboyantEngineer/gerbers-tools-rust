@@ -3,14 +3,14 @@
 //! Gerber artwork has no connectivity, and only X2 files carry net names. A netlist names the
 //! net at each pad and via position, so the reader:
 //!
-//! 1. Checks that the netlist lines up with the artwork (pad and via positions against flash
+//! 1. Checks that each netlist lines up with the artwork (pad and via positions against flash
 //!    centres and drill holes). When it does not, it looks for the shift, and a mirror in X or
 //!    Y, that makes them line up, and says so.
 //! 2. Rasterises each positive copper layer, in file order (clear items erase), at a pitch fine
 //!    enough for usual clearances, and joins items that overlap or touch into islands.
 //! 3. Joins islands on different layers through plated holes.
 //! 4. Seeds the islands with the net at each test point (on its access side, or on every layer
-//!    for a plated through hole), at each vertex of a conductor record, and with the X2 net of
+//!    of a plated hole, there with the reach of the hole itself), at each vertex of a conductor record, and with the X2 net of
 //!    items that already have one.
 //! 5. Gives each copper item without a net the net of its island, when the island has one net.
 //!    An island with more than one net is reported as a short and left without a net; a net
@@ -19,10 +19,10 @@
 //! Negative planes are left as they are: their items are removed copper.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ecad_model::board::{Board, Graphic, NetInterner};
-use ecad_model::geometry::{BBox, Coord, Shape};
+use ecad_model::geometry::{BBox, Contour, Coord, PathSegment, Shape};
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::{Diagnostic, Point, outline};
 
@@ -43,6 +43,168 @@ const MAX_SEARCH: Coord = 5_000_000;
 /// Most pixels looked at around test points and holes on one layer (about 0.2 s). Past it only
 /// the pixels next to a point are looked at.
 const MAX_SEARCH_PIXELS: usize = 200_000_000;
+
+/// Most work spent on painting the copper of a set, in pixels visited (about 6 s, and far more
+/// than real artwork needs, whose objects hardly overlap).
+const MAX_PAINT: f64 = 4.0e9;
+/// What the outline of one stroke segment costs, in pixels.
+const STROKE_COST: f64 = 1_000.0;
+/// What one object costs whatever its size, in pixels.
+const OBJECT_COST: f64 = 300.0;
+/// What one edge costs on each pixel row it crosses, in pixels.
+const EDGE_COST: f64 = 8.0;
+/// The coarsest pitch that [`MAX_PAINT`] may lead to. Coarser than this, separate pads run
+/// together and the layer is left out instead.
+const MAX_RAISED_PITCH: f64 = 200_000.0;
+/// Most parts of copper objects remembered for a set (16 bytes each): each object counts once for
+/// each island it is on.
+const MAX_PARTS: usize = 10_000_000;
+
+/// Most pairs of nets kept to name examples of split objects.
+const MAX_SPLIT_PAIRS: usize = 1_000;
+
+/// How many different pads or holes must agree before a netlist is shifted. Any one or two
+/// points can be laid on some pads.
+const MIN_AGREEING: usize = 3;
+/// The same for a mirrored netlist, which has more ways to fit by chance.
+const MIN_AGREEING_MIRRORED: usize = 4;
+/// Most artwork positions kept for one 0.1 mm cell of a [`PointSet`]. Only stacked copies have
+/// more.
+const MAX_PER_CELL: usize = 64;
+/// Artwork positions tried for the shift of one netlist, and the number of netlists that may
+/// try so many. With more netlists each tries fewer.
+const MAX_ANCHORS: usize = 50_000;
+const FULL_SEARCHES: usize = 8;
+
+/// A place where a netlist names a net.
+struct Seed<'a> {
+    layer: Layer,
+    at: Point,
+    /// Copper this near belongs to the point.
+    near: Coord,
+    /// Copper this near is used when the point has none within `near` on any layer.
+    far: Coord,
+    net: &'a str,
+}
+
+/// A plated hole.
+struct Plated {
+    at: Point,
+    radius: Coord,
+    span: LayerSpan,
+}
+
+/// Whether a record names copper. A tooling hole does not. An unplated hole does when it has a
+/// land, which then has a net of its own; the hole joins no layers.
+fn electrical(p: &TestPoint) -> bool {
+    p.kind % 100 != 67
+        && p.hole
+            .is_none_or(|h| h.plated != Some(false) || p.size.0.max(p.size.1) > h.diameter)
+}
+
+fn unplated(p: &TestPoint) -> bool {
+    p.hole.is_some_and(|h| h.plated == Some(false))
+}
+
+/// The copper and holes that test points are laid on.
+struct Stack<'b> {
+    count: u8,
+    positive: &'b [Layer],
+    holes: &'b [Plated],
+    hole_set: PointSet,
+}
+
+impl Stack<'_> {
+    /// Adds the seeds of one test point that lies at `at` on the board. `physical_access` says that
+    /// the netlist counts layers through the stack.
+    fn seed_point<'a>(
+        &self,
+        p: &TestPoint,
+        net: &'a str,
+        at: Point,
+        physical_access: bool,
+        seeds: &mut Vec<Seed<'a>>,
+    ) {
+        let count = self.count;
+        // A round land is written with Y size 0 (KiCad's rule), so the X size is its diameter.
+        let (sx, sy) = p.size;
+        let land = if sy == 0 { sx } else { sx.min(sy) }.max(0) / 2;
+        let mut add = |layer, near, far| {
+            seeds.push(Seed {
+                layer,
+                at,
+                near,
+                far,
+                net,
+            });
+        };
+        let hole = p.hole.map_or(0, |h| h.diameter.max(0) / 2);
+        let ends = [Layer::TOP_COPPER, Layer::BOTTOM_COPPER];
+        if unplated(p) && p.access.is_none_or(|a| a == 0) {
+            // The land may be on one side only, so the other must not reach for copper around it.
+            for layer in ends {
+                add(layer, hole, land.max(hole));
+            }
+            return;
+        }
+        // Layers the access code can mean.
+        let access: Vec<Layer> = match p.access {
+            None | Some(0 | 1) => vec![Layer::TOP_COPPER],
+            // Some writers use 2 for the back of any stack.
+            Some(2) if !physical_access => {
+                let mut layers = vec![Layer::BOTTOM_COPPER];
+                if p.kind % 100 != 27 && !unplated(p) && count > 2 {
+                    layers.push(crate::copper_number(2, count));
+                }
+                layers
+            }
+            Some(n) if n <= count => vec![crate::copper_number(n, count)],
+            Some(_) => Vec::new(),
+        };
+        if unplated(p) || p.hole.is_none() && p.kind % 100 == 27 {
+            for layer in access {
+                add(layer, land, land);
+            }
+            return;
+        }
+        // A plated hole. On the layers inside the board it can touch copper with its wall only: its
+        // land may have been left out there, and the copper around it is then another net's.
+        let mut here: Vec<&Plated> = self.hole_set.within(at).map(|k| &self.holes[k]).collect();
+        let hole = if hole > 0 {
+            hole
+        } else {
+            here.iter().map(|h| h.radius).max().unwrap_or(0)
+        };
+        let spans: Vec<LayerSpan> = if let Some((from, to)) = p.span {
+            if from > count {
+                return;
+            }
+            vec![LayerSpan {
+                from: crate::copper_number(from, count),
+                to: crate::copper_number(to, count),
+            }]
+        } else if p.is_through() {
+            vec![LayerSpan::THROUGH]
+        } else {
+            // The access code says where a probe can touch. The drilled hole says where it goes.
+            here.retain(|h| access.iter().any(|&l| h.span.contains(l)));
+            here.iter().map(|h| h.span).collect()
+        };
+        if spans.is_empty() {
+            for &layer in &access {
+                let end = ends.contains(&layer) || access.len() == 1;
+                add(layer, hole, if end { land.max(hole) } else { hole });
+            }
+            return;
+        }
+        for &layer in self.positive {
+            if spans.iter().any(|s| s.contains(layer)) {
+                let end = spans.iter().any(|s| s.from == layer || s.to == layer);
+                add(layer, hole, if end { land.max(hole) } else { hole });
+            }
+        }
+    }
+}
 
 /// Assigns the nets of `netlists` to the copper graphics of `board` and adds the netlist's
 /// diagnostics. Return the IPC names that were unambiguously reconciled to X2 nets.
@@ -66,96 +228,102 @@ pub(crate) fn assign<'a>(
             format!("{file}: more than one netlist; all are used"),
         ));
     }
-    let electrical =
-        |p: &TestPoint| p.kind % 100 != 67 && p.hole.is_none_or(|h| h.plated != Some(false));
-    let points: Vec<&TestPoint> = netlists
-        .iter()
-        .flat_map(|(_, n)| &n.points)
-        .filter(|p| electrical(p))
-        .collect();
     let count = board.copper_layer_count.max(1);
+    // Plated holes join the layers they cross.
+    let holes: Vec<Plated> = board
+        .holes
+        .iter()
+        // A plated slot also connects the lands at its centre.
+        .filter(|h| h.drill.plated)
+        .map(|h| Plated {
+            at: h.position,
+            radius: h.drill.diameter / 2,
+            span: h.span.unwrap_or(LayerSpan::THROUGH),
+        })
+        .collect();
 
-    // 1. Alignment.
-    let transform = align(board, &points, &file, diagnostics);
-    let map = |p: Point| transform.apply(p);
+    // 1. Alignment, of each file by itself.
+    let anchors = anchors(board);
+    let anchor_set = PointSet::new(anchors.iter().copied());
+    let tried = (MAX_ANCHORS * FULL_SEARCHES / netlists.len().max(FULL_SEARCHES)).max(1);
+    let transforms: Vec<Transform> = netlists
+        .iter()
+        .map(|(name, n)| {
+            let points: Vec<&TestPoint> = n.points.iter().filter(|p| electrical(p)).collect();
+            align(&anchors, &anchor_set, tried, &points, name, diagnostics)
+        })
+        .collect();
 
-    // Seeds: (layer, point, search radius, net).
-    let mut seeds: Vec<(Layer, Point, Coord, &str)> = Vec::new();
+    let mut seeds: Vec<Seed<'a>> = Vec::new();
     let positive: Vec<Layer> = copper_layers(board);
-    let mut unplaced = Vec::new();
-    for (_, netlist) in netlists {
+    let stack = Stack {
+        count,
+        positive: &positive,
+        holes: &holes,
+        hole_set: PointSet::new(holes.iter().map(|h| h.at)),
+    };
+    // The seeds of each point.
+    let mut ranges = Vec::new();
+    for ((_, netlist), transform) in netlists.iter().zip(&transforms) {
         // Some writers use A02 for the back regardless of stack size. Only
         // in-range surface accesses in this file establish physical numbering.
         // A buried via or tooling hole is not evidence about SMD numbering.
         let physical_access = netlist.points.iter().any(|p| {
-            p.kind % 100 == 27 && electrical(p) && p.access.is_some_and(|a| a > 2 && a <= count)
+            p.kind % 100 == 27 && !unplated(p) && p.access.is_some_and(|a| a > 2 && a <= count)
         });
         for p in netlist.points.iter().filter(|p| electrical(p)) {
             let Some(net) = p.net.as_deref() else {
                 continue;
             };
-            let at = map(p.position);
-            // A round land is written with Y size 0 (KiCad's rule), so the X size is its diameter.
-            let (sx, sy) = p.size;
-            let land = if sy == 0 { sx } else { sx.min(sy) }.max(0) / 2;
+            let at = transform.apply(p.position);
             let first = seeds.len();
-            let drilled = p.hole.is_some_and(|h| h.plated != Some(false));
-            if let Some((from, to)) = p.span.filter(|_| drilled) {
-                // A blind or buried via: every copper layer it spans.
-                let radius = land.max(p.hole.map_or(0, |h| h.diameter / 2));
-                let layers = (from..=to.min(count))
-                    .map(|n| crate::copper_number(n, count))
-                    .filter(|l| positive.contains(l));
-                seeds.extend(layers.map(|l| (l, at, radius, net)));
-            } else if p.is_through() {
-                let radius = land.max(p.hole.map_or(0, |h| h.diameter / 2));
-                seeds.extend(positive.iter().map(|&l| (l, at, radius, net)));
-            } else if p.access.is_none_or(|n| n <= count) {
-                let layer = match p.access {
-                    Some(1) | None => Layer::TOP_COPPER,
-                    Some(2) if p.kind % 100 == 27 && !physical_access => Layer::BOTTOM_COPPER,
-                    Some(n) => crate::copper_number(n, count),
-                };
-                seeds.push((layer, at, land, net));
+            stack.seed_point(p, net, at, physical_access, &mut seeds);
+            ranges.push(first..seeds.len());
+        }
+    }
+    let mut without_layer = 0;
+    for ((_, netlist), transform) in netlists.iter().zip(&transforms) {
+        for c in &netlist.conductors {
+            let Some(net) = c.net.as_deref() else {
+                continue;
+            };
+            if c.layer > count {
+                continue;
             }
-            unplaced.push(first..seeds.len());
+            // Only a board of one layer says which one it is.
+            if c.layer == 0 && count > 1 {
+                without_layer += 1;
+                continue;
+            }
+            let layer = crate::copper_number(c.layer.max(1), count);
+            for path in &c.paths {
+                seeds.extend(path.iter().map(|&p| Seed {
+                    layer,
+                    at: transform.apply(p),
+                    near: c.width / 2,
+                    far: c.width / 2,
+                    net,
+                }));
+            }
         }
     }
-    for c in netlists.iter().flat_map(|(_, n)| &n.conductors) {
-        let Some(net) = c.net.as_deref() else {
-            continue;
-        };
-        if c.layer > count {
-            continue;
-        }
-        let layer = crate::copper_number(c.layer.max(1), count);
-        for path in &c.paths {
-            seeds.extend(path.iter().map(|&p| (layer, map(p), c.width / 2, net)));
-        }
+    if without_layer > 0 {
+        diagnostics.push(Diagnostic::warning(
+            "gerber.netlist.bad-record",
+            format!("{file}: {without_layer} conductor record(s) without a layer give no net"),
+        ));
     }
-
-    // Plated holes join the layers they cross.
-    let holes: Vec<(Point, Coord, LayerSpan)> = board
-        .holes
-        .iter()
-        // A plated slot also connects the lands at its centre.
-        .filter(|h| h.drill.plated)
-        .map(|h| {
-            (
-                h.position,
-                h.drill.diameter / 2,
-                h.span.unwrap_or(LayerSpan::THROUGH),
-            )
-        })
-        .collect();
 
     // 2. Rasterise each layer and answer the seed and hole queries on it.
     let mut islands = UnionFind::default();
     // Contiguous entries for each graphic, one per surviving copper island.
     let mut coverage = Vec::new();
-    let mut seed_owner: Vec<Option<usize>> = vec![None; seeds.len()];
+    let mut seed_owner: Vec<Option<Found>> = vec![None; seeds.len()];
     let mut hole_owners = vec![None; holes.len()];
-    let pitch = pitch(board, &positive);
+    let pitches = pitches(board, &positive);
+    let base = pitch(board, &positive);
+    let used = || pitches.iter().flatten().copied();
+    let pitch = used().fold(MIN_PITCH, f64::max);
     if pitch > COARSE_PITCH {
         diagnostics.push(Diagnostic::info(
             "gerber.netlist.coarse",
@@ -166,21 +334,43 @@ pub(crate) fn assign<'a>(
             ),
         ));
     }
+    let raised = used().filter(|&p| p > base).count();
+    if raised > 0 {
+        diagnostics.push(Diagnostic::info(
+            "gerber.netlist.limit",
+            format!(
+                "{file}: {raised} copper layer(s) have so many large overlapping objects that \
+                 they are compared at a grid of up to {:.0} µm",
+                pitch / 1000.0
+            ),
+        ));
+    }
+    let skipped = pitches.iter().filter(|p| p.is_none()).count();
+    if skipped > 0 {
+        diagnostics.push(Diagnostic::warning(
+            "gerber.netlist.limit",
+            format!(
+                "{file}: {skipped} copper layer(s) have too many overlapping objects to compare \
+                 and get no nets"
+            ),
+        ));
+    }
+    let mut parts_limited = false;
     let mut search_limited = false;
-    for &layer in &positive {
-        let Some(grid) = Grid::paint(board, layer, pitch, &mut islands) else {
+    for (&layer, &pitch) in positive.iter().zip(&pitches) {
+        let Some(grid) = pitch.and_then(|p| Grid::paint(board, layer, p, &mut islands)) else {
             continue;
         };
-        for (k, (l, at, r, _)) in seeds.iter().enumerate() {
-            if *l == layer {
-                seed_owner[k] = grid.owner_near(*at, *r);
+        for (k, s) in seeds.iter().enumerate() {
+            if s.layer == layer {
+                seed_owner[k] = grid.find(s.at, s.near, s.far);
             }
         }
         // 3. Join each plated hole to its first contact as we go, without
         // retaining a list of all contacts on all layers.
-        for (k, (at, r, span)) in holes.iter().enumerate() {
-            if span.contains(layer)
-                && let Some(o) = grid.owner_near(*at, *r)
+        for (k, h) in holes.iter().enumerate() {
+            if h.span.contains(layer)
+                && let Some(o) = grid.owner_near(h.at, h.radius)
             {
                 if let Some(first) = hole_owners[k] {
                     islands.union(first, o);
@@ -190,7 +380,28 @@ pub(crate) fn assign<'a>(
             }
         }
         search_limited |= grid.search_left.get() == 0;
-        grid.record_coverage(board, layer, &mut islands, &mut coverage);
+        parts_limited |= !grid.record_coverage(board, layer, &mut islands, &mut coverage);
+    }
+    // Copper that a point only comes near counts when the point has none of its own.
+    let seed_owner: Vec<Option<usize>> = {
+        for range in &ranges {
+            let found = &mut seed_owner[range.start..range.end];
+            if found.iter().flatten().any(|o| o.near) {
+                for o in found {
+                    *o = o.filter(|o| o.near);
+                }
+            }
+        }
+        seed_owner.iter().map(|o| o.map(|o| o.island)).collect()
+    };
+    if parts_limited {
+        diagnostics.push(Diagnostic::warning(
+            "gerber.netlist.limit",
+            format!(
+                "{file}: the copper is cut into too many pieces to follow; some objects get no \
+                 net"
+            ),
+        ));
     }
     if search_limited {
         diagnostics.push(Diagnostic::info(
@@ -212,7 +423,7 @@ pub(crate) fn assign<'a>(
     let placed: Vec<_> = seeds
         .iter()
         .zip(&seed_owner)
-        .filter_map(|(s, &owner)| Some((islands.find(owner?), s.3)))
+        .filter_map(|(s, &owner)| Some((islands.find(owner?), s.net)))
         .collect();
     let mut interner = NetInterner::new(board);
     let aliases = if kicad && !nets_of.is_empty() {
@@ -234,7 +445,7 @@ pub(crate) fn assign<'a>(
             add_net(&mut nets_of, root, net);
         }
     }
-    let missed = unplaced
+    let missed = ranges
         .iter()
         .filter(|range| {
             seed_owner[range.start..range.end]
@@ -247,7 +458,7 @@ pub(crate) fn assign<'a>(
             "gerber.netlist.unplaced",
             format!(
                 "{file}: {missed} of {} netlist points are not on copper",
-                unplaced.len()
+                ranges.len()
             ),
         ));
     }
@@ -273,25 +484,79 @@ pub(crate) fn assign<'a>(
     // The islands come in hash order: name the same five on every read.
     shorts.sort_unstable();
     shorts.truncate(5);
+    // Whether more than one object is on an island.
+    let mut shared: HashMap<usize, (usize, bool)> = HashMap::new();
+    for &(i, island) in &coverage {
+        let seen = shared.entry(islands.find(island)).or_insert((i, false));
+        seen.1 |= seen.0 != i;
+    }
+    // Pairs of nets on the parts of one object, and objects with a part that no point names.
+    let mut split: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let (mut split_count, mut guessed, mut unsure) = (0, 0, 0);
     for parts in coverage.chunk_by(|a, b| a.0 == b.0) {
         let g = &mut board.graphics[parts[0].0];
         if g.net.is_some() {
             continue;
         }
         // A clearance can cut a single drawing in two. The model has one net
-        // per graphic, so only assign it when all surviving parts agree.
-        let mut nets =
-            parts.iter().map(
-                |&(_, island)| match nets_of.get(&islands.find(island))?.as_slice() {
-                    [net] => Some(*net),
-                    _ => None,
-                },
-            );
-        if let Some(Some(net)) = nets.next()
-            && nets.all(|n| n == Some(net))
-        {
+        // per graphic, so only assign it when all named parts agree.
+        let (mut net, mut other) = (None, None);
+        let (mut shorted, mut unnamed) = (false, false);
+        for &(_, island) in parts {
+            let root = islands.find(island);
+            match nets_of.get(&root).map(Vec::as_slice) {
+                Some(&[n]) if net.is_none_or(|net| net == n) => net = Some(n),
+                Some(&[n]) => other = Some(n),
+                Some(_) => shorted = true,
+                // A speck that is left of this object alone, such as the inside of a clear
+                // letter, says nothing. Other copper on it may be of any net.
+                None => unnamed |= shared.get(&root).is_some_and(|s| s.1),
+            }
+        }
+        let Some(net) = net else { continue };
+        if let Some(other) = other {
+            split_count += 1;
+            if split.len() < MAX_SPLIT_PAIRS {
+                split.insert((net.min(other), net.max(other)));
+            }
+        } else if shorted {
+            // Reported as a short.
+        } else if unnamed && !g.filled {
+            unsure += 1;
+        } else {
+            guessed += usize::from(unnamed);
             g.net = Some(net);
         }
+    }
+    if split_count > 0 {
+        let mut pairs: Vec<String> = split
+            .iter()
+            .map(|&(a, b)| {
+                let mut names = [board.nets[a].name.as_str(), board.nets[b].name.as_str()];
+                names.sort_unstable();
+                names.join(" | ")
+            })
+            .collect();
+        pairs.sort_unstable();
+        pairs.truncate(5);
+        diagnostics.push(Diagnostic::warning(
+            "gerber.netlist.split",
+            format!(
+                "{file}: {split_count} copper object(s) are cut into parts on different nets and \
+                 are left without a net: {}",
+                pairs.join("; ")
+            ),
+        ));
+    }
+    if guessed + unsure > 0 {
+        diagnostics.push(Diagnostic::info(
+            "gerber.netlist.split",
+            format!(
+                "{file}: {} copper object(s) have a part with other copper that no point names; \
+                 {guessed} area(s) keep the net of the other parts, {unsure} line(s) get none",
+                guessed + unsure
+            ),
+        ));
     }
     if short_count > 0 {
         diagnostics.push(Diagnostic::warning(
@@ -342,7 +607,7 @@ pub(crate) fn assign<'a>(
             ),
         ));
     }
-    outline_from_netlist(board, netlists, &transform, &file, diagnostics);
+    outline_from_netlist(board, netlists, &transforms, &file, diagnostics);
     aliases
 }
 
@@ -442,6 +707,196 @@ fn pitch(board: &Board, layers: &[Layer]) -> f64 {
     pitch
 }
 
+/// The pitch of each layer: the common one, or a coarser one where painting would pass
+/// [`MAX_PAINT`]. `None` for a layer that cannot be painted within it.
+fn pitches(board: &Board, layers: &[Layer]) -> Vec<Option<f64>> {
+    let base = pitch(board, layers);
+    let work: Vec<Work> = layers.iter().map(|&l| Work::of(board, l)).collect();
+    // Layers that need little leave their share to the others.
+    let mut order: Vec<(f64, usize)> = work.iter().map(|w| w.at(base)).zip(0..).collect();
+    order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = vec![None; layers.len()];
+    let mut left = MAX_PAINT;
+    for (done, &(cost, k)) in order.iter().enumerate() {
+        let share = left / (order.len() - done) as f64;
+        out[k] = if cost <= share {
+            Some(base)
+        } else {
+            work[k].pitch_within(share, base)
+        };
+        left -= out[k].map_or(0.0, |p| work[k].at(p));
+    }
+    out
+}
+
+/// An estimate of the pixels that painting a layer visits, as a function of the pitch.
+#[derive(Debug, Default)]
+struct Work {
+    /// Square nanometres covered, overlaps counted each time.
+    area: f64,
+    /// Nanometres of edges.
+    edges: f64,
+    /// Chords of the arcs at a pitch of 1, times what each costs.
+    arcs: f64,
+    /// Chords of the stroked arcs at a pitch of 1, times the area of the round ends.
+    arc_ends: f64,
+    /// Work that does not depend on the pitch.
+    fixed: f64,
+}
+
+/// Chords of an arc at a pitch of 1 nm, when it is flattened within a quarter of the pitch. They
+/// go down with the square root of the pitch.
+fn chords(radius: f64, sweep: f64) -> f64 {
+    let sweep = if sweep.is_finite() {
+        sweep.abs().to_radians()
+    } else {
+        0.0
+    };
+    sweep * (radius.max(0.0) / 2.0).sqrt()
+}
+
+impl Work {
+    fn of(board: &Board, layer: Layer) -> Self {
+        let bounds = layer_bbox(board, layer);
+        let mut work = Self::default();
+        if bounds.is_empty() {
+            return work;
+        }
+        let graphics = board.graphics.iter().filter(|g| g.layer == layer);
+        for g in graphics {
+            work.fixed += OBJECT_COST;
+            if g.filled {
+                work.add_area(&g.shape, &bounds);
+            } else if g.stroke.width > 0 {
+                work.add_path(&g.shape, g.stroke.width as f64, &bounds);
+            }
+        }
+        work
+    }
+
+    fn add_arc(&mut self, radius: f64, sweep: f64, cost: f64) {
+        self.arcs += cost * chords(radius, sweep);
+        self.fixed += cost;
+    }
+
+    fn add_contour(&mut self, c: &Contour, height: f64) {
+        let mut from = c.start;
+        for s in &c.segments {
+            let (to, length) = match *s {
+                PathSegment::Line { to } => (to, (to.y - from.y).abs() as f64),
+                PathSegment::Arc { center, to, sweep } => {
+                    let radius = center.distance(to);
+                    self.add_arc(radius, sweep, EDGE_COST);
+                    (to, (2.0 * radius).min(radius * sweep.abs().to_radians()))
+                }
+            };
+            self.edges += length.min(height);
+            self.fixed += EDGE_COST;
+            from = to;
+        }
+        self.edges += ((c.start.y - from.y).abs() as f64).min(height);
+    }
+
+    fn add_area(&mut self, shape: &Shape, bounds: &BBox) {
+        let b = shape.bbox();
+        let side = |a: Coord, b: Coord| (b - a).max(0) as f64;
+        let width = side(b.min.x.max(bounds.min.x), b.max.x.min(bounds.max.x));
+        let height = side(b.min.y.max(bounds.min.y), b.max.y.min(bounds.max.y));
+        self.area += width * height;
+        match shape {
+            Shape::Polygon(p) => {
+                for c in std::iter::once(&p.outline).chain(&p.holes) {
+                    self.add_contour(c, height);
+                }
+            }
+            Shape::Circle { radius, .. } => {
+                self.add_arc(*radius as f64, 360.0, EDGE_COST);
+                self.edges += 2.0 * height;
+            }
+            _ => self.edges += 2.0 * height,
+        }
+    }
+
+    fn add_path(&mut self, shape: &Shape, width: f64, bounds: &BBox) {
+        let (w, h) = (bounds.width() as f64, bounds.height() as f64);
+        // A segment covers its length and its two round ends, and is at least 1.5 pixels wide.
+        let mut stroke = |length: f64| {
+            self.area += (width * (length + width)).min(w * h);
+            self.edges += (1.5 / EDGE_COST * (length + 2.0 * width) + 2.0 * (length + width))
+                .min(2.0 * (w + h));
+        };
+        let mut segments = 1.0;
+        match shape {
+            Shape::Line { start, end } => stroke(start.distance(*end)),
+            Shape::Polyline { points } => {
+                segments = points.len() as f64;
+                for p in points.windows(2) {
+                    stroke(p[0].distance(p[1]));
+                }
+            }
+            Shape::Polygon(p) => {
+                segments = p.outline.segments.len() as f64 + 1.0;
+                let mut from = p.outline.start;
+                for s in &p.outline.segments {
+                    match *s {
+                        PathSegment::Line { to } => {
+                            stroke(from.distance(to));
+                            from = to;
+                        }
+                        PathSegment::Arc { to, .. } => from = to,
+                    }
+                }
+                for s in &p.outline.segments {
+                    if let PathSegment::Arc { center, to, sweep } = *s {
+                        self.add_stroked_arc(center.distance(to), sweep, width);
+                    }
+                }
+            }
+            Shape::Arc { radius, sweep, .. } => {
+                self.add_stroked_arc(*radius as f64, *sweep, width);
+            }
+            Shape::Circle { radius, .. } => self.add_stroked_arc(*radius as f64, 360.0, width),
+            other => {
+                let b = other.bbox();
+                stroke(b.min.distance(b.max));
+            }
+        }
+        self.fixed += segments * STROKE_COST;
+    }
+
+    /// Each chord of a stroked arc is a stroke with two round ends.
+    fn add_stroked_arc(&mut self, radius: f64, sweep: f64, width: f64) {
+        self.area += width * (radius * sweep.abs().to_radians() + width);
+        self.arc_ends += chords(radius, sweep) * width * width;
+        self.add_arc(radius, sweep, STROKE_COST);
+    }
+
+    fn at(&self, pitch: f64) -> f64 {
+        self.area / (pitch * pitch)
+            + EDGE_COST * self.edges / pitch
+            + (self.arcs + self.arc_ends / (pitch * pitch)) / pitch.sqrt()
+            + self.fixed
+    }
+
+    /// The pitch above `base` that keeps the work within `most`.
+    fn pitch_within(&self, most: f64, base: f64) -> Option<f64> {
+        let mut high = base.max(MAX_RAISED_PITCH);
+        if self.at(high) > most {
+            return None;
+        }
+        let mut low = base;
+        for _ in 0..20 {
+            let mid = low.midpoint(high);
+            if self.at(mid) > most {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        Some(high)
+    }
+}
+
 fn layer_bbox(board: &Board, layer: Layer) -> BBox {
     let mut b = BBox::EMPTY;
     for g in board
@@ -509,48 +964,63 @@ fn anchors(board: &Board) -> Vec<Point> {
     out
 }
 
+/// Positions with their index, by cell.
 struct PointSet {
-    cells: HashMap<(i64, i64), Vec<Point>>,
+    cells: HashMap<(i64, i64), Vec<(Point, usize)>>,
 }
 
 impl PointSet {
     const CELL: i64 = MATCH_TOLERANCE * 2;
 
-    fn new(points: &[Point]) -> Self {
-        let mut cells: HashMap<(i64, i64), Vec<Point>> = HashMap::new();
-        for &p in points {
-            cells
+    fn new(points: impl IntoIterator<Item = Point>) -> Self {
+        let mut cells: HashMap<(i64, i64), Vec<(Point, usize)>> = HashMap::new();
+        for (k, p) in points.into_iter().enumerate() {
+            let cell = cells
                 .entry((p.x.div_euclid(Self::CELL), p.y.div_euclid(Self::CELL)))
-                .or_default()
-                .push(p);
+                .or_default();
+            if cell.len() < MAX_PER_CELL {
+                cell.push((p, k));
+            }
         }
         Self { cells }
     }
 
-    fn nearest_offset(&self, p: Point) -> Option<Point> {
+    /// Offsets and indices of the positions within the tolerance of `p`.
+    fn offsets(&self, p: Point) -> impl Iterator<Item = (Point, usize)> {
         let (cx, cy) = (p.x.div_euclid(Self::CELL), p.y.div_euclid(Self::CELL));
         (-1..=1)
-            .flat_map(|dx| (-1..=1).filter_map(move |dy| self.cells.get(&(cx + dx, cy + dy))))
+            .flat_map(|dx| (-1..=1).map(move |dy| (dx, dy)))
+            .filter_map(move |(dx, dy)| self.cells.get(&(cx + dx, cy + dy)))
             .flatten()
-            .map(|q| Point::new(q.x - p.x, q.y - p.y))
-            .filter(|d| d.x.abs() <= MATCH_TOLERANCE && d.y.abs() <= MATCH_TOLERANCE)
+            .map(move |&(q, k)| (Point::new(q.x - p.x, q.y - p.y), k))
+            .filter(|(d, _)| d.x.abs() <= MATCH_TOLERANCE && d.y.abs() <= MATCH_TOLERANCE)
+    }
+
+    /// Indices of the positions within the tolerance of `p`.
+    fn within(&self, p: Point) -> impl Iterator<Item = usize> {
+        self.offsets(p).map(|(_, k)| k)
+    }
+
+    fn nearest_offset(&self, p: Point) -> Option<Point> {
+        self.offsets(p)
+            .map(|(d, _)| d)
             .min_by_key(|d| d.x * d.x + d.y * d.y)
     }
 }
 
 /// Finds how the netlist lines up with the artwork. Keeps the identity when most points
-/// already match (or nothing can be compared).
+/// already match (or nothing can be compared), and when too few points agree on a shift.
 fn align(
-    board: &Board,
+    anchors: &[Point],
+    set: &PointSet,
+    tried: usize,
     points: &[&TestPoint],
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Transform {
-    let anchors = anchors(board);
     if anchors.is_empty() || points.is_empty() {
         return Transform::IDENTITY;
     }
-    let set = PointSet::new(&anchors);
     // Up to 400 points, spread over the file.
     let step = points.len().div_ceil(400).max(1);
     let sample: Vec<Point> = points.iter().step_by(step).map(|p| p.position).collect();
@@ -561,18 +1031,31 @@ fn align(
             .count() as f64
             / sample.len() as f64
     };
+    // Different pads and holes that the points are on.
+    let agreeing = |t: Transform| {
+        sample
+            .iter()
+            .filter_map(|&p| {
+                let p = t.apply(p);
+                let d = set.nearest_offset(p)?;
+                Some((p.x + d.x, p.y + d.y))
+            })
+            .collect::<HashSet<_>>()
+            .len()
+    };
     let identity = score(Transform::IDENTITY);
     if identity >= 0.5 {
         return Transform::IDENTITY;
     }
     // Vote for shifts: a few points against every anchor, binned at the match tolerance.
     let mut best = (identity, Transform::IDENTITY);
+    let mut too_few = false;
     let voters: Vec<Point> = sample
         .iter()
         .step_by(sample.len().div_ceil(24).max(1))
         .copied()
         .collect();
-    let anchor_step = anchors.len().div_ceil(50_000).max(1);
+    let anchor_step = anchors.len().div_ceil(tried).max(1);
     for (mirror_x, mirror_y) in [(false, false), (false, true), (true, false), (true, true)] {
         let base = Transform {
             mirror_x,
@@ -612,7 +1095,16 @@ fn align(
             };
             let s = score(t);
             if s > best.0 + 1e-9 {
-                best = (s, t);
+                let least = if mirror_x || mirror_y {
+                    MIN_AGREEING_MIRRORED
+                } else {
+                    MIN_AGREEING
+                };
+                if agreeing(t) >= least {
+                    best = (s, t);
+                } else {
+                    too_few |= s >= 0.5 && s >= identity + 0.2;
+                }
             }
         }
     }
@@ -653,9 +1145,11 @@ fn align(
         diagnostics.push(Diagnostic::info(
             "gerber.netlist.aligned",
             format!(
-                "{file}: the netlist is {} to line up with the artwork ({:.0}% of points match)",
+                "{file}: the netlist is {} to line up with the artwork ({:.0}% of points match, \
+                 on {} pads or holes)",
                 how.join(" and "),
-                s * 100.0
+                s * 100.0,
+                agreeing(t)
             ),
         ));
         t
@@ -663,9 +1157,17 @@ fn align(
         diagnostics.push(Diagnostic::warning(
             "gerber.netlist.misaligned",
             format!(
-                "{file}: only {:.0}% of netlist points match a pad or hole; nets may be missing \
-                 or wrong",
-                identity * 100.0
+                "{file}: only {:.0}% of netlist points match a pad or hole{}; nets may be \
+                 missing or wrong",
+                identity * 100.0,
+                if too_few {
+                    format!(
+                        ", and too few agree on a shift ({MIN_AGREEING} must, \
+                         {MIN_AGREEING_MIRRORED} when mirrored)"
+                    )
+                } else {
+                    String::new()
+                }
             ),
         ));
         Transform::IDENTITY
@@ -676,7 +1178,7 @@ fn align(
 fn outline_from_netlist(
     board: &mut Board,
     netlists: &[(&str, Netlist)],
-    t: &Transform,
+    transforms: &[Transform],
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -685,10 +1187,11 @@ fn outline_from_netlist(
     }
     let shapes: Vec<Shape> = netlists
         .iter()
-        .flat_map(|(_, n)| &n.outlines)
-        .filter(|o| o.kind.eq_ignore_ascii_case("BOARD_EDGE"))
-        .flat_map(|o| &o.paths)
-        .flat_map(|p| {
+        .zip(transforms)
+        .flat_map(|((_, n), t)| n.outlines.iter().map(move |o| (o, t)))
+        .filter(|(o, _)| o.kind.eq_ignore_ascii_case("BOARD_EDGE"))
+        .flat_map(|(o, t)| o.paths.iter().map(move |p| (p, t)))
+        .flat_map(|(p, t)| {
             p.windows(2).map(|w| Shape::Line {
                 start: t.apply(w[0]),
                 end: t.apply(w[1]),
@@ -705,6 +1208,15 @@ fn outline_from_netlist(
         diagnostics.push(Diagnostic::info(
             "gerber.netlist.outline",
             format!("{file}: no profile layer; the board outline is the netlist's BOARD_EDGE"),
+        ));
+    }
+    if o.open_segments > 0 {
+        diagnostics.push(Diagnostic::warning(
+            "gerber.netlist.outline",
+            format!(
+                "{file}: {} segment(s) of the netlist's BOARD_EDGE do not close and are left out",
+                o.open_segments
+            ),
         ));
     }
 }
@@ -735,6 +1247,14 @@ impl UnionFind {
             self.parent[a.max(b)] = a.min(b);
         }
     }
+}
+
+/// Copper found around a point.
+#[derive(Debug, Clone, Copy)]
+struct Found {
+    island: usize,
+    /// Within the distance that is the point's own.
+    near: bool,
 }
 
 /// One copper layer as pixels. Zero is empty. The remaining values are
@@ -825,15 +1345,19 @@ impl Grid {
     /// Walk backwards to find all the surviving contributors to each
     /// island, including overlapping dark graphics. A clear hides the
     /// earlier graphics under it, even where later draws restored copper.
+    /// `false` when [`MAX_PARTS`] is reached and the earlier graphics are left out.
     fn record_coverage(
         mut self,
         board: &Board,
         layer: Layer,
         islands: &mut UnionFind,
         coverage: &mut Vec<(usize, usize)>,
-    ) {
-        let mut labels = HashSet::new();
+    ) -> bool {
         let base = self.base;
+        // For each label the last graphic seen on it, from 1.
+        let mut seen: Vec<usize> = vec![0; islands.parent.len() - base + 1];
+        let mut labels: Vec<u32> = Vec::new();
+        let mut roots = HashSet::new();
         for (i, g) in board.graphics.iter().enumerate().rev() {
             if g.layer != layer {
                 continue;
@@ -843,16 +1367,29 @@ impl Grid {
                 continue;
             }
             let mut last = 0;
+            let room = MAX_PARTS.saturating_sub(coverage.len());
             self.visit(g, |run| {
                 for &label in run.iter() {
                     if label != 0 && label != last {
-                        labels.insert(islands.find(base + label as usize - 1));
                         last = label;
+                        if seen[label as usize] != i + 1 && labels.len() <= room {
+                            seen[label as usize] = i + 1;
+                            labels.push(label);
+                        }
                     }
                 }
             });
-            coverage.extend(labels.drain().map(|l| (i, l)));
+            if labels.len() > room {
+                return false;
+            }
+            roots.extend(
+                labels
+                    .drain(..)
+                    .map(|label| islands.find(base + label as usize - 1)),
+            );
+            coverage.extend(roots.drain().map(|root| (i, root)));
         }
+        true
     }
 
     fn to_px(&self, p: Point) -> (f64, f64) {
@@ -865,16 +1402,28 @@ impl Grid {
     /// The island at `at`, or the nearest one within `radius` (at least one pixel, at most
     /// [`MAX_SEARCH`]).
     fn owner_near(&self, at: Point, radius: Coord) -> Option<usize> {
+        self.find(at, radius, radius).map(|f| f.island)
+    }
+
+    /// Like [`Grid::owner_near`] within the larger of `near` and `far`, and says whether it is
+    /// within `near`.
+    fn find(&self, at: Point, near: Coord, far: Coord) -> Option<Found> {
         let (fx, fy) = self.to_px(at);
         let (cx, cy) = (fx.floor() as i64, fy.floor() as i64);
         let (width, height) = (self.width as i64, self.height as i64);
         if (0..width).contains(&cx) && (0..height).contains(&cy) {
             let o = self.owner[cy as usize * self.width + cx as usize];
             if o != 0 {
-                return Some(self.index(o));
+                return Some(Found {
+                    island: self.index(o),
+                    near: true,
+                });
             }
         }
-        let r = (radius.min(MAX_SEARCH) as f64 / self.pitch).ceil().max(1.0) as i64;
+        let pixels =
+            |radius: Coord| (radius.min(MAX_SEARCH) as f64 / self.pitch).ceil().max(1.0) as i64;
+        let near = pixels(near);
+        let r = pixels(far).max(near);
         // The best pixel as (squared distance, dy, dx), so that ties do not depend on the order
         // of the search.
         let mut best: Option<((i64, i64, i64), u32)> = None;
@@ -911,7 +1460,10 @@ impl Grid {
             self.search_left
                 .set(self.search_left.get().saturating_sub(seen));
         }
-        best.map(|(_, o)| self.index(o))
+        best.map(|((d2, _, _), o)| Found {
+            island: self.index(o),
+            near: d2 <= near * near,
+        })
     }
 }
 
@@ -1089,6 +1641,73 @@ mod tests {
             assert!(p > MIN_PITCH);
             let pixels = |size: Coord| (size as f64 / p).ceil() + 5.0;
             assert!(pixels(b.width()) * pixels(b.height()) <= MAX_PIXELS);
+        }
+    }
+
+    fn top(body: &str) -> Board {
+        let text = format!("%FSLAX46Y46*%%MOMM*%{body}M02*");
+        crate::read_file("test.gtl", &text).board.unwrap()
+    }
+
+    /// GN8-4: the pitch goes up until painting fits, or the layer is left out.
+    #[test]
+    fn painting_stays_within_its_budget() {
+        let layers = [Layer::TOP_COPPER];
+        for copies in [100_u32, 1_000, 10_000, 1_000_000] {
+            let (x, y) = (1_000.min(copies), copies.div_ceil(1_000));
+            let board = top(&format!(
+                "%ADD10R,40X40*%%SRX{x}Y{y}I0.00001J0.00001*%D10*X0Y0D03*%SR*%"
+            ));
+            let base = pitch(&board, &layers);
+            let work = Work::of(&board, Layer::TOP_COPPER);
+            let got = pitches(&board, &layers)[0];
+            match copies {
+                100 => assert_eq!(got, Some(base)),
+                1_000_000 => assert_eq!(got, None),
+                _ => assert!(got.is_some_and(|p| p > base), "{got:?}"),
+            }
+            if let Some(p) = got {
+                assert!(work.at(p) <= MAX_PAINT, "{copies}: {}", work.at(p));
+            }
+        }
+        // A light layer keeps the fine pitch beside a heavy one.
+        let mut board = top("%ADD10R,40X40*%%SRX1000Y1I0.00001J0.00001*%D10*X0Y0D03*%SR*%");
+        let mut light = board.graphics[0].clone();
+        light.layer = Layer::BOTTOM_COPPER;
+        board.graphics.push(light);
+        let layers = [Layer::TOP_COPPER, Layer::BOTTOM_COPPER];
+        let got = pitches(&board, &layers);
+        let base = pitch(&board, &layers);
+        assert!(got[0] > Some(base), "{got:?}");
+        assert_eq!(got[1], Some(base));
+    }
+
+    /// The estimate is not far below what is painted, whatever the shape.
+    #[test]
+    fn the_paint_estimate_covers_the_pixels_painted() {
+        for body in [
+            "%ADD10C,5*%D10*X0Y0D03*",
+            "%ADD10C,0.2*%D10*X0Y0D02*X20000000Y15000000D01*",
+            "%ADD10C,4*%D10*G75*X5000000Y0D02*G03*X5000000Y0I-5000000J0D01*",
+            "%ADD10C,0.01*%D10*G75*X5000000Y0D02*G03*X5000000Y0I-5000000J0D01*",
+            "G75*G36*X5000000Y0D02*G03*X5000000Y0I-5000000J0D01*G37*",
+            "G36*X0Y0D02*X9000000Y100000D01*X100000Y9000000D01*X0Y0D01*G37*",
+        ] {
+            let board = top(body);
+            let mut islands = UnionFind::default();
+            for pitch in [MIN_PITCH, 7.0 * MIN_PITCH] {
+                let mut grid = Grid::paint(&board, Layer::TOP_COPPER, pitch, &mut islands).unwrap();
+                let mut painted = 0;
+                for g in &board.graphics {
+                    grid.visit(g, |run| painted += run.len());
+                }
+                let work = Work::of(&board, Layer::TOP_COPPER).at(pitch);
+                assert!(work >= 0.9 * painted as f64, "{body}: {work} for {painted}");
+                assert!(
+                    work <= 5.0 * painted as f64 + 1.0e6,
+                    "{body}: {work} for {painted}"
+                );
+            }
         }
     }
 

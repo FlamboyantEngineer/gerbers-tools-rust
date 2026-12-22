@@ -32,17 +32,25 @@ connected copper and names it.
 ## GT-NET-1 Which points count
 
 - **1.1** All netlists of a set are used; more than one gives `gerber.netlist.several`.
-- **1.2** Tooling holes (`367`) and points with an unplated hole give no net.
+- **1.2** Tooling holes (`367`) give no net. An unplated hole has a net when its land is larger than the hole:
+  the land's own copper gets it on the access layer, with access 0 (or none) on both outer layers. The hole
+  never joins layers. Without such a land it gives no net.
 - **1.3** A plated hole with access 0 (or none) counts on all layers, one with a layer pair on the layers
-  between. Another point counts on its access layer, 1 at the top. Access 2 on a surface pad means the
+  between. With another access it counts on the layers of the plated hole that is drilled there; without
+  one, on its access layer, where 2 can mean both the second layer and the bottom unless the file also uses
+  a higher number. Another point counts on its access layer, 1 at the top. Access 2 on a surface pad means the
   bottom, unless the file also uses a higher layer number within the stack.
+- **1.4** A conductor without a layer is left out with `gerber.netlist.bad-record`, unless the board has one
+  copper layer.
 
 ## GT-NET-2 Lining up
 
-- **2.1** Up to 400 points are compared with plated holes and flash centres, within 50 µm. When at least half
-  match, the netlist is used as it is.
+- **2.1** Each netlist is lined up by itself. Up to 400 points are compared with plated holes and flash
+  centres, within 50 µm. When at least half match, the netlist is used as it is.
 - **2.2** Otherwise a shift is looked for, also with X, Y or both mirrored. One that matches at least half the
   points, and 20 points in a hundred more than before, is used, with the note `gerber.netlist.aligned`.
+  The points must agree on at least 3 different pads or holes, 4 for a mirrored netlist: one or two points fit
+  somewhere on any board.
   If there is none, `gerber.netlist.misaligned` warns and the netlist is used as it is.
 - **2.3** Turned or scaled netlists are not supported.
 
@@ -51,7 +59,9 @@ connected copper and names it.
 - **3.1** Each positive copper layer is drawn into a grid in file order, so clear objects cut copper. Pixels
   that touch by an edge are one island.
 - **3.2** The grid is 10 µm, or coarser so that the largest layer has at most 16 million pixels. Above 40 µm
-  the note `gerber.netlist.coarse` says that narrow gaps may close.
+  the note `gerber.netlist.coarse` says that narrow gaps may close. A layer whose objects overlap so much that
+  drawing them passes the budget (`MAX_PAINT`) gets a coarser grid of its own, up to 200 µm, or is left out;
+  `gerber.netlist.limit` says so.
 - **3.3** Plated holes and slots join the islands at their centre, within their radius, on the layers they span.
 - **3.4** Negative planes are left out: they get no nets and join nothing, with the note
   `gerber.netlist.negative-planes`.
@@ -59,10 +69,15 @@ connected copper and names it.
 ## GT-NET-4 Naming islands
 
 - **4.1** An island takes the net of the points on it: of the copper at the point, or the nearest within half
-  the land or the hole's radius, at least one pixel and at most 5 mm. Vertices of conductor records count as
+  the land, at least one pixel and at most 5 mm. A plated hole reaches copper within its own radius (that of
+  the drilled hole when the record gives none). Half its land counts only when it is on no copper on any
+  layer, and only on the first and last layer it reaches: an inner land may have been left out, and what is
+  there is then another net's plane or trace. Vertices of conductor records count as
   points. So do objects with an X2 net.
 - **4.2** An island with one net gives it to its objects that have none. An object cut in parts gets a net only
-  when all parts agree. An X2 net is never changed.
+  when all named parts agree. A part that is on no other object, such as the inside of a clear letter, does
+  not count. With a part on other copper that no point names, an area keeps its net and a line gets none. An
+  X2 net is never changed. `gerber.netlist.split` reports parts that disagree (warning) or are not named (note).
 - **4.3** An island with several nets gives none, with `gerber.netlist.short` and at most five examples.
 - **4.4** A net on islands that nothing joins gives the note `gerber.netlist.open`, not when the board has
   negative planes.
@@ -82,7 +97,7 @@ connected copper and names it.
 ## GT-NET-7 Outline
 
 - **7.1** When the set gives no board outline, the netlist's `BOARD_EDGE` paths are it, if they close, with the
-  note `gerber.netlist.outline`.
+  note `gerber.netlist.outline`. Parts that do not close are left out with a warning of the same code.
 
 ## Known gaps
 

@@ -70,6 +70,11 @@ impl Warnings {
         self.add(code, Severity::Info, message.into(), 1);
     }
 
+    /// Records an error.
+    pub(crate) fn error(&mut self, code: &'static str, message: impl Into<String>) {
+        self.add(code, Severity::Error, message.into(), 1);
+    }
+
     fn add(&mut self, code: &'static str, severity: Severity, message: String, count: usize) {
         let kept = self.index.entry(code).or_default();
         if let Some(&i) = kept.iter().find(|&&i| self.list[i].message == message) {

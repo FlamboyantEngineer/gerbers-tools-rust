@@ -223,7 +223,7 @@ fn choose_step(
     };
     let is_panel = |s: &String| {
         let k = s.to_ascii_lowercase();
-        job.text(&format!("steps/{k}/stephdr"))
+        job.shared_text(&format!("steps/{k}/stephdr"))
             .is_some_and(|t| t.contains("STEP-REPEAT"))
     };
     steps
@@ -604,7 +604,7 @@ pub(crate) fn read(
         ));
     }
     let sdir = format!("steps/{}", step.to_ascii_lowercase());
-    if let Some(hdr) = job.text(&format!("{sdir}/stephdr"))
+    if let Some(hdr) = job.shared_text(&format!("{sdir}/stephdr"))
         && hdr.contains("STEP-REPEAT")
     {
         design.diagnostics.push(Diagnostic::info(
@@ -1084,7 +1084,7 @@ fn pin_component(tag: Option<Tag>) -> Option<usize> {
 
 /// Plating per tool number from a drill layer's `tools` file.
 fn tool_plating(job: &Job<'_>, path: &str) -> HashMap<i64, bool> {
-    let Some(text) = job.text(path) else {
+    let Some(text) = job.shared_text(path) else {
         return HashMap::new();
     };
     let (_, blocks) = parse::structured(&text);
@@ -1926,7 +1926,7 @@ fn stackup(job: &Job<'_>, sdir: &str, layers: &[MLayer], units: Units, board: &m
             _ => true,
         })
         .find_map(|l| {
-            let text = job.text(&format!("{sdir}/layers/{}/tools", l.key))?;
+            let text = job.shared_text(&format!("{sdir}/layers/{}/tools", l.key))?;
             let (top, _) = parse::structured(&text);
             let u = parse::get(&top, "UNITS")
                 .and_then(Units::parse)

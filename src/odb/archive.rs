@@ -599,7 +599,7 @@ fn uncompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Fault> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn tar_entry(name: &str, data: &[u8]) -> Vec<u8> {
@@ -643,7 +643,7 @@ mod tests {
     }
 
     /// A gzip member of `data`: header, raw deflate, trailer.
-    fn gzip(data: &[u8]) -> Vec<u8> {
+    pub(in crate::odb) fn gzip(data: &[u8]) -> Vec<u8> {
         let mut gz = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3];
         gz.extend(miniz_oxide::deflate::compress_to_vec(data, 6));
         gz.extend(crc32(data).to_le_bytes());

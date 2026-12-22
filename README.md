@@ -58,7 +58,9 @@ produce, so the 2D and 3D viewers show a Gerber set like any other board.
 
 - ODB++ jobs (`gerber_tools::odb`): a `.tgz`, `.tar`, `.zip` or an unpacked tree, read from
   memory only (no file system, so it runs on the web), with feature files compressed by gzip
-  or Unix `compress` (`features.z`). The matrix gives the layers in stack order (copper,
+  or Unix `compress` (`features.z`). Contents that do not match their gzip or zip checksum are
+  refused, and an archive, like the compressed files of one job together, unpacks to at most
+  1 GiB. The matrix gives the layers in stack order (copper,
   mask, paste, silkscreen on the side they lie on, drill and rout layers, documents as user
   layers; misc-context layers are skipped with a note) and negative copper planes. Every
   feature is read (lines, arcs, pads, surfaces, text) with the standard symbols (round,

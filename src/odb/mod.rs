@@ -28,11 +28,14 @@ pub(crate) mod parse;
 pub(crate) mod symbols;
 
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::aperture::Budget;
+use crate::warning::Warnings;
 
 /// One file of an unpacked ODB++ tree.
 #[derive(Debug, Clone, Copy)]
@@ -95,6 +98,8 @@ pub fn is_job_archive(name: &str, bytes: &[u8]) -> bool {
 /// What reading one job may cost.
 #[derive(Debug, Clone, Copy)]
 struct Limits {
+    /// Bytes its compressed files may unpack to, together.
+    unpacked: usize,
     /// Work of combining the positive and negative features of user symbols.
     exposure_vertices: usize,
 }
@@ -102,6 +107,7 @@ struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            unpacked: archive::MAX_UNPACKED,
             exposure_vertices: Budget::MAX_VERTICES,
         }
     }
@@ -111,6 +117,12 @@ impl Default for Limits {
 pub(crate) struct Job<'a> {
     limits: Limits,
     files: HashMap<String, (&'a [u8], bool)>,
+    /// Bytes the compressed files may still unpack to.
+    unpack_left: Cell<usize>,
+    /// The texts of [`Job::shared_text`].
+    shared: RefCell<HashMap<String, Option<Rc<str>>>>,
+    /// Files that could not be unpacked.
+    warnings: RefCell<Warnings>,
 }
 
 impl<'a> Job<'a> {
@@ -148,20 +160,64 @@ impl<'a> Job<'a> {
                 }
             }
         }
-        Ok(Self { limits, files: map })
+        Ok(Self {
+            limits,
+            files: map,
+            unpack_left: Cell::new(limits.unpacked),
+            shared: RefCell::default(),
+            warnings: RefCell::default(),
+        })
     }
 
-    /// The bytes of a file, unpacked when compressed.
+    /// The bytes of a file, unpacked when compressed. A file that cannot be unpacked, or that
+    /// goes past what the job may unpack to, reads as missing, with a diagnostic.
     pub(crate) fn bytes(&self, rel: &str) -> Option<Cow<'a, [u8]>> {
         let &(data, _) = self.files.get(rel)?;
-        match archive::sniff(data) {
-            archive::Container::Gzip | archive::Container::Compress => {
-                archive::decompress(data, archive::MAX_UNPACKED)
-                    .ok()
-                    .map(Cow::Owned)
-            }
-            _ => Some(Cow::Borrowed(data)),
+        if !matches!(
+            archive::sniff(data),
+            archive::Container::Gzip | archive::Container::Compress
+        ) {
+            return Some(Cow::Borrowed(data));
         }
+        let left = self.unpack_left.get();
+        match archive::expand(data, left) {
+            Ok(bytes) => {
+                self.unpack_left.set(left - bytes.len());
+                Some(Cow::Owned(bytes))
+            }
+            Err(archive::Fault::TooLarge) => {
+                // Later files are not tried with what is left: each try would cost as much.
+                self.unpack_left.set(0);
+                self.warnings.borrow_mut().error(
+                    "odb.job.too-large",
+                    format!(
+                        "the compressed files of the job unpack to more than {} bytes; the rest \
+                         read as missing",
+                        self.limits.unpacked
+                    ),
+                );
+                None
+            }
+            Err(archive::Fault::Damaged(why)) => {
+                self.warnings.borrow_mut().warn(
+                    "odb.job.damaged-file",
+                    format!("{rel} cannot be unpacked and reads as missing ({why})"),
+                );
+                None
+            }
+        }
+    }
+
+    /// The text of a small file that is read more than once, kept after the first time.
+    pub(crate) fn shared_text(&self, rel: &str) -> Option<Rc<str>> {
+        if let Some(text) = self.shared.borrow().get(rel) {
+            return text.clone();
+        }
+        let text: Option<Rc<str>> = self.text(rel).map(Rc::from);
+        self.shared
+            .borrow_mut()
+            .insert(rel.to_owned(), text.clone());
+        text
     }
 
     /// The text of a file: UTF-8, or Latin-1 when it is not valid UTF-8.
@@ -215,6 +271,7 @@ fn read_limited(
     let job = Job::new(files, limits)?;
     let mut design = Design::new(SourceFormat::OdbPlusPlus, name);
     build::read(&job, options, &mut design)?;
+    crate::report(&mut design, "job", &job.warnings.take().into_vec());
     Ok(design)
 }
 
@@ -242,6 +299,7 @@ pub fn read_archive(name: &str, bytes: &[u8], options: &Options) -> Result<Desig
 
 #[cfg(test)]
 mod tests {
+    use super::archive::tests::gzip;
     use super::*;
     use std::fmt::Write as _;
 
@@ -282,6 +340,7 @@ mod tests {
             &symbols,
             Limits {
                 exposure_vertices: 50_000,
+                ..Limits::default()
             },
         );
         assert_eq!(count(&d, "odb.symbols.too-large"), 1, "{:?}", d.diagnostics);
@@ -289,5 +348,43 @@ mod tests {
         let d = read_job(top, &symbols, Limits::default());
         assert_eq!(count(&d, "odb.symbols.too-large"), 0, "{:?}", d.diagnostics);
         assert!(d.board.unwrap().graphics.len() > 1);
+    }
+
+    /// G7-5: the files of a job share one limit, and one read twice counts once.
+    #[test]
+    fn nested_compressed_files_share_one_budget() {
+        let top = b"UNITS=MM\n$0 r500\nP 0 0 0 P 0 0\nP 5 0 0 P 0 0\n";
+        let hdr = b"UNITS=MM\n#0123456789012345678901234567890123456789\n";
+        let (packed_top, packed_hdr) = (gzip(top), gzip(hdr));
+        let more = [("job/steps/pcb/stephdr.gz", &packed_hdr[..])];
+        let read = |unpacked: usize| {
+            let limits = Limits {
+                unpacked,
+                ..Limits::default()
+            };
+            read_job(&packed_top, &more, limits)
+        };
+        let d = read(top.len() + hdr.len());
+        assert_eq!(count(&d, "odb.job.too-large"), 0, "{:?}", d.diagnostics);
+        assert_eq!(d.board.unwrap().graphics.len(), 2);
+        let d = read(top.len() + hdr.len() - 1);
+        assert_eq!(count(&d, "odb.job.too-large"), 1, "{:?}", d.diagnostics);
+        let error = |x: &Diagnostic| x.severity == ecad_model::Severity::Error;
+        assert!(d.diagnostics.iter().any(error), "{:?}", d.diagnostics);
+        let graphics = d.board.unwrap().graphics;
+        assert!(graphics.is_empty(), "{graphics:?}");
+    }
+
+    #[test]
+    fn a_damaged_compressed_file_is_named() {
+        let d = read_job(&[0x1F, 0x8B, 8, 0, 0], &[], Limits::default());
+        assert_eq!(count(&d, "odb.job.damaged-file"), 1, "{:?}", d.diagnostics);
+        assert!(
+            d.diagnostics
+                .iter()
+                .any(|x| x.message.contains("steps/pcb/layers/top/features")),
+            "{:?}",
+            d.diagnostics
+        );
     }
 }

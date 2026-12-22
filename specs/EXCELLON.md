@@ -93,8 +93,8 @@ holes and slots, plating, layer pair, warnings.
 - **7.1** Every hole and slot becomes a `Hole`: its centre, the tool diameter, for a slot its whole length
   and its direction, plating and span. Holes are not joined to pads or vias.
 - **7.2** A Gerber file whose function is `Plated`, `NonPlated` or `MixedPlating` also gives holes: filled
-  circles, and lines and arcs drawn with a round aperture. Clear and other objects stay artwork on the
-  drill layer. In a `MixedPlating` file a word of the file name decides the plating (GT-DRILL-5.1), else the
+  circles, flashed obrounds, and lines and arcs drawn with a round aperture. Clear and other objects stay
+  artwork on the drill layer, the dark ones with one `gerber.drill.unsupported` for the file. In a `MixedPlating` file a word of the file name decides the plating (GT-DRILL-5.1), else the
   same hole in an Excellon file, else 5.2.
 - **7.3** A hole in both an Excellon and a Gerber drill file (same span, ends within 3 µm in X and in Y,
   diameter within 4 µm, either direction) counts once, from the Excellon file. When that file does not say

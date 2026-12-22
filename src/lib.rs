@@ -65,7 +65,7 @@ mod summary;
 pub mod warning;
 
 use ecad_model::board::{Board, Drill, Graphic, Hole, NetInterner};
-use ecad_model::geometry::{BBox, Contour, Coord, Shape, Stroke};
+use ecad_model::geometry::{BBox, Contour, Coord, PathSegment, Point, Shape, Stroke};
 use ecad_model::layer::{Layer, LayerInfo, LayerSpan};
 use ecad_model::outline;
 use ecad_model::{Design, Diagnostic, SourceFormat};
@@ -419,7 +419,8 @@ fn read_layers<'a>(
         {
             let plated = layers::plating_from_function(function)
                 .or_else(|| layers::plating_from_name(art.name));
-            let (holes, rest) = gerber_holes(items, plated, &mut design, art.name);
+            let max_holes = excellon::MAX_HOLES;
+            let (holes, rest) = gerber_holes(items, plated, max_holes, &mut design, art.name);
             drills.push(Drills {
                 holes,
                 layers: DrillLayers::new(
@@ -734,25 +735,107 @@ fn number_inner_layers(artwork: &mut [Artwork<'_>], design: &mut Design) {
     ));
 }
 
+/// The ends of the centre line and the width of a stadium: two parallel lines joined by half
+/// circles (an obround aperture, turned or not). A circle has equal ends.
+fn stadium_axis(shape: &Shape) -> Option<(Point, Point, Coord)> {
+    /// Rounding of the corners, in nanometres.
+    const SLACK: f64 = 5.0;
+    let Shape::Polygon(polygon) = shape else {
+        return None;
+    };
+    if !polygon.holes.is_empty() {
+        return None;
+    }
+    let outline = &polygon.outline;
+    let mut from = outline.start;
+    let mut lines = Vec::new();
+    let mut arcs = Vec::new();
+    if outline.segments.len() > 4 {
+        return None;
+    }
+    for (k, segment) in outline.segments.iter().enumerate() {
+        match segment {
+            PathSegment::Line { to } => lines.push((k, from, *to)),
+            PathSegment::Arc { center, sweep, .. } => arcs.push((k, from, *center, *sweep)),
+        }
+        from = segment.end();
+    }
+    if let ([], [(_, start, center, sweep)]) = (&lines[..], &arcs[..])
+        && sweep.abs() > 359.9
+    {
+        let radius = start.distance(*center).round() as Coord;
+        return (radius > 0).then_some((*center, *center, 2 * radius));
+    }
+    let [(_, p1, c1, sweep1), (k2, p2, c2, sweep2)] = arcs[..] else {
+        return None;
+    };
+    let radius = p1.distance(c1);
+    if (sweep1.abs() - 180.0).abs() > 0.1
+        || (sweep1 - sweep2).abs() > 0.1
+        || (radius - p2.distance(c2)).abs() > SLACK
+        || radius < 1.0
+        || from.distance(outline.start) > SLACK
+    {
+        return None;
+    }
+    let width = (2.0 * radius).round() as Coord;
+    let Some(&(k, _, _)) = lines.first() else {
+        return (c1.distance(c2) <= SLACK).then_some((c1, c1, width));
+    };
+    // Lines and arcs alternate, and each line is the way from one centre to the other.
+    if lines.len() != 2 || lines[1].0 != k + 2 || k2 % 2 == k % 2 {
+        return None;
+    }
+    let along = |(_, a, b): (usize, Point, Point)| {
+        let (line, axis) = (b - a, c2 - c1);
+        let off = |sign: i64| {
+            ((line.x - sign * axis.x) as f64).hypot((line.y - sign * axis.y) as f64) <= SLACK
+        };
+        off(1) || off(-1)
+    };
+    // The half circle turns away from the axis, from a point square to it.
+    let (axis, spoke) = (c2 - c1, p2 - c2);
+    let (ax, ay, sx, sy) = (axis.x as f64, axis.y as f64, spoke.x as f64, spoke.y as f64);
+    let square = (ax * sx + ay * sy).abs() <= SLACK * ax.hypot(ay);
+    let outward = (ax * sy - ay * sx) * sweep2 < 0.0;
+    (along(lines[0]) && along(lines[1]) && square && outward).then_some((c1, c2, width))
+}
+
 /// Converts the flashes and draws of a Gerber drill file into holes; anything else stays
-/// artwork.
+/// artwork, with one warning when it is dark. At most `max_holes` holes are made.
 fn gerber_holes(
     items: Vec<gerber::Item>,
     plated: Option<bool>,
+    max_holes: usize,
     design: &mut Design,
     file: &str,
 ) -> (Vec<excellon::Drilled>, Vec<gerber::Item>) {
     let mut holes = Vec::new();
     let mut rest = Vec::new();
     let mut limited = false;
+    let mut left_over = 0usize;
     for it in items {
-        if it.clear || limited || holes.len() >= excellon::MAX_HOLES {
+        if it.clear || limited || holes.len() >= max_holes {
             limited |= !it.clear;
             rest.push(it);
             continue;
         }
+        if it.filled
+            && let Some((start, end, diameter)) = stadium_axis(&it.shape)
+            && diameter <= excellon::MAX_DIAMETER
+        {
+            holes.push(excellon::Drilled {
+                start,
+                end,
+                diameter,
+                plated,
+            });
+            continue;
+        }
         match it.shape {
-            Shape::Circle { center, radius } if it.filled && radius > 0 => {
+            Shape::Circle { center, radius }
+                if it.filled && radius > 0 && radius <= excellon::MAX_DIAMETER / 2 =>
+            {
                 holes.push(excellon::Drilled {
                     start: center,
                     end: center,
@@ -782,7 +865,7 @@ fn gerber_holes(
                     sweep,
                     excellon::ARC_TOLERANCE,
                 );
-                if path.len().saturating_sub(1) > excellon::MAX_HOLES - holes.len() {
+                if path.len().saturating_sub(1) > max_holes - holes.len() {
                     limited = true;
                     rest.push(it);
                     continue;
@@ -794,16 +877,24 @@ fn gerber_holes(
                     plated,
                 }));
             }
-            _ => rest.push(it),
+            _ => {
+                left_over += 1;
+                rest.push(it);
+            }
         }
+    }
+    if left_over > 0 {
+        design.diagnostics.push(Diagnostic::warning(
+            "gerber.drill.unsupported",
+            format!(
+                "{file}: {left_over} drawing(s) that are no round hole or slot are kept as artwork"
+            ),
+        ));
     }
     if limited {
         design.diagnostics.push(Diagnostic::warning(
             "gerber.drill.limit",
-            format!(
-                "{file}: drill routes exceeding {} holes are kept as artwork",
-                excellon::MAX_HOLES
-            ),
+            format!("{file}: drill routes exceeding {max_holes} holes are kept as artwork"),
         ));
     }
     (holes, rest)

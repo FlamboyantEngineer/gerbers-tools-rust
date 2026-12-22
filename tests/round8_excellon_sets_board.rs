@@ -176,3 +176,46 @@ fn commands_joined_in_one_percent_block_are_gerber() {
     let prose = "50% MOMM and FSLA are names, 20% not\n";
     assert_eq!(identify("a.txt", prose), FileKind::Unknown);
 }
+
+/// GX8-19, GT-DRILL-7.2
+#[test]
+fn obround_flashes_of_a_gerber_drill_file_are_slots() {
+    let file = |body: &str| {
+        format!(
+            "%TF.FileFunction,Plated,1,2,PTH*%%FSLAX24Y24*%%MOMM*%%ADD10O,1X2*%%ADD11O,3X1*%\
+             %ADD12R,1X1*%%ADD13O,1X1*%D10*{body}M02*"
+        )
+    };
+    let read = |body: &str| set(&[("a-drl.gbr", &file(body))]);
+    let d = read("X100000Y0D03*D11*X200000Y0D03*%LR45*%X300000Y0D03*%LR0*%D13*X0Y0D03*");
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    let b = d.board.unwrap();
+    assert!(b.graphics.is_empty(), "{:?}", b.graphics);
+    let slots: Vec<_> = b
+        .holes
+        .iter()
+        .map(|h| {
+            let near = |v: i64| (v + 5) / 10 * 10;
+            (
+                h.position.x,
+                near(h.drill.diameter),
+                h.drill.slot_length.map(near),
+                h.drill.slot_rotation.rem_euclid(180.).round() as i64,
+            )
+        })
+        .collect();
+    assert_eq!(
+        slots,
+        [
+            (10_000_000, 1_000_000, Some(2_000_000), 90),
+            (20_000_000, 1_000_000, Some(3_000_000), 0),
+            (30_000_000, 1_000_000, Some(3_000_000), 45),
+            (0, 1_000_000, None, 0),
+        ]
+    );
+    // What is no hole is kept as artwork, and one warning counts it.
+    let d = read("D12*X0Y0D03*X100000Y0D03*");
+    assert_eq!(codes(&d), ["gerber.drill.unsupported"]);
+    assert!(d.diagnostics[0].message.contains("2 drawing(s)"));
+    assert_eq!(d.board.unwrap().graphics.len(), 2);
+}

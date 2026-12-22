@@ -3,7 +3,8 @@
 //!
 //! Nothing here touches a file system, so the reader works the same in a browser.
 
-use miniz_oxide::inflate::{self, TINFLStatus};
+use miniz_oxide::inflate::stream::{InflateState, inflate};
+use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 /// Most bytes one job may unpack to, in total.
 pub const MAX_UNPACKED: usize = 1 << 30;
@@ -59,16 +60,40 @@ fn is_tar(bytes: &[u8]) -> bool {
     stored == Some(sum) && bytes[0] != 0
 }
 
-/// Undoes one layer of gzip or `compress`; other bytes are returned as they are.
+/// Undoes one layer of gzip or `compress`; other bytes are returned as they are. The members of
+/// a gzip stream are joined, each checked against its length and CRC-32.
 ///
 /// # Errors
 ///
 /// A damaged stream, or one that unpacks past `limit` bytes.
 pub fn decompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    expand(bytes, limit).map_err(|e| e.text(limit))
+}
+
+/// Why a compressed stream was not unpacked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fault {
+    /// It holds more bytes than allowed.
+    TooLarge,
+    /// It cannot be read.
+    Damaged(&'static str),
+}
+
+impl Fault {
+    pub(super) fn text(self, limit: usize) -> String {
+        match self {
+            Self::TooLarge => format!("stream unpacks to more than {limit} bytes"),
+            Self::Damaged(why) => why.to_owned(),
+        }
+    }
+}
+
+/// [`decompress`], telling a stream that is too large from a damaged one.
+pub(super) fn expand(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Fault> {
     match sniff(bytes) {
         Container::Gzip => gunzip(bytes, limit),
         Container::Compress => uncompress(bytes, limit),
-        _ if bytes.len() > limit => Err(format!("stream unpacks to more than {limit} bytes")),
+        _ if bytes.len() > limit => Err(Fault::TooLarge),
         _ => Ok(bytes.to_vec()),
     }
 }
@@ -79,8 +104,8 @@ pub fn decompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
 ///
 /// # Errors
 ///
-/// A damaged archive, or one that unpacks past [`MAX_UNPACKED`] bytes or [`MAX_ENTRIES`]
-/// entries.
+/// A damaged archive (also a checksum that does not match), or one that unpacks past
+/// [`MAX_UNPACKED`] bytes or [`MAX_ENTRIES`] entries.
 pub fn unpack(name: &str, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     match sniff(bytes) {
         Container::Gzip | Container::Compress => {
@@ -94,6 +119,33 @@ pub fn unpack(name: &str, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String
         Container::Tar => untar(bytes),
         Container::Plain => Ok(vec![(name.to_owned(), decompress(bytes, MAX_UNPACKED)?)]),
     }
+}
+
+/// The paths [`unpack`] would give, without unpacking the files: a zip is answered from its
+/// directory and a tar from its headers. Only a gzip or `compress` layer around the archive is
+/// undone, in memory.
+///
+/// # Errors
+///
+/// As [`unpack`], except that damage inside a zip entry is not noticed.
+pub fn entry_names(name: &str, bytes: &[u8]) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    match sniff(bytes) {
+        Container::Gzip | Container::Compress => {
+            let inner = decompress(bytes, MAX_UNPACKED)?;
+            match sniff(&inner) {
+                Container::Tar | Container::Zip => return entry_names(name, &inner),
+                _ => names.push(strip_compressed_suffix(name).to_owned()),
+            }
+        }
+        Container::Zip => zip_entries(bytes, |e| {
+            names.push(e.name);
+            Ok(())
+        })?,
+        Container::Tar => tar_entries(bytes, |name, _| names.push(name))?,
+        Container::Plain => names.push(name.to_owned()),
+    }
+    Ok(names)
 }
 
 fn strip_compressed_suffix(name: &str) -> &str {
@@ -134,6 +186,13 @@ fn c_string(field: &[u8]) -> String {
 
 fn untar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut out = Vec::new();
+    tar_entries(bytes, |name, data| out.push((name, data.to_vec())))?;
+    Ok(out)
+}
+
+/// Gives `file` the name and contents of every file of a tar.
+fn tar_entries(bytes: &[u8], mut file: impl FnMut(String, &[u8])) -> Result<(), String> {
+    let mut count = 0usize;
     let mut total = 0usize;
     let mut at = 0usize;
     let mut long_name: Option<String> = None;
@@ -169,10 +228,11 @@ fn untar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
                 if total > MAX_UNPACKED {
                     return Err(format!("archive unpacks to more than {MAX_UNPACKED} bytes"));
                 }
-                if out.len() >= MAX_ENTRIES {
+                if count >= MAX_ENTRIES {
                     return Err(format!("archive holds more than {MAX_ENTRIES} files"));
                 }
-                out.push((name, data.to_vec()));
+                count += 1;
+                file(name, data);
             }
             _ => {
                 long_name = None;
@@ -181,7 +241,7 @@ fn untar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         }
         at = data_start + size.div_ceil(512) * 512;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The value of `key` in a pax extended header (`"<len> key=value\n"` records).
@@ -204,7 +264,22 @@ fn le32(b: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?)).ok()
 }
 
-fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// One file of a zip, as its central directory lists it.
+struct ZipEntry {
+    name: String,
+    method: usize,
+    crc: usize,
+    packed: usize,
+    size: usize,
+    /// Where its local header is.
+    local: usize,
+}
+
+/// Gives `file` every file of a zip's central directory (at most 65 535, the format's limit).
+fn zip_entries(
+    bytes: &[u8],
+    mut file: impl FnMut(ZipEntry) -> Result<(), String>,
+) -> Result<(), String> {
     // The end of central directory record is in the last 64 KiB + 22 bytes.
     let floor = bytes.len().saturating_sub(65_557);
     let eocd = (floor..bytes.len().saturating_sub(21))
@@ -216,8 +291,6 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     if count == 0xFFFF || at == 0xFFFF_FFFF {
         return Err("zip: ZIP64 archives are not supported".to_owned());
     }
-    let mut out = Vec::with_capacity(count.min(MAX_ENTRIES));
-    let mut total = 0usize;
     for _ in 0..count {
         let bad = || "zip: damaged central directory".to_owned();
         if !bytes
@@ -226,102 +299,221 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         {
             return Err(bad());
         }
-        let method = le16(bytes, at + 10).ok_or_else(bad)?;
-        let packed = le32(bytes, at + 20).ok_or_else(bad)?;
-        let size = le32(bytes, at + 24).ok_or_else(bad)?;
         let name_len = le16(bytes, at + 28).ok_or_else(bad)?;
         let extra_len = le16(bytes, at + 30).ok_or_else(bad)?;
         let comment_len = le16(bytes, at + 32).ok_or_else(bad)?;
-        let local = le32(bytes, at + 42).ok_or_else(bad)?;
         let name = bytes.get(at + 46..at + 46 + name_len).ok_or_else(bad)?;
-        let name = String::from_utf8_lossy(name).replace('\\', "/");
+        let entry = ZipEntry {
+            name: String::from_utf8_lossy(name).replace('\\', "/"),
+            method: le16(bytes, at + 10).ok_or_else(bad)?,
+            crc: le32(bytes, at + 16).ok_or_else(bad)?,
+            packed: le32(bytes, at + 20).ok_or_else(bad)?,
+            size: le32(bytes, at + 24).ok_or_else(bad)?,
+            local: le32(bytes, at + 42).ok_or_else(bad)?,
+        };
         at += 46 + name_len + extra_len + comment_len;
-        if name.ends_with('/') {
+        if entry.name.ends_with('/') {
             continue;
         }
-        if packed == 0xFFFF_FFFF || size == 0xFFFF_FFFF {
+        if entry.packed == 0xFFFF_FFFF || entry.size == 0xFFFF_FFFF {
             return Err("zip: ZIP64 archives are not supported".to_owned());
         }
-        let lbad = || format!("zip: damaged entry {name}");
+        file(entry)?;
+    }
+    Ok(())
+}
+
+fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    zip_entries(bytes, |e| {
+        let name = e.name;
+        let bad = || format!("zip: damaged entry {name}");
         if !bytes
-            .get(local..)
+            .get(e.local..)
             .is_some_and(|b| b.starts_with(b"PK\x03\x04"))
         {
-            return Err(lbad());
+            return Err(bad());
         }
-        let start = local
+        let start = e.local
             + 30
-            + le16(bytes, local + 26).ok_or_else(lbad)?
-            + le16(bytes, local + 28).ok_or_else(lbad)?;
+            + le16(bytes, e.local + 26).ok_or_else(bad)?
+            + le16(bytes, e.local + 28).ok_or_else(bad)?;
         let raw = bytes
             .get(start..)
-            .and_then(|tail| tail.get(..packed))
-            .ok_or_else(lbad)?;
-        total = total.saturating_add(size);
+            .and_then(|tail| tail.get(..e.packed))
+            .ok_or_else(bad)?;
+        total = total.saturating_add(e.size);
         if total > MAX_UNPACKED {
             return Err(format!("archive unpacks to more than {MAX_UNPACKED} bytes"));
         }
-        let data = match method {
-            0 if packed == size => raw.to_vec(),
-            0 => return Err(lbad()),
-            8 => inflate_raw(raw, size.max(1))?,
+        let data = match e.method {
+            0 => raw.to_vec(),
+            8 => {
+                let mut out = Inflated::default();
+                out.member(raw, e.size)
+                    .map_err(|f| format!("zip: {name}: {}", f.text(e.size)))?;
+                out.finish()
+            }
             m => return Err(format!("zip: {name} uses compression method {m}")),
         };
-        if data.len() != size {
-            return Err(lbad());
+        if data.len() != e.size {
+            return Err(bad());
         }
-        if out.len() >= MAX_ENTRIES {
-            return Err(format!("archive holds more than {MAX_ENTRIES} files"));
+        if crc32(&data) as usize != e.crc {
+            return Err(format!("zip: {name} does not match its checksum"));
         }
         out.push((name, data));
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
-fn inflate_raw(raw: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    inflate::decompress_to_vec_with_limit(raw, limit).map_err(|e| match e.status {
-        TINFLStatus::HasMoreOutput => format!("stream unpacks to more than {limit} bytes"),
-        s => format!("damaged deflate stream ({s:?})"),
-    })
+/// The output of one or more raw DEFLATE streams. `data[..len]` is inflated; the rest is room
+/// for more, kept across streams so that it is cleared once however many there are.
+#[derive(Default)]
+struct Inflated {
+    data: Vec<u8>,
+    len: usize,
 }
 
-fn gunzip(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    let bad = || "gzip: header cut short".to_owned();
-    if bytes.len() < 18 || bytes[2] != 8 {
-        return Err("gzip: not a deflate stream".to_owned());
+impl Inflated {
+    /// Inflates one stream from `input` after the bytes already here, and returns the number
+    /// of input bytes it used. All streams together hold at most `limit` bytes.
+    fn member(&mut self, input: &[u8], limit: usize) -> Result<usize, Fault> {
+        let mut state = InflateState::new_boxed(DataFormat::Raw);
+        let mut used = 0;
+        // One byte past the limit tells a full stream from one that is too large.
+        let most = limit.saturating_add(1);
+        if self.data.is_empty() {
+            let guess = input.len().saturating_mul(4).max(1 << 10);
+            self.data.resize(guess.min(most), 0);
+        }
+        loop {
+            if self.len == self.data.len() {
+                let more = self.data.len().saturating_mul(2).min(most);
+                self.data.resize(more, 0);
+            }
+            let r = inflate(
+                &mut state,
+                &input[used..],
+                &mut self.data[self.len..],
+                MZFlush::None,
+            );
+            used += r.bytes_consumed;
+            self.len += r.bytes_written;
+            if self.len > limit {
+                return Err(Fault::TooLarge);
+            }
+            match r.status {
+                Ok(MZStatus::StreamEnd) => return Ok(used),
+                Ok(_) | Err(MZError::Buf) => {
+                    let stuck = r.bytes_consumed == 0 && r.bytes_written == 0;
+                    if stuck && self.len < self.data.len() {
+                        return Err(Fault::Damaged("deflate stream is cut short"));
+                    }
+                }
+                Err(_) => return Err(Fault::Damaged("damaged deflate stream")),
+            }
+        }
     }
-    let flags = bytes[3];
+
+    fn finish(mut self) -> Vec<u8> {
+        self.data.truncate(self.len);
+        self.data
+    }
+}
+
+/// A gzip file (RFC 1952): its members joined, trailing zero padding ignored.
+fn gunzip(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Fault> {
+    let mut out = Inflated::default();
+    let mut rest = bytes;
+    loop {
+        let body = gzip_body(rest)?;
+        let start = out.len;
+        let used = out.member(body, limit)?;
+        let trailer = (le32(body, used), le32(body, used + 4));
+        let (Some(crc), Some(size)) = trailer else {
+            return Err(Fault::Damaged("gzip: cut short"));
+        };
+        let member = &out.data[start..out.len];
+        // The size is written modulo 2^32.
+        if crc32(member) as usize != crc || member.len() as u32 as usize != size {
+            return Err(Fault::Damaged("gzip: contents do not match their checksum"));
+        }
+        rest = &body[used + 8..];
+        if rest.iter().all(|&b| b == 0) {
+            return Ok(out.finish());
+        }
+    }
+}
+
+/// The DEFLATE data after a gzip member's header.
+fn gzip_body(bytes: &[u8]) -> Result<&[u8], Fault> {
+    let short = Fault::Damaged("gzip: header cut short");
+    let &[0x1F, 0x8B, method, flags, ..] = bytes else {
+        return Err(Fault::Damaged("gzip: not a gzip member"));
+    };
+    if method != 8 || flags & 0xE0 != 0 {
+        return Err(Fault::Damaged("gzip: not a deflate stream"));
+    }
     let mut at = 10usize;
     if flags & 4 != 0 {
-        at += 2 + le16(bytes, at).ok_or_else(bad)?;
+        at += 2 + le16(bytes, at).ok_or(short)?;
     }
     for bit in [8u8, 16] {
         if flags & bit != 0 {
             let end = bytes
                 .get(at..)
                 .and_then(|b| b.iter().position(|&c| c == 0))
-                .ok_or_else(bad)?;
+                .ok_or(short)?;
             at += end + 1;
         }
     }
     if flags & 2 != 0 {
         at += 2;
     }
-    let body = bytes.get(at..).ok_or_else(bad)?;
-    // `decompress_to_vec_with_limit` stops at the end of the deflate stream; trailing members
-    // (concatenated gzip) are rare in ODB++ and ignored.
-    inflate_raw(body, limit)
+    bytes.get(at..).ok_or(short)
+}
+
+const fn crc_table() -> [u32; 256] {
+    let mut table = [0; 256];
+    let mut n = 0;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[n] = c;
+        n += 1;
+    }
+    table
+}
+
+static CRC_TABLE: [u32; 256] = crc_table();
+
+/// The CRC-32 of gzip and zip.
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0u32, |c, b| {
+        CRC_TABLE[usize::from((c as u8) ^ b)] ^ (c >> 8)
+    })
 }
 
 /// Unix `compress` (LZW, `.Z`) decoder.
-fn uncompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+fn uncompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Fault> {
     if bytes.len() < 3 {
-        return Err("compress: header cut short".to_owned());
+        return Err(Fault::Damaged("compress: header cut short"));
     }
     let max_bits = u32::from(bytes[2] & 0x1F);
     let block_mode = bytes[2] & 0x80 != 0;
     if !(9..=16).contains(&max_bits) {
-        return Err(format!("compress: {max_bits}-bit codes are not supported"));
+        return Err(Fault::Damaged("compress: unsupported code width"));
     }
     let data = &bytes[3..];
     let first_free: usize = if block_mode { 257 } else { 256 };
@@ -337,10 +529,7 @@ fn uncompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     // Codes come in groups of 8 of the same width; a width change skips to the next group.
     let mut bit_pos: usize = 0;
     let mut group_start: usize = 0;
-    let total_bits = data
-        .len()
-        .checked_mul(8)
-        .ok_or("compress: stream too large")?;
+    let total_bits = data.len().checked_mul(8).ok_or(Fault::TooLarge)?;
     while bit_pos + bits as usize <= total_bits {
         let mut code: u32 = 0;
         for k in 0..bits as usize {
@@ -363,10 +552,10 @@ fn uncompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
         }
         let Some(p) = prev else {
             if code > 255 {
-                return Err("compress: damaged stream".to_owned());
+                return Err(Fault::Damaged("compress: damaged stream"));
             }
             if out.len() == limit {
-                return Err(format!("stream unpacks to more than {limit} bytes"));
+                return Err(Fault::TooLarge);
             }
             first_byte = code as u8;
             out.push(first_byte);
@@ -380,7 +569,7 @@ fn uncompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
                 stack.push(first_byte);
                 p
             }
-            std::cmp::Ordering::Greater => return Err("compress: damaged stream".to_owned()),
+            std::cmp::Ordering::Greater => return Err(Fault::Damaged("compress: damaged stream")),
         };
         while c as usize >= first_free {
             stack.push(suffix[c as usize]);
@@ -389,7 +578,7 @@ fn uncompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
         first_byte = c as u8;
         stack.push(first_byte);
         if stack.len() > limit - out.len() {
-            return Err(format!("stream unpacks to more than {limit} bytes"));
+            return Err(Fault::TooLarge);
         }
         out.extend(stack.drain(..).rev());
         if next < 1 << max_bits {
@@ -440,13 +629,64 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].0, "job/matrix/matrix");
         assert_eq!(files[1].1, b"UNITS=MM\n");
-        // Wrap it in gzip by hand: header, raw deflate, trailer.
-        let deflated = miniz_oxide::deflate::compress_to_vec(&tar, 6);
-        let mut gz = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3];
-        gz.extend(deflated);
-        gz.extend([0u8; 8]);
-        let again = unpack("job.tgz", &gz).unwrap();
+        let again = unpack("job.tgz", &gzip(&tar)).unwrap();
         assert_eq!(again, files);
+        let names: Vec<String> = files.into_iter().map(|f| f.0).collect();
+        assert_eq!(entry_names("job.tar", &tar).unwrap(), names);
+        assert_eq!(entry_names("job.tgz", &gzip(&tar)).unwrap(), names);
+        assert!(entry_names("job.tar", &tar[..515]).is_err());
+        assert_eq!(
+            entry_names("features.gz", &gzip(b"x")).unwrap(),
+            ["features"]
+        );
+        assert_eq!(entry_names("notes", b"x").unwrap(), ["notes"]);
+    }
+
+    /// A gzip member of `data`: header, raw deflate, trailer.
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut gz = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3];
+        gz.extend(miniz_oxide::deflate::compress_to_vec(data, 6));
+        gz.extend(crc32(data).to_le_bytes());
+        gz.extend((data.len() as u32).to_le_bytes());
+        gz
+    }
+
+    /// G7-4
+    #[test]
+    fn gzip_members_are_joined_and_checked() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let (a, b) = (b"L 0 0 1 0 0 P 0\n".repeat(300), b"L 5 5 6 5 0 P 0\n");
+        let mut file = gzip(&a);
+        // The second member has an extra field, a name, a comment and a header checksum.
+        file.extend([0x1F, 0x8B, 8, 0x1E, 0, 0, 0, 0, 0, 3, 2, 0, 9, 9]);
+        file.extend(b"name\0comment\0\x01\x02");
+        file.extend(&gzip(b)[10..]);
+        let joined = [&a[..], b].concat();
+        assert_eq!(decompress(&file, joined.len()).unwrap(), joined);
+        assert_eq!(expand(&file, joined.len() - 1), Err(Fault::TooLarge));
+        file.extend([0; 600]);
+        assert_eq!(decompress(&file, 1 << 20).unwrap(), joined);
+        file.push(1);
+        assert!(decompress(&file, 1 << 20).is_err());
+
+        let good = gzip(b);
+        let n = good.len();
+        for (at, what) in [(n - 8, "crc"), (n - 1, "size"), (3, "reserved flags")] {
+            let mut bad = good.clone();
+            bad[at] ^= 0x80;
+            assert!(decompress(&bad, 1 << 20).is_err(), "{what}");
+        }
+        for end in 0..n {
+            assert!(gunzip(&good[..end], 1 << 20).is_err(), "cut at {end}");
+        }
+        assert_eq!(decompress(&gzip(b""), 0).unwrap(), b"");
+    }
+
+    #[test]
+    fn many_gzip_members_inflate_in_linear_time() {
+        let piece = b"0123456789abcdef".repeat(16);
+        let file = gzip(&piece).repeat(5_000);
+        assert_eq!(decompress(&file, 1 << 30).unwrap(), piece.repeat(5_000));
     }
 
     #[test]

@@ -77,13 +77,19 @@ pub fn is_odb_tree<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
 }
 
 /// Whether a file name looks like an ODB++ archive by its extension: `.tgz`, `.tar.gz`,
-/// `.tar`, `.zip`. Sniff the contents with [`archive::sniff`] or try [`read_archive`] to be
-/// sure; a Gerber set can be zipped too.
+/// `.tar`, `.zip`. Ask [`is_job_archive`] to be sure; a Gerber set can be zipped too.
 pub fn is_archive_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     [".tgz", ".tar.gz", ".tar", ".zip", ".tar.z"]
         .iter()
         .any(|s| n.ends_with(s))
+}
+
+/// Whether an archive holds an ODB++ job, from the names of its files
+/// ([`archive::entry_names`]). False for a damaged archive and for what is no archive.
+pub fn is_job_archive(name: &str, bytes: &[u8]) -> bool {
+    archive::entry_names(name, bytes)
+        .is_ok_and(|names| is_odb_tree(names.iter().map(String::as_str)))
 }
 
 /// What reading one job may cost.

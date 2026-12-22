@@ -445,12 +445,42 @@ fn tar(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+/// CRC-32 of gzip and zip, one bit at a time.
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0u32, |c, &b| {
+        (0..8).fold(c ^ u32::from(b), |c, _| {
+            c >> 1 ^ if c & 1 == 1 { 0xEDB8_8320 } else { 0 }
+        })
+    })
+}
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut gz = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3];
+    gz.extend(miniz_oxide::deflate::compress_to_vec(data, 6));
+    gz.extend(crc32(data).to_le_bytes());
+    gz.extend((data.len() as u32).to_le_bytes());
+    gz
+}
+
+/// Whether `bytes` is told to be a job, and the names agree with what unpacking gives.
+fn is_job(name: &str, bytes: &[u8]) -> bool {
+    let unpacked = odb::archive::unpack(name, bytes).unwrap();
+    let names: Vec<String> = unpacked.into_iter().map(|e| e.0).collect();
+    assert_eq!(odb::archive::entry_names(name, bytes).unwrap(), names);
+    odb::is_job_archive(name, bytes)
+}
+
 #[test]
 fn reads_a_tgz() {
     let t = tar(&demo_files());
-    let mut gz = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3];
-    gz.extend(miniz_oxide::deflate::compress_to_vec(&t, 6));
-    gz.extend([0u8; 8]);
+    let gz = gzip(&t);
+    assert!(is_job("demo.tar", &t));
+    assert!(is_job("demo.tgz", &gz));
+    assert!(!is_job(
+        "other.tar",
+        &tar(&[("a/matrix.txt".to_owned(), vec![1])])
+    ));
+    assert!(!odb::is_job_archive("cut.tgz", &gz[..gz.len() / 2]));
     let d = odb::read_archive("demo.tgz", &gz, &Options::default()).unwrap();
     check_demo(&d);
 }
@@ -469,7 +499,8 @@ fn reads_a_zip() {
         local.extend(20u16.to_le_bytes());
         local.extend(0u16.to_le_bytes());
         local.extend(8u16.to_le_bytes());
-        local.extend([0u8; 8]); // time, date, crc
+        local.extend([0u8; 4]); // time, date
+        local.extend(crc32(data).to_le_bytes());
         local.extend((packed.len() as u32).to_le_bytes());
         local.extend((data.len() as u32).to_le_bytes());
         local.extend((name.len() as u16).to_le_bytes());
@@ -482,7 +513,8 @@ fn reads_a_zip() {
         central.extend(20u16.to_le_bytes());
         central.extend(0u16.to_le_bytes());
         central.extend(8u16.to_le_bytes());
-        central.extend([0u8; 8]);
+        central.extend([0u8; 4]);
+        central.extend(crc32(data).to_le_bytes());
         central.extend((packed.len() as u32).to_le_bytes());
         central.extend((data.len() as u32).to_le_bytes());
         central.extend((name.len() as u16).to_le_bytes());
@@ -502,6 +534,15 @@ fn reads_a_zip() {
     out.extend(0u16.to_le_bytes());
     let d = odb::read_archive("demo.zip", &out, &Options::default()).unwrap();
     check_demo(&d);
+
+    assert!(is_job("demo.zip", &out));
+
+    // G7-4: contents that do not match the checksum are refused; the names still read.
+    let mut damaged = out.clone();
+    damaged[cd_offset as usize + 16] ^= 1;
+    let refused = odb::archive::unpack("bad.zip", &damaged).unwrap_err();
+    assert!(refused.contains("checksum"), "{refused}");
+    assert!(odb::is_job_archive("bad.zip", &damaged));
 
     // A damaged size in the directory must not bypass the unpacked-byte
     // limit or let a short inflate silently remove part of a layer.

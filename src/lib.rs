@@ -13,10 +13,10 @@
 //! | an ODB++ archive or folder | [`odb::read_archive`] or [`odb::read_files`] |
 //!
 //! All give an [`ecad_model::Design`]: the board in `board`, and every problem in `diagnostics`
-//! with a stable code. In a set, each Gerber file becomes the graphics of one board layer,
-//! identified from its X2 `FileFunction` attribute or, failing that, its file name. Drill files
-//! become holes. The profile layer becomes the board outline. An IPC-D-356 netlist gives the
-//! copper its nets.
+//! with a stable code. Only a group or an ODB++ job can fail as a whole, with an [`Error`]. In a
+//! set, each Gerber file becomes the graphics of one board layer, identified from its X2
+//! `FileFunction` attribute or, failing that, its file name. Drill files become holes. The
+//! profile layer becomes the board outline. An IPC-D-356 netlist gives the copper its nets.
 //!
 //! ```
 //! use ecad_model::Layer;
@@ -52,6 +52,7 @@
 #![forbid(unsafe_code)]
 
 mod aperture;
+mod error;
 pub mod excellon;
 pub mod gerber;
 mod groups;
@@ -69,6 +70,7 @@ use ecad_model::layer::{Layer, LayerInfo, LayerSpan};
 use ecad_model::outline;
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
+pub use error::Error;
 pub use warning::Warning;
 
 pub use groups::{GerberGroup, group_files, read_group, read_group_with_test_points};

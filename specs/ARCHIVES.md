@@ -30,4 +30,5 @@ wants to look into a packed Gerber set.
 - **3.1** An archive unpacks to at most 1 GiB (`MAX_UNPACKED`) and 500 000 files (`MAX_ENTRIES`).
 - **3.2** The compressed files inside one ODB++ job share a further 1 GiB. Past it they read as missing, with the
   error diagnostic `odb.job.too-large`.
-- **3.3** A damaged archive, or one past a limit, is an error; no part of it is returned.
+- **3.3** A damaged or unsupported archive (`Error::Archive`), or one past a limit (`TooLarge`), is an error; no
+  part of it is returned.

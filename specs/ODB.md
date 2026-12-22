@@ -12,8 +12,8 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   first bytes decide. A plain file wins over a packed one of the same name. A file that cannot be unpacked
   is missing for the reader, with `odb.job.damaged-file`.
 - **1.3** Text is UTF-8, or Latin-1 when it is not valid UTF-8.
-- **1.4** Errors: no `matrix/matrix`, a damaged archive or matrix file, a matrix without steps, or a step asked
-  for that does not exist. A design that is returned always has a board.
+- **1.4** Errors: no `matrix/matrix` (`Error::NotAJob`), a matrix that cannot be read or has no steps (`Matrix`),
+  a step asked for that does not exist (`MissingStep`), and those of the archive (GT-ARCHIVE-3.3). A design that is returned always has a board.
 - **1.5** `misc/info` gives the version (`ODB_VERSION_MAJOR.MINOR`), the generator (`SAVE_APP`, else
   `ODB_SOURCE`) and the default `UNITS`. No version is refused.
 

@@ -1,6 +1,6 @@
 //! Fabrication group discovery and loading using synthetic workspace files.
 use ecad_model::layer::{Layer, Side};
-use gerber_tools::{SourceFile, group_files, read_group};
+use gerber_tools::{Error, SourceFile, group_files, read_group};
 use std::sync::Arc;
 
 fn names(files: &[&str]) -> Vec<String> {
@@ -220,6 +220,7 @@ fn a_broken_job_does_not_claim_its_neighbors() {
                 text
             }])
             .unwrap_err()
+            .to_string()
             .contains(error)
         );
     }
@@ -529,6 +530,30 @@ fn fabrication_extensions_are_public_and_do_not_overlap() {
         assert_eq!(hits, [list], "{extension}");
     }
     assert!(!lists.iter().any(|f| f("kicad_pcb") || f("")));
+}
+
+/// GT-GROUP-4.2: each reason has its kind and keeps its text, also through `?` into a `String`.
+#[test]
+fn group_errors_have_a_kind_and_convert_into_their_text() {
+    fn text(files: &[SourceFile<'_>]) -> Result<(), String> {
+        read_group(files)?;
+        Ok(())
+    }
+    let job = |name| SourceFile { name, text: "{" };
+    assert_eq!(read_group(&[]).unwrap_err(), Error::NoFiles);
+    assert_eq!(text(&[]).unwrap_err(), "No fabrication files available");
+    let two = [job("a.gbrjob"), job("b.gbrjob")];
+    assert_eq!(read_group(&two).unwrap_err(), Error::MisplacedJob);
+    assert_eq!(
+        text(&two).unwrap_err(),
+        "Expected a single Gerber job as the first document"
+    );
+    let error = read_group(&two[..1]).unwrap_err();
+    assert!(matches!(error, Error::Manifest(_)), "{error:?}");
+    assert_eq!(
+        text(&two[..1]).unwrap_err(),
+        "a.gbrjob must contain valid JSON"
+    );
 }
 
 /// GT-GROUP-1.3: every name part that names a layer comes off the board name, so two boards in

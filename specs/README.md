@@ -29,7 +29,8 @@ These hold in every area.
   number that is not finite reads as 0.
 - **GT-CORE-1.4** The Gerber, Excellon and IPC-D-356 readers never fail and never panic on input: a
   part that cannot be read is skipped with a diagnostic. Only a group ([GROUPS.md](GROUPS.md)) and an
-  ODB++ job ([ODB.md](ODB.md)) can return an error, a message as `String`.
+  ODB++ job ([ODB.md](ODB.md)) with its archive ([ARCHIVES.md](ARCHIVES.md)) can return an error, a
+  `gerber_tools::Error`. Its kind is stable; its message is for the user. It converts into a `String`.
 - **GT-CORE-1.5** A UTF-8 byte order mark at the start of a file is skipped.
 - **GT-CORE-1.6** The result of a set is an `ecad_model::Design` with source format `Gerber`, named
   after the first file; of a job, `OdbPlusPlus`, named as the caller says. Problems are in

@@ -8,6 +8,7 @@ use ecad_model::board::{PadKind, PadShape};
 use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::{Board, Design, SourceFormat};
+use gerber_tools::Error;
 use gerber_tools::odb::{self, OdbFile, Options};
 
 fn demo_files() -> Vec<(String, Vec<u8>)> {
@@ -541,7 +542,10 @@ fn reads_a_zip() {
     let mut damaged = out.clone();
     damaged[cd_offset as usize + 16] ^= 1;
     let refused = odb::archive::unpack("bad.zip", &damaged).unwrap_err();
-    assert!(refused.contains("checksum"), "{refused}");
+    assert!(
+        matches!(&refused, Error::Archive(why) if why.contains("checksum")),
+        "{refused:?}"
+    );
     assert!(odb::is_job_archive("bad.zip", &damaged));
 
     // A damaged size in the directory must not bypass the unpacked-byte
@@ -560,7 +564,10 @@ fn rejects_what_is_not_a_job() {
         path: "board.gbr",
         data: b"G04 x*",
     }];
-    assert!(odb::read_files("x", &files, &Options::default()).is_err());
+    assert_eq!(
+        odb::read_files("x", &files, &Options::default()).unwrap_err(),
+        Error::NotAJob
+    );
     assert!(!odb::is_odb_tree(["board.gbr"]));
     assert!(odb::is_odb_tree(["job/MATRIX/MATRIX"]));
     let mut files = demo_files();
@@ -581,7 +588,15 @@ fn rejects_what_is_not_a_job() {
             step: Some("panel".to_owned()),
         },
     );
-    assert!(missing.is_err());
+    let error = missing.unwrap_err();
+    assert_eq!(
+        error,
+        Error::MissingStep {
+            wanted: "panel".to_owned(),
+            available: vec!["PCB".to_owned()],
+        }
+    );
+    assert_eq!(error.to_string(), "the job has no step `panel`; it has PCB");
 }
 
 /// The demo job with `edit` applied to the text of the file at `path` (under `demo/`).

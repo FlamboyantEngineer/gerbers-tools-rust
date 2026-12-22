@@ -86,7 +86,7 @@ let bytes = std::fs::read("board.tgz").unwrap();
 let design = odb::read_archive("board.tgz", &bytes, &odb::Options::default())?;
 let board = design.board.unwrap();
 println!("{} parts, {} nets", board.components.len(), board.nets.len());
-# Ok::<(), String>(())
+# Ok::<(), gerber_tools::Error>(())
 ```
 
 Find the boards in a folder, with their job files, and read the first.
@@ -103,7 +103,7 @@ let texts: Vec<(&str, String)> = groups[0].documents.iter()
     .collect();
 let files: Vec<_> = texts.iter().map(|(name, text)| SourceFile { name, text }).collect();
 let design = read_group(&files)?;
-# Ok::<(), String>(())
+# Ok::<(), gerber_tools::Error>(())
 ```
 
 To read one format without a board, see the modules `gerber`, `excellon` and `ipc356`.

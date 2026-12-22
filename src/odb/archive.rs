@@ -11,6 +11,8 @@
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
+use crate::Error;
+
 /// Most bytes one job may unpack to, in total.
 pub const MAX_UNPACKED: usize = 1 << 30;
 /// Most entries one archive may hold.
@@ -71,8 +73,15 @@ fn is_tar(bytes: &[u8]) -> bool {
 /// # Errors
 ///
 /// A damaged stream, or one that unpacks past `limit` bytes.
-pub fn decompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    expand(bytes, limit).map_err(|e| e.text(limit))
+pub fn decompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    expand(bytes, limit).map_err(|e| match e {
+        Fault::TooLarge => Error::TooLarge(e.text(limit)),
+        Fault::Damaged(_) => damaged(e.text(limit)),
+    })
+}
+
+fn damaged(why: impl Into<String>) -> Error {
+    Error::Archive(why.into())
 }
 
 /// Why a compressed stream was not unpacked.
@@ -85,7 +94,7 @@ pub(super) enum Fault {
 }
 
 impl Fault {
-    pub(super) fn text(self, limit: usize) -> String {
+    fn text(self, limit: usize) -> String {
         match self {
             Self::TooLarge => format!("stream unpacks to more than {limit} bytes"),
             Self::Damaged(why) => why.to_owned(),
@@ -111,7 +120,7 @@ pub(super) fn expand(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Fault> {
 ///
 /// A damaged archive (also a checksum that does not match), or one that unpacks past
 /// [`MAX_UNPACKED`] bytes or [`MAX_ENTRIES`] entries.
-pub fn unpack(name: &str, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub fn unpack(name: &str, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
     match sniff(bytes) {
         Container::Gzip | Container::Compress => {
             let inner = decompress(bytes, MAX_UNPACKED)?;
@@ -133,7 +142,7 @@ pub fn unpack(name: &str, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String
 /// # Errors
 ///
 /// As [`unpack`], except that damage inside a zip entry is not noticed.
-pub fn entry_names(name: &str, bytes: &[u8]) -> Result<Vec<String>, String> {
+pub fn entry_names(name: &str, bytes: &[u8]) -> Result<Vec<String>, Error> {
     let mut names = Vec::new();
     match sniff(bytes) {
         Container::Gzip | Container::Compress => {
@@ -189,14 +198,14 @@ fn c_string(field: &[u8]) -> String {
     String::from_utf8_lossy(&field[..end]).into_owned()
 }
 
-fn untar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+fn untar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
     let mut out = Vec::new();
     tar_entries(bytes, |name, data| out.push((name, data.to_vec())))?;
     Ok(out)
 }
 
 /// Gives `file` the name and contents of every file of a tar.
-fn tar_entries(bytes: &[u8], mut file: impl FnMut(String, &[u8])) -> Result<(), String> {
+fn tar_entries(bytes: &[u8], mut file: impl FnMut(String, &[u8])) -> Result<(), Error> {
     let mut count = 0usize;
     let mut total = 0usize;
     let mut at = 0usize;
@@ -207,13 +216,13 @@ fn tar_entries(bytes: &[u8], mut file: impl FnMut(String, &[u8])) -> Result<(), 
         if h.iter().all(|&b| b == 0) {
             break;
         }
-        let size = tar_size(&h[124..136]).ok_or("tar: bad size field")?;
-        let size = usize::try_from(size).map_err(|_| "tar: entry too large")?;
+        let size = tar_size(&h[124..136]).ok_or_else(|| damaged("tar: bad size field"))?;
+        let size = usize::try_from(size).map_err(|_| damaged("tar: entry too large"))?;
         let data_start = at + 512;
         let data_end = data_start
             .checked_add(size)
             .filter(|&e| e <= bytes.len())
-            .ok_or("tar: archive is cut short")?;
+            .ok_or_else(|| damaged("tar: archive is cut short"))?;
         let data = &bytes[data_start..data_end];
         let kind = h[156];
         match kind {
@@ -231,10 +240,14 @@ fn tar_entries(bytes: &[u8], mut file: impl FnMut(String, &[u8])) -> Result<(), 
                 let name = pax_path.take().or(long_name.take()).unwrap_or(name);
                 total = total.saturating_add(size);
                 if total > MAX_UNPACKED {
-                    return Err(format!("archive unpacks to more than {MAX_UNPACKED} bytes"));
+                    return Err(Error::TooLarge(format!(
+                        "archive unpacks to more than {MAX_UNPACKED} bytes"
+                    )));
                 }
                 if count >= MAX_ENTRIES {
-                    return Err(format!("archive holds more than {MAX_ENTRIES} files"));
+                    return Err(Error::TooLarge(format!(
+                        "archive holds more than {MAX_ENTRIES} files"
+                    )));
                 }
                 count += 1;
                 file(name, data);
@@ -283,21 +296,21 @@ struct ZipEntry {
 /// Gives `file` every file of a zip's central directory (at most 65 535, the format's limit).
 fn zip_entries(
     bytes: &[u8],
-    mut file: impl FnMut(ZipEntry) -> Result<(), String>,
-) -> Result<(), String> {
+    mut file: impl FnMut(ZipEntry) -> Result<(), Error>,
+) -> Result<(), Error> {
     // The end of central directory record is in the last 64 KiB + 22 bytes.
     let floor = bytes.len().saturating_sub(65_557);
     let eocd = (floor..bytes.len().saturating_sub(21))
         .rev()
         .find(|&i| bytes[i..].starts_with(b"PK\x05\x06"))
-        .ok_or("zip: no central directory")?;
-    let count = le16(bytes, eocd + 10).ok_or("zip: cut short")?;
-    let mut at = le32(bytes, eocd + 16).ok_or("zip: cut short")?;
+        .ok_or_else(|| damaged("zip: no central directory"))?;
+    let count = le16(bytes, eocd + 10).ok_or_else(|| damaged("zip: cut short"))?;
+    let mut at = le32(bytes, eocd + 16).ok_or_else(|| damaged("zip: cut short"))?;
     if count == 0xFFFF || at == 0xFFFF_FFFF {
-        return Err("zip: ZIP64 archives are not supported".to_owned());
+        return Err(damaged("zip: ZIP64 archives are not supported"));
     }
     for _ in 0..count {
-        let bad = || "zip: damaged central directory".to_owned();
+        let bad = || damaged("zip: damaged central directory");
         if !bytes
             .get(at..)
             .is_some_and(|b| b.starts_with(b"PK\x01\x02"))
@@ -321,19 +334,19 @@ fn zip_entries(
             continue;
         }
         if entry.packed == 0xFFFF_FFFF || entry.size == 0xFFFF_FFFF {
-            return Err("zip: ZIP64 archives are not supported".to_owned());
+            return Err(damaged("zip: ZIP64 archives are not supported"));
         }
         file(entry)?;
     }
     Ok(())
 }
 
-fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
     let mut out = Vec::new();
     let mut total = 0usize;
     zip_entries(bytes, |e| {
         let name = e.name;
-        let bad = || format!("zip: damaged entry {name}");
+        let bad = || damaged(format!("zip: damaged entry {name}"));
         if !bytes
             .get(e.local..)
             .is_some_and(|b| b.starts_with(b"PK\x03\x04"))
@@ -350,23 +363,25 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             .ok_or_else(bad)?;
         total = total.saturating_add(e.size);
         if total > MAX_UNPACKED {
-            return Err(format!("archive unpacks to more than {MAX_UNPACKED} bytes"));
+            return Err(Error::TooLarge(format!(
+                "archive unpacks to more than {MAX_UNPACKED} bytes"
+            )));
         }
         let data = match e.method {
             0 => raw.to_vec(),
             8 => {
                 let mut out = Inflated::default();
                 out.member(raw, e.size)
-                    .map_err(|f| format!("zip: {name}: {}", f.text(e.size)))?;
+                    .map_err(|f| damaged(format!("zip: {name}: {}", f.text(e.size))))?;
                 out.finish()
             }
-            m => return Err(format!("zip: {name} uses compression method {m}")),
+            m => return Err(damaged(format!("zip: {name} uses compression method {m}"))),
         };
         if data.len() != e.size {
             return Err(bad());
         }
         if crc32(&data) as usize != e.crc {
-            return Err(format!("zip: {name} does not match its checksum"));
+            return Err(damaged(format!("zip: {name} does not match its checksum")));
         }
         out.push((name, data));
         Ok(())
@@ -696,7 +711,12 @@ pub(super) mod tests {
 
     #[test]
     fn byte_limits_include_plain_data_and_the_first_lzw_literal() {
-        assert!(decompress(b"abc", 2).is_err());
+        assert_eq!(
+            decompress(b"abc", 2),
+            Err(Error::TooLarge(
+                "stream unpacks to more than 2 bytes".to_owned()
+            ))
+        );
         assert_eq!(decompress(b"abc", 3).unwrap(), b"abc");
         let literal = [0x1f, 0x9d, 0x90, b'A', 0];
         assert!(decompress(&literal, 0).is_err());

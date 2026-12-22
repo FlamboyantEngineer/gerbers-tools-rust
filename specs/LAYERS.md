@@ -7,8 +7,8 @@ Code: `src/layers.rs` (identification) and `src/lib.rs` (`read_set`, `read_file`
 
 `layers::identify` decides from the contents, in this order:
 
-- **1.1** An IPC-D-356 netlist: among the first 200 lines that are not empty, only `C` and `P` records and
-  three-digit record numbers, up to the first test or conductor record.
+- **1.1** An IPC-D-356 netlist: only `C` and `P` records and three-digit record numbers, however many, up to
+  its first test or conductor record. A file without such a record is none.
 - **1.2** A drill file: the first line that is neither empty nor a comment is `M48`.
 - **1.3** Gerber: `%FS` anywhere, or in the first 4096 bytes `%MO`, or `G04` and `D0`, or a format or unit command
   inside a `%…%` block of several commands (`%INTOP*FSLAX24Y24*MOMM*%`).

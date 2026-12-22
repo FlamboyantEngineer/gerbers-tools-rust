@@ -156,3 +156,13 @@ diagnostic; an archive is refused.
   be changed by the caller.
 - **1.2** The limits on aperture geometry are asked before the work is done: vertices before a curve is
   flattened, macro statements before they are evaluated, crossings before areas are combined.
+| Tool diameter | 100 mm | `MAX_DIAMETER` |
+| Holes and slot pieces of the drill files of a set | 2 000 000 | `MAX_SET_HOLES` |
+| Objects of the images of a set | 4 000 000, and one for 3 bytes of its files | `MAX_SET_ITEMS` |
+| Objects and segments of the images of a set | 20 000 000, and one for 3 bytes of its files | `MAX_SET_SEGMENTS` |
+
+- **1.1** Only `MAX_ITEMS`, `MAX_SEGMENTS`, `MAX_HOLES`, `MAX_UNPACKED` and `MAX_ENTRIES` are public. No limit can
+  be changed by the caller.
+- **1.2** A set has limits of its own, because each of its files can stay within those of one file. The bytes count
+  so that a set without repeats is never cut. Files past the limit keep their layer, with `gerber.gerber.limit` or
+  `gerber.drill.limit`.

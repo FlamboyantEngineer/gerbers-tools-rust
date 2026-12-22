@@ -234,11 +234,116 @@ struct Guessed<'a> {
     diagnostics: std::ops::Range<usize>,
 }
 
+/// Most drill holes the files of a set may give together, so that many small files with
+/// repeats cannot each fill the limit of one file.
+const MAX_SET_HOLES: usize = 2 * excellon::MAX_HOLES;
+/// Most objects the Gerber files of a set may give together, beyond those their text can hold
+/// without repeats (one for each [`BYTES_PER_OBJECT`] bytes).
+const MAX_SET_ITEMS: usize = 2 * gerber::MAX_ITEMS;
+/// Most objects and outline segments the Gerber files of a set may give together, with the
+/// same allowance.
+const MAX_SET_SEGMENTS: usize = gerber::MAX_SEGMENTS;
+/// The shortest plotted object in a file (`X1*`, repeating the last operation).
+const BYTES_PER_OBJECT: usize = 3;
+
+/// What the files of a set may still add to the board.
+#[derive(Debug, Clone, Copy)]
+struct SetBudget {
+    items: usize,
+    segments: usize,
+    holes: usize,
+}
+
+impl SetBudget {
+    /// The budget for files of `bytes` bytes together. A set without repeats always fits.
+    fn new(bytes: usize) -> Self {
+        let written = bytes / BYTES_PER_OBJECT;
+        Self {
+            items: MAX_SET_ITEMS.saturating_add(written),
+            segments: MAX_SET_SEGMENTS.saturating_add(written),
+            holes: MAX_SET_HOLES,
+        }
+    }
+
+    /// Reads a Gerber file and keeps the objects that fit, with one warning for the rest. Once
+    /// nothing is left, files are only identified, so that the work stays bounded too.
+    fn read_gerber(&mut self, text: &str) -> gerber::Image {
+        let mut image = if self.items == 0 || self.segments == 0 {
+            let mut image = gerber::Image::default();
+            if let Some(function) = layers::file_function_in(text) {
+                let values = function.split(',').map(str::to_owned).collect();
+                image
+                    .file_attributes
+                    .insert("FileFunction".to_owned(), values);
+            }
+            set_limit(&mut image);
+            image
+        } else {
+            gerber::read(text)
+        };
+        let mut fits = 0;
+        for item in &image.items {
+            let size = segments(&item.shape) + item.path.as_ref().map_or(0, segments);
+            if self.items == 0 || size > self.segments {
+                break;
+            }
+            self.items -= 1;
+            self.segments -= size;
+            fits += 1;
+        }
+        if fits < image.items.len() {
+            image.items.truncate(fits);
+            image.items.shrink_to_fit();
+            // The rest of the set gets nothing: a later file must not fill the gap.
+            self.items = 0;
+            set_limit(&mut image);
+        }
+        image
+    }
+}
+
+/// Says that objects of this file did not fit in the [`SetBudget`].
+fn set_limit(image: &mut gerber::Image) {
+    image.warnings.push(Warning {
+        code: "gerber.gerber.limit",
+        severity: ecad_model::Severity::Warning,
+        message: "the files of the set have too many objects together; the rest is dropped"
+            .to_owned(),
+        count: 1,
+        others: 0,
+    });
+}
+
+/// One for a shape and one for each segment of its outline and holes.
+fn segments(shape: &Shape) -> usize {
+    1 + match shape {
+        Shape::Polygon(p) => {
+            p.outline.segments.len() + p.holes.iter().map(|h| h.segments.len()).sum::<usize>()
+        }
+        Shape::Polyline { points } => points.len(),
+        _ => 0,
+    }
+}
+
 fn read_layers<'a>(
     name: &str,
     files: impl IntoIterator<Item = (SourceFile<'a>, Option<&'a JobEntry>)>,
     specs: &JobSpecs,
     points: Option<&mut Vec<ipc356::TestPoint>>,
+) -> Design {
+    let files: Vec<_> = files.into_iter().collect();
+    let bytes = files
+        .iter()
+        .fold(0usize, |n, (f, _)| n.saturating_add(f.text.len()));
+    read_layers_within(name, files, specs, points, SetBudget::new(bytes))
+}
+
+fn read_layers_within<'a>(
+    name: &str,
+    files: Vec<(SourceFile<'a>, Option<&'a JobEntry>)>,
+    specs: &JobSpecs,
+    points: Option<&mut Vec<ipc356::TestPoint>>,
+    mut budget: SetBudget,
 ) -> Design {
     let mut design = Design::new(SourceFormat::Gerber, name);
     let mut board = Board {
@@ -257,7 +362,7 @@ fn read_layers<'a>(
         let job_function = job.and_then(|j| j.function.as_deref());
         match layers::identify_with(f.name, f.text, job_function) {
             FileKind::Drill { .. } => {
-                let max_holes = excellon::MAX_HOLES;
+                let max_holes = budget.holes;
                 let (d, format, pair_from_name) = excellon::read_with_format(
                     f.name,
                     f.text.as_bytes(),
@@ -265,6 +370,7 @@ fn read_layers<'a>(
                     None,
                     max_holes,
                 );
+                budget.holes = budget.holes.saturating_sub(d.holes.len());
                 let first = design.diagnostics.len();
                 report(&mut design, f.name, &d.warnings);
                 drill_files.push((order, f.name));
@@ -283,7 +389,7 @@ fn read_layers<'a>(
                 });
             }
             FileKind::Gerber(_) => {
-                let image = gerber::read(f.text);
+                let image = budget.read_gerber(f.text);
                 report(&mut design, f.name, &image.warnings);
                 // The file's own attribute (also as a G04 #@! comment) wins over the job.
                 let function = image
@@ -419,8 +525,9 @@ fn read_layers<'a>(
         {
             let plated = layers::plating_from_function(function)
                 .or_else(|| layers::plating_from_name(art.name));
-            let max_holes = excellon::MAX_HOLES;
+            let max_holes = budget.holes.min(excellon::MAX_HOLES);
             let (holes, rest) = gerber_holes(items, plated, max_holes, &mut design, art.name);
+            budget.holes = budget.holes.saturating_sub(holes.len());
             drills.push(Drills {
                 holes,
                 layers: DrillLayers::new(
@@ -1883,6 +1990,102 @@ mod set_tests {
             set(&[("b.GTL", FLASH)]).board.unwrap().copper_layer_count,
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    //! FZ8-6, GT-LIMIT-1.2: the limits of a set, lowered so that small files reach them.
+    use super::*;
+
+    fn read(files: &[(&str, &str)], budget: SetBudget) -> Design {
+        let files = files
+            .iter()
+            .map(|&(name, text)| (SourceFile { name, text }, None))
+            .collect();
+        read_layers_within("set", files, &JobSpecs::default(), None, budget)
+    }
+
+    const COPPER: &str = "%FSLAX24Y24*%%MOMM*%%ADD10R,1X1*%%SRX10Y10I2J2*%D10*X0Y0D03*%SR*%M02*";
+    const DRILL: &str = "METRIC\nT1C0.5\nX1.0Y1.0\nR99X1.0\nM30\n";
+    const PLENTY: SetBudget = SetBudget {
+        items: 1_000_000,
+        segments: 1_000_000,
+        holes: 1_000_000,
+    };
+
+    #[test]
+    fn the_files_of_a_set_share_one_limit() {
+        let files = [
+            ("m-F_Cu.gbr", COPPER),
+            ("m-In1_Cu.gbr", COPPER),
+            ("m-In2_Cu.gbr", COPPER),
+            ("m-B_Cu.gbr", COPPER),
+            ("a.drl", DRILL),
+            ("b.drl", DRILL),
+            ("c.drl", DRILL),
+        ];
+        let whole = read(&files, PLENTY);
+        assert!(whole.diagnostics.is_empty(), "{:?}", whole.diagnostics);
+        let whole = whole.board.unwrap();
+        assert_eq!((whole.graphics.len(), whole.holes.len()), (400, 300));
+        for budget in [
+            SetBudget {
+                items: 150,
+                holes: 150,
+                ..PLENTY
+            },
+            // A square is its shape and four sides.
+            SetBudget {
+                segments: 150 * 5 + 4,
+                holes: 150,
+                ..PLENTY
+            },
+        ] {
+            let cut = read(&files, budget);
+            let codes: Vec<_> = cut
+                .diagnostics
+                .iter()
+                .map(|d| (d.code.as_str(), &d.message[..5]))
+                .collect();
+            assert_eq!(
+                codes,
+                [
+                    ("gerber.gerber.limit", "m-In1"),
+                    ("gerber.gerber.limit", "m-In2"),
+                    ("gerber.gerber.limit", "m-B_C"),
+                    ("gerber.drill.limit", "b.drl"),
+                    ("gerber.drill.limit", "c.drl"),
+                ]
+            );
+            let board = cut.board.unwrap();
+            assert_eq!((board.graphics.len(), board.holes.len()), (150, 150));
+            // Every file still has its layer.
+            assert_eq!(board.layers.len(), 5);
+            assert_eq!(board.copper_layer_count, 4);
+        }
+    }
+
+    #[test]
+    fn a_gerber_drill_file_shares_the_hole_limit() {
+        let gerber = COPPER
+            .replace("%FS", "%TF.FileFunction,Plated,1,2,PTH*%%FS")
+            .replace("R,1X1", "C,1");
+        let budget = SetBudget {
+            holes: 150,
+            ..PLENTY
+        };
+        let d = read(&[("a.drl", DRILL), ("b-drl.gbr", &gerber)], budget);
+        assert_eq!(d.board.unwrap().holes.len(), 150);
+        assert_eq!(d.diagnostics.len(), 1, "{:?}", d.diagnostics);
+        assert_eq!(d.diagnostics[0].code, "gerber.drill.limit");
+    }
+
+    /// What is written out object by object always fits.
+    #[test]
+    fn a_large_set_without_repeats_fits() {
+        let bytes = 1_000_000_000;
+        assert!(SetBudget::new(bytes).items > bytes / BYTES_PER_OBJECT);
     }
 }
 

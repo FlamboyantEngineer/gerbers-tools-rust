@@ -11,20 +11,26 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
   anywhere in an extended command.
 - **1.2** Word letters may be lower case, except in `G04`, `M00` and `M02`. Other bytes outside ASCII in a word are ignored with
   `gerber.gerber.syntax`. Attribute values are read as UTF-8, invalid bytes replaced.
-- **1.3** `M02` and `M00` end the image; what follows is not read. `M01` does nothing. A missing `M02`
-  is not reported.
+- **1.3** `M02` and `M00`, also written `M2` and `M0`, end the image; what follows is not read. `M01` does
+  nothing. A file that is not empty and ends without them is read as far as it goes, with
+  `gerber.gerber.no-end`: nothing else tells that it was cut short.
 - **1.4** `G04` is a comment. A comment that starts with `#@!` and then `TF`, `TA`, `TO` or `TD` is
   read as that X2 command.
-- **1.5** The prefixes `G54` and `G55` are dropped. Unknown G codes are ignored.
+- **1.5** A sequence number (`N` and digits) at the start of a word is dropped, before a comment or an end
+  code too, then the prefixes `G54` and `G55`. Unknown G codes are ignored.
 - **1.6** An unknown extended command gives `gerber.gerber.unsupported-command` with at most 40 of its
   characters. `TA`, `IN` and `LN` are accepted and ignored.
+- **1.7** `FS`, `MO`, `LR` and `LS` with a value that cannot be read give `gerber.gerber.unreadable-command`.
+  The number format then stays, the unit is the inch, and apertures are not rotated or scaled.
 
 ## GT-GERBER-2 Units, format and coordinates
 
 - **2.1** `%MOMM*%` selects millimetres, `%MOIN*%` (or anything else) inches; `G70` and `G71` select
-  inches and millimetres. Without any of them the unit is inch.
+  inches and millimetres. Without any of them the unit is inch, with one note
+  `gerber.gerber.undeclared-format` at the first aperture or coordinate.
 - **2.2** `%FS…X<i><d>Y<i><d>*%` sets integer and decimal digits, 0 to 9 each, for X (and I) and Y
-  (and J) apart. Y takes X's digits when missing. Without `%FS` the format is 2.4.
+  (and J) apart. Y takes X's digits when missing. Without `%FS` the format is 2.4,
+  with one note `gerber.gerber.undeclared-format` at the first coordinate without a decimal point.
 - **2.3** `L` means leading zeros omitted (the default), `T` trailing zeros omitted: short numbers are
   then filled up on the right.
 - **2.4** A number with a decimal point is read as written, whatever `%FS` says.
@@ -35,11 +41,12 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
 ## GT-GERBER-3 Operations
 
 - **3.1** `D01` draws from the current point with the selected aperture, `D02` moves, `D03` flashes.
-  `D10` and above select an aperture. `D00` and `D04` to `D09` are ignored.
+  `D10` and above select an aperture, also for an operation in the same block. `D00` and `D04` to `D09`
+  are ignored.
 - **3.2** A block with coordinates and no D code repeats the last operation (`D01` at the start).
   When that is not `D01`, `gerber.gerber.modal-operation` says so.
 - **3.3** `G01` draws lines, `G02` clockwise and `G03` counter-clockwise arcs. An arc block with
-  neither I nor J draws a line.
+  neither I nor J, or with both zero, draws a line: no circle has its centre at its start.
 - **3.4** A draw or flash with no aperture selected gives `gerber.gerber.no-aperture`, with an
   undefined D code `gerber.gerber.undefined-aperture`; nothing is drawn.
 - **3.5** Each object takes the polarity in force: `%LPC*%` clear, `%LPD*%` dark (the default). A clear
@@ -76,7 +83,8 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
 
 - **7.1** `%LM` (`N`, `X`, `Y`, `XY`), `%LR<degrees>` and `%LS<factor>` change flashes and draws made
   after them: first mirror and scale, then rotate, about the aperture's origin.
-- **7.2** The scale is clamped to ±1000 (`MAX_APERTURE_SCALE`) with `gerber.gerber.coordinate-range`.
+- **7.2** The scale is clamped to ±1000 (`MAX_APERTURE_SCALE`) with `gerber.gerber.coordinate-range`. A
+  negative scale mirrors both axes; widths take its size. A scale of 0 counts as unreadable (1.7).
 
 ## GT-GERBER-8 Step and repeat
 
@@ -92,7 +100,7 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
   a later value replaces an earlier one. All names are kept, standard or not.
 - **9.2** `%TO.N,<net>*%` sets the net of the objects after it, until `%TO.N` again, `%TD.N*%` or
   `%TD*%`. An empty name and `N/C` mean no net. Only the first name of a list is used.
-- **9.3** `\uXXXX` escapes are decoded, UTF-16 pairs included; control characters are dropped and a
+- **9.3** `\uXXXX` and `\UXXXXXXXX` escapes are decoded, UTF-16 pairs included; control characters are dropped and a
   malformed escape stays as written.
 - **9.4** Aperture attributes (`TA`) and the object attributes `.P` and `.C` (pins and components) are
   ignored: a Gerber set has no components and no pads.

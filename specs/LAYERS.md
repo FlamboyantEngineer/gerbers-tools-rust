@@ -7,12 +7,15 @@ Code: `src/layers.rs` (identification) and `src/lib.rs` (`read_set`, `read_file`
 
 `layers::identify` decides from the contents, in this order:
 
-- **1.1** An IPC-D-356 netlist: among the first 200 lines that are not empty, only `C` and `P` records and
-  three-digit record numbers, up to the first test or conductor record.
+- **1.1** An IPC-D-356 netlist: only `C` and `P` records and three-digit record numbers, however many, up to
+  its first test or conductor record. A file without such a record is none.
 - **1.2** A drill file: the first line that is neither empty nor a comment is `M48`.
-- **1.3** Gerber: `%FS` anywhere, or in the first 4096 bytes `%MO`, or `G04` and `D0`.
-- **1.4** A drill file: in the first 4096 bytes a line that starts with `METRIC` or `INCH`, or a tool
-  definition.
+- **1.3** Gerber: `%FS` anywhere, or in the first 4096 bytes `%MO`, or `G04` and `D0`, or a format or unit command
+  inside a `%…%` block of several commands (`%INTOP*FSLAX24Y24*MOMM*%`).
+- **1.4** A drill file: in the first 4096 bytes a tool definition (`T<n>` and `C<d>`, and nothing but letters with
+  numbers in the line), or `METRIC` or `INCH`, alone or with zeros and digits after a comma, beside another drill
+  block. Also a file of nothing but the blocks of a drill program up to the first with X and Y, which comes after
+  a tool selection, `M71` or `M72`. A parts list or prose is none of these.
 - **1.5** Anything else is `Unknown`; in a set it is left out with the note `gerber.layers.unknown-file`. So is
   a job file, which only a group reads (GT-GROUP-4.1); the message says so.
 - **1.6** Extensions alone never decide what a file is. `is_gerber_extension`, `is_drill_extension`,
@@ -52,8 +55,9 @@ Folders and case do not matter. The first rule that fits decides.
   `Silkscreen`, `Paste`, `Fab`, `CrtYd`, `Courtyard`, `Adhes` or `Adhesive`; `In<n>_Cu`;
   `Edge_Cuts`; `drl_map`; `Margin` (mechanical 0); the drawing, comment and eco layers (user 0 to 3);
   `User_<n>` (mechanical `n`).
-- **3.3** A last name part `outline` or `profile` is the board outline, unless the extension names a Protel
-  copper, mask, silkscreen, paste or adhesive layer.
+- **3.3** A last name part `outline` or `profile` is the board outline. This rule, and `Margin` and the user layers
+  of 3.2, do not count when the extension names a copper, mask, silkscreen, paste, adhesive or fabrication layer
+  (3.4): then they belong to the project name (`low-margin.GTL`).
 - **3.4** Extensions:
 
 | Extension | Model layer |
@@ -69,7 +73,7 @@ Folders and case do not matter. The first rule that fits decides.
 | `gm<n>` | mechanical `n` |
 | `gd<n>` `gg<n>` | drill drawing and guide |
 
-- **3.5** Names of one or two words: `top`, `bottom` or `bot` with nothing, `copper`, `layer`, `mask`,
+- **3.5** Names of one to three words, which count joined (`solder_mask_top`): `top`, `bottom` or `bot` with nothing, `copper`, `layer`, `mask`,
   `soldermask`, `silk`, `silkscreen`, `legend`, `paste` or `solderpaste`, in either order; and
   `BoardOutline`.
 - **3.6** Artwork no rule names is kept on a user layer of its own, from number 4 on, with the note
@@ -107,9 +111,10 @@ Folders and case do not matter. The first rule that fits decides.
 
 - **7.1** The dark strokes, regions and drawn centre lines of the outline layer are joined at end points
   up to 10 µm apart into closed contours; nested ones are cut-outs. Flashes take no part. The drawings
-  also stay graphics of the layer.
+  also stay graphics of the layer. Boards of a panel that touch are outlines of their own when each is drawn
+  whole. Closed drawings without an area are left out, with `gerber.layers.flat-outline`.
 - **7.2** When the outline layer has nothing to join, mechanical layer 1 is used if it closes, with the note
   `gerber.layers.outline-from-mechanical`; then a netlist's `BOARD_EDGE` (GT-NET-7).
 - **7.3** Strokes that do not close give `gerber.layers.open-outline`. If a closed contour covers the whole
-  drawing or at least half its box, the closed contours are the outline. If not, the box of the drawing
-  is the outline and the closed contours are cut-outs.
+  drawing, or they cover at least half its box together, the closed contours are the outline. If not, the box of the drawing
+  is the outline and the closed contours are cut-outs. A box without an area is no outline: 7.2 goes on.

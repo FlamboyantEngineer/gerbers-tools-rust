@@ -21,13 +21,15 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 
 - **2.1** `Options::step` names the step, in any case of letters. Without it: the first step with `eda/data` or
   a component layer that is no panel, else the first with such data, else the first that is no panel, else
-  the first. When there are several, the note `odb.job.step` names them.
+  the first. An empty name, or one with a `/`, is no step. When there are several,
+  the note `odb.job.step` names them.
 - **2.2** A panel (a `STEP-REPEAT` in `stephdr`) is not expanded: only its own features are read, with the
   note `odb.job.panel`.
 
 ## GT-ODB-3 Units
 
-- **3.1** Each file declares its units (`UNITS=` or `U`); if not, the job's count, else inches.
+- **3.1** Each file declares its units (`UNITS=` or `U`, in any case of letters, before the first record with a
+  coordinate); if not, the job's count, else inches. This holds for user symbols too.
 - **3.2** Coordinates are inches or millimetres, symbol sizes mils or micrometres. An `I` or `M` after a symbol
   in the `$` table sets the unit of that symbol.
 
@@ -40,33 +42,45 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 - **4.3** `DRILL` is the drill layer. `ROUT`, `DOCUMENT` and other rows, coverlays included, become user layers
   from number 4 on. Dielectric and component rows draw nothing.
 - **4.4** Rows whose context is not `BOARD` are not read, with the note `odb.layers.misc`.
+- **4.5** A copper row without a features file is empty, with the warning `odb.layers.missing`; for mask and
+  drill rows it is a note.
 
 ## GT-ODB-5 Features
 
 - **5.1** Read are `L` line, `A` arc, `P` pad, `S` surface with its contours, and `T` text; `B` barcodes are not
   drawn (`odb.features.barcode`). Another record gives `odb.features.unknown-record`.
 - **5.2** A record that cannot be read gives `odb.features.bad-record` and keeps its number, so references from
-  `eda/data` stay right. A surface without `SE` is closed, with `odb.features.unclosed-surface`.
-- **5.3** Lines and arcs need a round or square symbol; others are skipped with `odb.features.line-symbol`. A
+  `eda/data` stay right. A surface without `SE` is closed, with `odb.features.unclosed-surface`. An unreadable
+  contour record or pad orientation gives `odb.features.bad-record` too; the rest of the feature is kept.
+- **5.3** Lines and arcs need a round or square symbol; others are skipped with `odb.features.line-symbol`
+  (or `odb.features.symbol-index` when the table has no such number). A
   square symbol gives a line square ends that do not turn with it, and an arc round ends.
 - **5.4** Orientations are 0 to 7 (quarter turns clockwise, 4 to 7 mirrored in X first) and `8 <angle>` or
   `9 <angle>`.
 - **5.5** Negative features are clear graphics. Copper drawn after the first negative feature of its layer stays
   graphics in file order, never tracks or zones, so the clearance does not cut it; the note
-  `odb.layers.negative-order` counts them.
+  `odb.layers.negative-order` counts them. Pads are drawn after all graphics, so a later negative feature is cut
+  out of a pin's land, which becomes a custom one, or is no land when nothing is left. A via's land is only
+  removed whole; `odb.layers.negative-land` counts lands that are cut but drawn whole.
 - **5.6** A resized symbol (`-1 <symbol> <factor>`) is drawn at its own size, with `odb.features.resized`.
 - **5.7** Text becomes a `BoardText` with its height, character width and line width (12 mil times its factor),
-  drawn in the viewer's stroke font. The fonts of the job are not read.
+  drawn in the viewer's stroke font. The fonts of the job are not read. Negative text is left out, with
+  `odb.features.negative-text`. A quote ends a text only before white space, `;` or the end of the line.
+- **5.8** Islands of a surface can all come before the holes: a hole belongs to the innermost earlier island that
+  contains it, else to the last one. A hole before any island is left out, with `odb.features.bad-record`.
 
 ## GT-ODB-6 Symbols
 
 - **6.1** A symbol in `symbols/<name>/features` is used before a standard one of the same name. Its features are
-  combined into filled areas, negative ones cut out. Text in symbols is not drawn.
+  combined into filled areas, negative ones cut out. Text in symbols is not drawn. A land whose user symbol
+  has the outline of the standard one keeps the standard shape. Lines, arcs and drills need a standard symbol
+  and always use it.
 - **6.2** Standard symbols: `r` `s` `rect` (with rounded `xr` or chamfered `xc` corners, all or the ones named)
   `oval` `di` `oct` `donut_r` `donut_s` `donut_sr` `donut_rc` `donut_o` `hex_l` `hex_s` `bfr` `bfs` `tri`
   `oval_h` `el` `thr` `ths` `s_ths` `s_tho` `sr_ths` `rc_ths` `rc_tho` `moire` `hole` `null`.
 - **6.3** Rounded and square thermal forms are drawn alike: `thr` as `ths`, `s_tho` as `s_ths`, `rc_tho` as
-  `rc_ths`, all with straight gaps.
+  `rc_ths`, all with straight gaps. `sr_ths` is a square with a round inside, like `donut_sr`. A ring whose hole
+  has no size is solid; one whose hole covers the outline draws nothing.
 - **6.4** Any other symbol is not drawn; `odb.symbols.unknown` counts the features and gives five names.
 - **6.5** Symbols nest up to 8 deep. A deeper one, or one that holds itself, is not drawn, with
   `odb.symbols.recursive`.
@@ -74,15 +88,17 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 ## GT-ODB-7 Nets and copper
 
 - **7.1** `eda/data` gives the nets and, by feature number, what copper is: a component pin, a via, a trace or a
-  plane. `$NONE$` is no net. Without the file, `odb.eda.missing` warns, and copper has neither nets nor pads.
-- **7.2** Pads and surfaces of a pin become pads of its component. Lands at the same place (to 1 µm) on several
+  plane. `$NONE$` is no net. The later of two nets that claim one feature gets it; `odb.eda.reference` counts
+  these, and references to a component, layer or feature that does not exist.
+  Without the file, `odb.eda.missing` warns, and copper has neither nets nor pads.
+- **7.2** Pads and surfaces of a pin become pads of its component. Lands at the same place (within 1 µm) on several
   layers are one pad, with a shape for each layer that differs and the drill within it. The number is the
   name in the component's `TOP` record, else the package's pin name, else its position.
 - **7.3** Lands with a circle, rectangle, rounded or chamfered rectangle, oval or octagon keep that shape;
   others become custom pads.
 - **7.4** The features of a via with a plated hole become one via per hole, with the diameter on each layer.
   Lands that are not round are drawn as circles of their longer side (`odb.vias.shape`). Lands without a hole
-  stay graphics with the net.
+  stay graphics with the net. A slot of a via is a slot without a net, with the note `odb.vias.slot`.
 - **7.5** Round lines and arcs on positive copper become tracks, surfaces with a net become filled zones,
   everything else graphics.
 
@@ -90,9 +106,11 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 
 - **8.1** Pads and lines on a drill layer with a round or square symbol are holes and slots. Another symbol gives
   `odb.drill.symbol`, arcs, surfaces and text `odb.drill.unsupported`.
-- **8.2** Plated is decided by the tool table (`NON_PLATED`), else the letter of a `hole` symbol (`p`, `v`, `n`),
-  else the `.drill` attribute, else yes.
-- **8.3** The span is `START_NAME` to `END_NAME`, in either order; without them, through.
+- **8.2** Plated is decided by the tool table (`PLATED`, `VIA`, `NON_PLATED`), else the letter of a
+  `hole` symbol (`p`, `v`, `n`), else the `.drill` attribute, else yes.
+- **8.3** The span is `START_NAME` to `END_NAME`, in either order; without them, through. A row that is not copper
+  stands for the nearest copper towards the other end. A name that is not in the matrix, or only one name, is
+  read as through, with `odb.drill.span`.
 - **8.4** A hole of no pin and no via is a board hole. Backdrills are left out, with the note
   `odb.drill.backdrill`.
 - **8.5** Rout layers are drawings, not holes or cut-outs. A rout is a tool path: whether it cuts out the board,
@@ -105,7 +123,7 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   name) and properties. The value is the property `VALUE`, else the part name; the part name is also the
   property `part_name`. `.comp_height` gives the height.
 - **9.2** A record without a readable position is left out, with `odb.components.record`; later ones keep their
-  numbers.
+  numbers. `COMP_+_TOP` is the top and `COMP_+_BOT` the bottom, wherever their rows are.
 - **9.3** Packages of bottom parts are written as seen from below or from the top. The positions of the
   component's pins decide which; when they do not, the mirror flag does, and `odb.components.frame` warns when
   neither fits within 5 µm.
@@ -115,15 +133,21 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 
 - **10.1** The step's `profile` gives outlines and cut-outs, also drawn on the outline layer. Without one, or with
   an empty one, `odb.profile.missing` or `odb.profile.empty` warns.
-- **10.2** The stack-up comes from the matrix order and each layer's `attrlist`: `.copper_weight` (ounces, 34.8 µm
-  each, 1 without it), `.layer_dielectric`, `.dielectric_constant`, `.loss_tangent`.
-  For `ODB_SOURCE=KiCad EDA`, use a positive `.layer_dielectric` in the layer's units for copper
-  thickness when present. KiCad 11 can put micrometres in the weight field of a metric job.
+- **10.2** The stack-up comes from the matrix order and each layer's `attrlist`: `.layer_dielectric` (the thickness
+  of a dielectric or mask layer), `.dielectric_constant`, `.loss_tangent`. The thickness of a copper layer is the
+  first of these that is given and positive:
+  1. `.layer_dielectric` in the layer's units, in a job with `ODB_SOURCE=KiCad EDA`. KiCad 11 writes it for copper
+     too, and puts micrometres in the weight of a metric job but ounces in that of an inch job.
+  2. `.copper_weight`: ounces (34.8 µm each) in an inch file. In a metric file it is in micrometres, but a value
+     below 5 is in ounces: some writers keep them, and the copper of a board is thicker than that. The note
+     `odb.stackup.copper-weight` tells how a metric value up to 10 is read.
+  3. One ounce.
 - **10.3** It is kept only when there are dielectric layers and all have a thickness; the board thickness is then
   the sum of the copper, dielectric and mask thicknesses. If not, `THICKNESS` of a through drill
-  layer's tool table counts, else 1.6 mm.
+  layer's tool table counts, else 1.6 mm. Nor is it kept when two copper layers have no dielectric between
+  them, unless `THICKNESS` agrees with the sum within 10 %; the note is `odb.stackup.partial`.
 
 ## Known gaps
 
 - Not read: `netlists/`, `bom`, `extents`, `wheels`, `forms`, `flows`, the job's fonts, and symbol attributes.
-- Panels are not expanded, routs are not holes, barcodes and resizing are not drawn.
+- Panels are not expanded, routs are not holes, barcodes, negative text and resizing are not drawn.

@@ -6,8 +6,11 @@
 
 use std::collections::BTreeMap;
 
-use ecad_model::geometry::{Contour, Coord, NM_PER_MIL, NM_PER_MM, PathSegment, Point, Polygon};
+use ecad_model::geometry::{
+    BBox, Contour, Coord, NM_PER_MIL, NM_PER_MM, PathSegment, Point, Polygon, signed_area,
+};
 
+use super::{COMPONENT_RECORDS, FEATURE_RECORDS, Quota};
 use crate::warning::{NM_PER_INCH, Warnings, finite, point};
 
 /// The unit system of one file.
@@ -89,7 +92,7 @@ pub fn get<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
 
 /// Reads structured text: top-level `KEY=VALUE` (or `key = value`) lines and `NAME { ... }`
 /// blocks. Comments (`#`) and blank lines are skipped.
-pub fn structured(text: &str) -> (Vec<(String, String)>, Vec<Block>) {
+pub fn structured(text: &str, quota: &Quota) -> (Vec<(String, String)>, Vec<Block>) {
     let mut top = Vec::new();
     let mut blocks: Vec<Block> = Vec::new();
     let mut open = false;
@@ -97,6 +100,9 @@ pub fn structured(text: &str) -> (Vec<(String, String)>, Vec<Block>) {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        if !quota.records(1) {
+            break;
         }
         if let Some(name) = line.strip_suffix('{') {
             blocks.push(Block {
@@ -122,23 +128,48 @@ pub fn structured(text: &str) -> (Vec<(String, String)>, Vec<Block>) {
     (top, blocks)
 }
 
-/// Splits a record into whitespace-separated words, keeping single-quoted text (which may
-/// hold spaces) as one word without its quotes.
-pub fn words(line: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+/// Most words of one record that are kept: no record but `LYR` uses more than a dozen.
+const MAX_WORDS: usize = 32;
+
+/// Where a quoted text ends in `body`, the line after its opening quote. A quote closes the
+/// text when white space, a `;` or the end of the line follows it, so `'DON'T'` is one text.
+/// Without such a quote the first one closes it.
+fn closing_quote(body: &str) -> Option<usize> {
+    let b = body.as_bytes();
+    let closes = |i: usize| {
+        b.get(i + 1)
+            .is_none_or(|c| c.is_ascii_whitespace() || *c == b';')
+    };
+    (0..b.len())
+        .find(|&i| b[i] == b'\'' && closes(i))
+        .or_else(|| body.find('\''))
+}
+
+/// The whitespace-separated words of a record. Single-quoted text (which may hold spaces) is
+/// one word, without its quotes.
+fn word_iter(line: &str) -> impl Iterator<Item = &str> {
     let mut rest = line.trim_start();
-    while !rest.is_empty() {
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let word;
         if let Some(body) = rest.strip_prefix('\'') {
-            let end = body.find('\'').unwrap_or(body.len());
-            out.push(&body[..end]);
+            let end = closing_quote(body).unwrap_or(body.len());
+            word = &body[..end];
             rest = body.get(end + 1..).unwrap_or("").trim_start();
         } else {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            out.push(&rest[..end]);
+            word = &rest[..end];
             rest = rest[end..].trim_start();
         }
-    }
-    out
+        Some(word)
+    })
+}
+
+/// The first [`MAX_WORDS`] words of a record (see [`word_iter`]).
+pub fn words(line: &str) -> Vec<&str> {
+    word_iter(line).take(MAX_WORDS).collect()
 }
 
 fn num(word: Option<&&str>) -> Option<f64> {
@@ -165,28 +196,32 @@ impl Attrs {
     }
 }
 
-/// Splits a record at its first `;` outside single quotes into the words before it and its
-/// attributes: a quoted value (a `PRP` value, the text of a `T` record) may hold `;`. A line
-/// whose quotes do not close is split at its first `;`, as if it had none.
-pub fn split_attrs(line: &str) -> (&str, Attrs) {
-    let mut quoted = false;
-    let mut split = None;
-    for (i, b) in line.bytes().enumerate() {
-        match b {
-            b'\'' => quoted = !quoted,
-            b';' if !quoted => {
-                split = Some(i);
-                break;
-            }
+/// Splits a record at its first `;` outside single quotes: a quoted value (a `PRP` value, the
+/// text of a `T` record) may hold `;`. A line whose quotes do not close is split at its first
+/// `;`, as if it had none.
+fn split_tail(line: &str) -> Option<(&str, &str)> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut word_start = true;
+    while let Some(&c) = b.get(i) {
+        match c {
+            b';' => return Some((&line[..i], &line[i + 1..])),
+            b'\'' if word_start => match closing_quote(&line[i + 1..]) {
+                Some(end) => i += end + 1,
+                None => return line.split_once(';'),
+            },
             _ => {}
         }
+        word_start = c.is_ascii_whitespace();
+        i += 1;
     }
-    let split = match split {
-        Some(i) => Some(i),
-        None if quoted => line.find(';'),
-        None => None,
-    };
-    let Some((head, tail)) = split.map(|i| (&line[..i], &line[i + 1..])) else {
+    None
+}
+
+/// Splits a record into the words before its attributes and the attributes (see
+/// [`split_tail`]).
+pub fn split_attrs<'a>(line: &'a str, quota: &Quota) -> (&'a str, Attrs) {
+    let Some((head, tail)) = split_tail(line) else {
         return (line, Attrs::default());
     };
     let mut attrs = Attrs::default();
@@ -205,6 +240,9 @@ pub fn split_attrs(line: &str) -> (&str, Attrs) {
                 None => (item, None),
             };
             if let Ok(k) = k.trim().parse::<usize>() {
+                if !quota.records(1) {
+                    return (head, attrs);
+                }
                 attrs.list.push((k, v));
             }
         }
@@ -363,40 +401,180 @@ impl Features {
             .find(|(_, n)| *n == name)
             .map(|(&i, _)| i)
     }
-
-    /// The option index of an option attribute.
-    pub fn attr_option(&self, f: &Feature, name: &str) -> Option<usize> {
-        f.attrs.value(self.attr_index(name)?)?.parse().ok()
-    }
 }
 
-/// The units a file declares on a `UNITS=` or `U` line, if any.
+/// The value of a `UNITS=MM`, `UNITS MM` or `U MM` line, in any case of letters.
+fn units_line(line: &str) -> Option<&str> {
+    let separator = |c: char| c == '=' || c.is_whitespace();
+    let end = line.find(separator)?;
+    let (key, value) = line.split_at(end);
+    (key.eq_ignore_ascii_case("UNITS") || key.eq_ignore_ascii_case("U"))
+        .then(|| value.trim_matches(separator))
+}
+
+/// The units a file declares before its first record with a coordinate, if any.
 pub fn declared_units(text: &str) -> Option<Units> {
-    for line in text.lines().take(50) {
+    for line in text.lines() {
         let line = line.trim();
-        if let Some(u) = line
-            .strip_prefix("UNITS=")
-            .or_else(|| line.strip_prefix("UNITS ="))
-        {
+        if let Some(u) = units_line(line) {
             return Units::parse(u);
         }
-        if let Some(u) = line.strip_prefix("U ") {
-            return Units::parse(u);
+        let tag = line.split(char::is_whitespace).next();
+        if matches!(
+            tag,
+            Some("L" | "P" | "A" | "T" | "B" | "S" | "CMP" | "TOP" | "NET" | "SNT" | "PKG" | "PIN")
+        ) {
+            return None;
         }
     }
     None
 }
 
-/// Builds a closed contour from `OB`/`OS`/`OC` records.
+/// How far from an outline a point is still taken to lie on it (nm). Arcs are flattened to
+/// half of this.
+const ON_OUTLINE: f64 = 2_000.0;
+/// Work units (see [`Quota::work`]) of each vertex kept for point tests: it also takes memory.
+const VERTEX_WORK: usize = 16;
+
+/// An island outline prepared for point tests: its edges by horizontal strip, so that a test
+/// looks at a few edges however many the outline has.
+struct Island {
+    bbox: BBox,
+    area: f64,
+    points: Vec<Point>,
+    /// Height of a strip.
+    height: Coord,
+    /// The edges (by their first vertex) that reach into each strip.
+    strips: Vec<Vec<u32>>,
+}
+
+impl Island {
+    /// `None` when the work is spent.
+    fn new(outline: &Contour, quota: &Quota) -> Option<Self> {
+        let mut points = outline.flatten(ON_OUTLINE / 2.0);
+        if !quota.work(points.len().saturating_mul(VERTEX_WORK)) {
+            return None;
+        }
+        points.shrink_to_fit();
+        let mut bbox = BBox::EMPTY;
+        for &p in &points {
+            bbox.include(p);
+        }
+        let n = points.len();
+        let mut island = Self {
+            area: signed_area(&points).abs(),
+            points,
+            height: 1,
+            strips: Vec::new(),
+            bbox,
+        };
+        // An edge can cross every strip, so take fewer strips when edges repeat too often.
+        let mut count = (n / 4).max(1);
+        loop {
+            island.height = bbox.height() / count as Coord + 1;
+            island.strips = vec![Vec::new(); count];
+            let total: usize = (0..n).map(|i| island.reach(i).count()).sum();
+            if count == 1 || total <= n.saturating_mul(8) {
+                break;
+            }
+            count /= 2;
+        }
+        for i in 0..n {
+            for k in island.reach(i) {
+                island.strips[k].push(u32::try_from(i).ok()?);
+            }
+        }
+        Some(island)
+    }
+
+    fn edge(&self, i: usize) -> (Point, Point) {
+        let next = if i + 1 == self.points.len() { 0 } else { i + 1 };
+        (self.points[i], self.points[next])
+    }
+
+    fn strip(&self, y: Coord) -> usize {
+        let k = (y - self.bbox.min.y).max(0) / self.height;
+        usize::try_from(k)
+            .unwrap_or(0)
+            .min(self.strips.len().saturating_sub(1))
+    }
+
+    /// The strips edge `i` reaches into.
+    fn reach(&self, i: usize) -> std::ops::RangeInclusive<usize> {
+        let (a, b) = self.edge(i);
+        let margin = ON_OUTLINE as Coord;
+        self.strip(a.y.min(b.y) - margin)..=self.strip(a.y.max(b.y) + margin)
+    }
+
+    /// Whether `p` is inside; `None` when it lies on the outline.
+    fn inside(&self, p: Point, quota: &Quota) -> Option<bool> {
+        let b = &self.bbox;
+        if p.x < b.min.x || p.x > b.max.x || p.y < b.min.y || p.y > b.max.y {
+            return Some(false);
+        }
+        let edges = self.strips.get(self.strip(p.y))?;
+        quota.work(edges.len());
+        let mut inside = false;
+        for &i in edges {
+            let (a, b) = self.edge(i as usize);
+            let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+            let (px, py) = ((p.x - a.x) as f64, (p.y - a.y) as f64);
+            let length = dx * dx + dy * dy;
+            let t = if length > 0.0 {
+                ((px * dx + py * dy) / length).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if (px - t * dx).hypot(py - t * dy) <= ON_OUTLINE {
+                return None;
+            }
+            if (a.y > p.y) != (b.y > p.y) && px < dx * py / dy {
+                inside = !inside;
+            }
+        }
+        Some(inside)
+    }
+
+    /// Whether the island contains `hole`: the first point of the hole (corners and middles
+    /// of its segments) that is not on the outline tells. A hole that follows the outline
+    /// all the way is in it.
+    fn contains(&self, hole: &Contour, quota: &Quota) -> bool {
+        let mut from = hole.start;
+        for s in &hole.segments {
+            let middle = match s {
+                PathSegment::Arc { center, sweep, .. } => from.rotated(*center, sweep / 2.0),
+                PathSegment::Line { to } => {
+                    Point::new(i64::midpoint(from.x, to.x), i64::midpoint(from.y, to.y))
+                }
+            };
+            for p in [from, middle] {
+                if let Some(inside) = self.inside(p, quota) {
+                    return inside;
+                }
+            }
+            from = s.end();
+            if quota.tired() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Builds closed contours from `OB`/`OS`/`OC` records.
 #[derive(Default)]
 struct ContourBuilder {
     current: Option<(Contour, bool)>,
     polygons: Vec<Polygon>,
+    /// The first islands of `polygons`, prepared for point tests once a hole asks for them.
+    islands: Vec<Option<Island>>,
+    /// Records that could not be read, and holes without an island.
+    bad: usize,
 }
 
 impl ContourBuilder {
-    fn begin(&mut self, start: Point, hole: bool) {
-        self.end();
+    fn begin(&mut self, start: Point, hole: bool, quota: &Quota) {
+        self.end(quota);
         self.current = Some((
             Contour {
                 start,
@@ -428,21 +606,75 @@ impl ContourBuilder {
         }
     }
 
-    fn end(&mut self) {
+    fn end(&mut self, quota: &Quota) {
         let Some((c, hole)) = self.current.take() else {
             return;
         };
         if c.segments.is_empty() {
             return;
         }
-        match self.polygons.last_mut() {
-            Some(p) if hole => p.holes.push(c),
-            _ => self.polygons.push(Polygon::simple(c)),
+        if !hole {
+            self.polygons.push(Polygon::simple(c));
+            return;
+        }
+        let at = self.island_of(&c, quota);
+        match self.polygons.get_mut(at) {
+            Some(p) => p.holes.push(c),
+            None => self.bad += 1,
         }
     }
 
-    fn finish(mut self) -> Vec<Polygon> {
-        self.end();
+    /// The island a hole belongs to. Islands only come before their own holes, so all islands
+    /// can come first: it is the innermost earlier one that contains the hole, or the last
+    /// one when none does.
+    fn island_of(&mut self, hole: &Contour, quota: &Quota) -> usize {
+        let last = self.polygons.len().saturating_sub(1);
+        if last == 0 || quota.tired() {
+            return last;
+        }
+        let bbox = hole.bbox();
+        if self.contains(last, &bbox, hole, quota) {
+            return last;
+        }
+        let mut best: Option<(f64, usize)> = None;
+        for i in 0..last {
+            if self.contains(i, &bbox, hole, quota)
+                && let Some(Some(island)) = self.islands.get(i)
+                && best.is_none_or(|(area, _)| island.area <= area)
+            {
+                best = Some((island.area, i));
+            }
+            if quota.tired() {
+                return last;
+            }
+        }
+        best.map_or(last, |(_, i)| i)
+    }
+
+    fn contains(&mut self, i: usize, bbox: &BBox, hole: &Contour, quota: &Quota) -> bool {
+        while self.islands.len() <= i {
+            let outline = &self.polygons[self.islands.len()].outline;
+            self.islands.push(Island::new(outline, quota));
+        }
+        quota.work(1);
+        self.islands[i].as_ref().is_some_and(|island| {
+            let b = &island.bbox;
+            let meets = bbox.min.x <= b.max.x
+                && bbox.max.x >= b.min.x
+                && bbox.min.y <= b.max.y
+                && bbox.max.y >= b.min.y;
+            meets && island.contains(hole, quota)
+        })
+    }
+
+    /// The islands with their holes. Records that were left out give one warning.
+    fn finish(mut self, quota: &Quota, warnings: &mut Warnings) -> Vec<Polygon> {
+        self.end(quota);
+        warnings.warn_repeated(
+            "odb.features.bad-record",
+            "a contour record could not be read, or a hole has no island before it",
+            self.bad,
+        );
         self.polygons
     }
 }
@@ -460,35 +692,50 @@ pub fn sweep(from: Point, to: Point, center: Point, cw: bool) -> f64 {
     if cw { ccw - 360.0 } else { ccw }
 }
 
-/// Reads one `OB`/`OS`/`OC`/`OE` record into `b`; returns false for any other record.
-fn contour_record(b: &mut ContourBuilder, w: &[&str], units: Units) -> bool {
+/// Reads one `OB`/`OS`/`OC`/`OE` record into `b`; returns false for any other record. A record
+/// that cannot be read is counted; what the contour has without it is kept.
+fn contour_record(b: &mut ContourBuilder, w: &[&str], units: Units, quota: &Quota) -> bool {
     let p = |i: usize, j: usize| Some(units.point(num(w.get(i))?, num(w.get(j))?));
     match w.first().copied() {
         Some("OB") => {
             if let Some(start) = p(1, 2) {
                 let hole = w.get(3).is_some_and(|h| h.eq_ignore_ascii_case("H"));
-                b.begin(start, hole);
+                b.begin(start, hole, quota);
+            } else {
+                // Its segments have no start and must not join the contour before it.
+                b.end(quota);
+                b.bad += 1;
             }
         }
         Some("OS") => {
             if let Some(to) = p(1, 2) {
                 b.line(to);
+            } else {
+                b.bad += 1;
             }
         }
         Some("OC") => {
             if let (Some(to), Some(center)) = (p(1, 2), p(3, 4)) {
                 let cw = w.get(5).is_some_and(|c| c.eq_ignore_ascii_case("Y"));
                 b.arc(to, center, cw);
+            } else {
+                b.bad += 1;
             }
         }
-        Some("OE") => b.end(),
+        Some("OE") => b.end(quota),
         _ => return false,
     }
     true
 }
 
 /// Reads a feature file. `default_units` applies when the file declares none.
-pub fn features(text: &str, default_units: Units, warnings: &mut Warnings) -> Features {
+/// Reading stops when the records of the job are spent.
+pub fn features(
+    text: &str,
+    default_units: Units,
+    quota: &Quota,
+    warnings: &mut Warnings,
+) -> Features {
     let mut out = Features {
         units: declared_units(text).unwrap_or(default_units),
         ..Features::default()
@@ -500,20 +747,23 @@ pub fn features(text: &str, default_units: Units, warnings: &mut Warnings) -> Fe
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if !quota.records(1) {
+            break;
+        }
         if let Some((_, b)) = &mut surface {
             let w = words(line);
             if w.first() == Some(&"SE") {
                 let (mut f, b) = surface.take().expect("open surface");
-                f.kind = Kind::Surface(b.finish());
+                f.kind = Kind::Surface(b.finish(quota, warnings));
                 out.items.push(f);
                 continue;
             }
-            if contour_record(b, &w, units) {
+            if contour_record(b, &w, units, quota) {
                 continue;
             }
             // A record without `SE`: close the surface and read the record normally.
             let (mut f, b) = surface.take().expect("open surface");
-            f.kind = Kind::Surface(b.finish());
+            f.kind = Kind::Surface(b.finish(quota, warnings));
             out.items.push(f);
             warnings.warn("odb.features.unclosed-surface", "surface without SE");
         }
@@ -551,7 +801,12 @@ pub fn features(text: &str, default_units: Units, warnings: &mut Warnings) -> Fe
             }
             _ => {}
         }
-        let (head, attrs) = split_attrs(line);
+        if matches!(word_iter(line).next(), Some("L" | "P" | "A" | "T" | "B"))
+            && !quota.records(FEATURE_RECORDS - 1)
+        {
+            break;
+        }
+        let (head, attrs) = split_attrs(line, quota);
         let w = words(head);
         let Some(&tag) = w.first() else {
             continue;
@@ -582,8 +837,15 @@ pub fn features(text: &str, default_units: Units, warnings: &mut Warnings) -> Fe
                 };
                 feature.negative = polarity(w.get(next));
                 feature.dcode = dcode(w.get(next + 1));
-                let orient = Orient::read(w.get(next + 2..).unwrap_or(&[]))
-                    .map_or(Orient::default(), |(o, _)| o);
+                let orientation = w.get(next + 2..).unwrap_or(&[]);
+                let orient = Orient::read(orientation).map(|(o, _)| o);
+                if orient.is_none() && !orientation.is_empty() {
+                    warnings.warn(
+                        "odb.features.bad-record",
+                        "the orientation of a pad could not be read; the pad is not turned",
+                    );
+                }
+                let orient = orient.unwrap_or_default();
                 if let (Some(at), Some(symbol)) = (p(1, 2), symbol) {
                     feature.kind = Kind::Pad {
                         at,
@@ -617,7 +879,7 @@ pub fn features(text: &str, default_units: Units, warnings: &mut Warnings) -> Fe
                     if let (Some(xs), Some(ys), Some(wf), Some(text)) = (
                         num(w.get(k)),
                         num(w.get(k + 1)),
-                        num(w.get(k + 2)),
+                        num(w.get(k + 2)).filter(|f| *f >= 0.0),
                         w.get(k + 3),
                     ) {
                         feature.kind = Kind::Text {
@@ -641,7 +903,12 @@ pub fn features(text: &str, default_units: Units, warnings: &mut Warnings) -> Fe
                 continue;
             }
             "F" | "UNITS" | "U" | "ID" => continue,
-            _ if line.starts_with("UNITS") || line.starts_with("ID=") => continue,
+            _ if units_line(line).is_some()
+                || line.starts_with("UNITS")
+                || line.starts_with("ID=") =>
+            {
+                continue;
+            }
             _ => {
                 let tag: String = tag.chars().take(40).collect();
                 warnings.warn(
@@ -660,7 +927,7 @@ pub fn features(text: &str, default_units: Units, warnings: &mut Warnings) -> Fe
         out.items.push(feature);
     }
     if let Some((mut f, b)) = surface.take() {
-        f.kind = Kind::Surface(b.finish());
+        f.kind = Kind::Surface(b.finish(quota, warnings));
         out.items.push(f);
         warnings.warn("odb.features.unclosed-surface", "surface without SE");
     }
@@ -764,6 +1031,8 @@ fn outline_record(
     units: Units,
     contour: &mut Option<ContourBuilder>,
     out: &mut Vec<Contour>,
+    quota: &Quota,
+    warnings: &mut Warnings,
 ) -> bool {
     let n = |i: usize| num(w.get(i));
     match w.first().copied() {
@@ -788,12 +1057,12 @@ fn outline_record(
         Some("CT") => *contour = Some(ContourBuilder::default()),
         Some("CE") => {
             if let Some(b) = contour.take() {
-                out.extend(b.finish().into_iter().map(|p| p.outline));
+                out.extend(b.finish(quota, warnings).into_iter().map(|p| p.outline));
             }
         }
         Some("OB" | "OS" | "OC" | "OE") => {
             if let Some(b) = contour {
-                contour_record(b, w, units);
+                contour_record(b, w, units, quota);
             }
         }
         _ => return false,
@@ -802,7 +1071,7 @@ fn outline_record(
 }
 
 /// Reads `eda/data`.
-pub fn eda(text: &str, default_units: Units) -> Eda {
+pub fn eda(text: &str, default_units: Units, quota: &Quota, warnings: &mut Warnings) -> Eda {
     let units = declared_units(text).unwrap_or(default_units);
     let mut out = Eda::default();
     let mut in_pin = false;
@@ -816,7 +1085,10 @@ pub fn eda(text: &str, default_units: Units) -> Eda {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (head, _attrs) = split_attrs(line);
+        if !quota.records(1) {
+            break;
+        }
+        let head = split_tail(line).map_or(line, |(head, _)| head);
         let w = words(head);
         let Some(&tag) = w.first() else {
             continue;
@@ -825,9 +1097,12 @@ pub fn eda(text: &str, default_units: Units) -> Eda {
             in_subnet = false;
         }
         match tag {
-            "LYR" => out
-                .layers
-                .extend(w[1..].iter().map(|l| l.to_ascii_lowercase())),
+            "LYR" => out.layers.extend(
+                word_iter(head)
+                    .skip(1)
+                    .take_while(|_| quota.records(1))
+                    .map(str::to_ascii_lowercase),
+            ),
             "NET" => {
                 out.nets.push(EdaNet {
                     name: w.get(1).copied().unwrap_or("").to_owned(),
@@ -899,7 +1174,7 @@ pub fn eda(text: &str, default_units: Units) -> Eda {
             }
             _ => {
                 if !in_pin && let Some(pkg) = out.packages.last_mut() {
-                    outline_record(&w, units, &mut contour, &mut pkg.outline);
+                    outline_record(&w, units, &mut contour, &mut pkg.outline, quota, warnings);
                 }
             }
         }
@@ -953,7 +1228,7 @@ const NOT_TEXT_ATTRIBUTES: &[&str] = &[".comp_height"];
 
 /// Reads a component file (`layers/comp_+_top/components`). Returns the components and the
 /// file's units.
-pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
+pub fn components(text: &str, default_units: Units, quota: &Quota) -> (Vec<Comp>, Units) {
     let units = declared_units(text).unwrap_or(default_units);
     let mut names: BTreeMap<usize, String> = BTreeMap::new();
     let mut strings: BTreeMap<usize, String> = BTreeMap::new();
@@ -962,6 +1237,9 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        if !quota.records(1) {
+            break;
         }
         if let Some(rest) = line.strip_prefix('@') {
             let w = words(rest);
@@ -976,10 +1254,13 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
             }
             continue;
         }
-        let (head, attrs) = split_attrs(line);
+        let (head, attrs) = split_attrs(line, quota);
         let w = words(head);
         match w.first().copied() {
             Some("CMP") => {
+                if !quota.records(COMPONENT_RECORDS - 1) {
+                    break;
+                }
                 let n = |i: usize| num(w.get(i));
                 let (Some(x), Some(y)) = (n(2), n(3)) else {
                     out.push(Comp {
@@ -1008,7 +1289,7 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
                     attributes: attrs
                         .list
                         .iter()
-                        .filter_map(|(i, v)| Some((names.get(i)?.clone(), v.clone())))
+                        .filter_map(|(i, v)| Some((quota.copy(names.get(i)?)?, v.clone())))
                         .collect(),
                     id: attrs.id.clone(),
                     pins: Vec::new(),
@@ -1050,7 +1331,7 @@ pub fn components(text: &str, default_units: Units) -> (Vec<Comp>, Units) {
             if let Some(s) = v.as_deref().and_then(|s| s.parse::<usize>().ok())
                 && let Some(text) = strings.get(&s)
             {
-                *v = Some(text.clone());
+                *v = quota.copy(text);
             }
         }
     }
@@ -1065,6 +1346,7 @@ mod tests {
     fn structured_text_has_blocks_and_fields() {
         let (top, blocks) = structured(
             "UNITS=INCH\nSTEP {\n  COL=1\n  NAME=PCB\n}\n\nLAYER {\n ROW=1\n NAME=TOP\n}\n",
+            &Quota::default(),
         );
         assert_eq!(get(&top, "units"), Some("INCH"));
         assert_eq!(blocks.len(), 2);
@@ -1079,7 +1361,7 @@ mod tests {
             A 1 0 -1 0 0 0 0 P 0 N\n\
             S P 0\nOB 0 0 I\nOS 1 0\nOS 1 1\nOE\nOB 0.2 0.2 H\nOS 0.4 0.2\nOS 0.4 0.4\nOE\nSE\n";
         let mut w = Warnings::default();
-        let f = features(text, Units::Inch, &mut w);
+        let f = features(text, Units::Inch, &Quota::default(), &mut w);
         let w = w.into_vec();
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(f.units, Units::Mm);
@@ -1118,16 +1400,19 @@ mod tests {
         let f = features(
             "$0 r10\n$5 r50\n$2 r20\n$1000000 r10\n@1000000 .drill\nP 0 0 5 P 0 0;1000000=2\n",
             Units::Mm,
+            &Quota::default(),
             &mut w,
         );
         assert_eq!((f.symbols.len(), f.attr_names.len()), (4, 1));
         assert_eq!(f.symbols[&2].name, "r20");
         assert_eq!(f.symbols[&5].name, "r50");
         assert_eq!(f.symbols[&1_000_000].name, "r10");
-        assert_eq!(f.attr_option(&f.items[0], ".drill"), Some(2));
+        let drill = f.attr_index(".drill").unwrap();
+        assert_eq!(f.items[0].attrs.value(drill), Some("2"));
         let (comps, _) = components(
             "@900000 .part\n&800000 text\nCMP 0 1 1 0 N U1 P1 ;900000=800000\n",
             Units::Mm,
+            &Quota::default(),
         );
         assert_eq!(
             comps[0].attributes,
@@ -1153,6 +1438,7 @@ mod tests {
         let f = features(
             "UNITS=MM\n@0 .a\n@1 .b\nT 1 2 standard P 0 2 2 1 'A;B' 1;0=1,1\n",
             Units::Mm,
+            &Quota::default(),
             &mut w,
         );
         let w = w.into_vec();
@@ -1168,6 +1454,7 @@ mod tests {
         let (comps, _) = components(
             "UNITS=MM\nCMP 0 1 1 0 N U1 P1 ;;ID=4\nPRP VALUE 'RES; 10K; 1%'\n",
             Units::Mm,
+            &Quota::default(),
         );
         assert_eq!(comps[0].id.as_deref(), Some("4"));
         assert_eq!(
@@ -1175,7 +1462,68 @@ mod tests {
             ("VALUE".to_owned(), "RES; 10K; 1%".to_owned())
         );
         // An unclosed quote: split at the first `;` as before.
-        assert_eq!(split_attrs("PRP X 'a;0=1").0, "PRP X 'a");
+        assert_eq!(split_attrs("PRP X 'a;0=1", &Quota::default()).0, "PRP X 'a");
+    }
+
+    /// GO8-16
+    #[test]
+    fn a_quote_inside_a_text_does_not_close_it() {
+        assert_eq!(words("T 'DON'T TOUCH' 1"), ["T", "DON'T TOUCH", "1"]);
+        assert_eq!(words("T ''' 1"), ["T", "'", "1"]);
+        assert_eq!(words("T '' 1"), ["T", "", "1"]);
+        assert_eq!(words("T 'a'1"), ["T", "a", "1"]);
+        let head = |line| split_attrs(line, &Quota::default()).0;
+        assert_eq!(head("T 'DON'T; STOP' 1;0=1"), "T 'DON'T; STOP' 1");
+        assert_eq!(head("PRP X 'A;B';0=1"), "PRP X 'A;B'");
+        assert_eq!(head("CMP O'NEIL X;0='a'"), "CMP O'NEIL X");
+    }
+
+    /// GO8-4
+    #[test]
+    fn units_are_found_in_any_spelling_before_the_first_record() {
+        for line in ["UNITS=MM", "Units = mm", "UNITS  =MM", "U\tMM", "u mm"] {
+            let text = format!("{}{line}\n$0 r1\nP 0 0 0 P 0 0\n", "# text\n\n".repeat(60));
+            assert_eq!(declared_units(&text), Some(Units::Mm), "{line}");
+            let mut w = Warnings::default();
+            features(&text, Units::Inch, &Quota::default(), &mut w);
+            let w = w.into_vec();
+            assert!(w.is_empty(), "{line}: {w:?}");
+        }
+        assert_eq!(declared_units("P 0 0 0 P 0 0\nUNITS=MM\n"), None);
+    }
+
+    /// GO8-2: the point tests stay cheap on an outline of many edges, and end with the quota.
+    #[test]
+    fn finding_the_island_of_a_hole_is_bounded() {
+        use std::fmt::Write as _;
+        let mut text = "UNITS=MM\nS P 0\n".to_owned();
+        // A comb of 4 000 edges, a second island, then 2 000 holes of the comb.
+        text += "OB 0 0 I\nOS 0 10\n";
+        for k in 0..2_000 {
+            let x = f64::from(k) * 0.1;
+            write!(text, "OS {x} 10\nOS {} 11\n", x + 0.05).unwrap();
+        }
+        text += "OS 200 0\nOS 0 0\nOE\nOB 300 0 I\nOS 300 9\nOS 309 9\nOS 300 0\nOE\n";
+        for k in 0..2_000 {
+            let x = f64::from(k) * 0.09 + 1.0;
+            let y = x + 0.05;
+            write!(text, "OB {x} 1 H\nOS {y} 1\nOS {y} 2\nOS {x} 1\nOE\n").unwrap();
+        }
+        text += "SE\n";
+        let holes = |quota: &Quota| {
+            let mut w = Warnings::default();
+            let f = features(&text, Units::Inch, quota, &mut w);
+            let Kind::Surface(p) = &f.items[0].kind else {
+                panic!()
+            };
+            p.iter().map(|p| p.holes.len()).collect::<Vec<_>>()
+        };
+        let quota = Quota::new(100_000, 1_000_000);
+        assert_eq!(holes(&quota), [2_000, 0]);
+        assert!(!quota.tired());
+        let quota = Quota::new(100_000, 1_000);
+        assert_eq!(holes(&quota), [0, 2_000]);
+        assert!(quota.tired());
     }
 
     #[test]

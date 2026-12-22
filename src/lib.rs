@@ -65,7 +65,7 @@ mod summary;
 pub mod warning;
 
 use ecad_model::board::{Board, Drill, Graphic, Hole, NetInterner};
-use ecad_model::geometry::{BBox, Contour, Coord, Shape, Stroke};
+use ecad_model::geometry::{BBox, Contour, Coord, PathSegment, Point, Shape, Stroke};
 use ecad_model::layer::{Layer, LayerInfo, LayerSpan};
 use ecad_model::outline;
 use ecad_model::{Design, Diagnostic, SourceFormat};
@@ -228,8 +228,66 @@ struct Guessed<'a> {
     file: SourceFile<'a>,
     job_function: Option<&'a str>,
     format: excellon::Format,
+    /// Most holes it could give when it was read.
+    max_holes: usize,
     /// Where its diagnostics are in `Design::diagnostics`.
     diagnostics: std::ops::Range<usize>,
+}
+
+/// Most drill holes the files of a set may give together, so that many small files with
+/// repeats cannot each fill the limit of one file.
+const MAX_SET_HOLES: usize = 2 * excellon::MAX_HOLES;
+/// Most objects the Gerber files of a set may give together, beyond those their text can hold
+/// without repeats (one for each [`BYTES_PER_OBJECT`] bytes).
+const MAX_SET_ITEMS: usize = 2 * gerber::MAX_ITEMS;
+/// Most objects and outline segments the Gerber files of a set may give together, with the
+/// same allowance.
+const MAX_SET_SEGMENTS: usize = gerber::MAX_SEGMENTS;
+/// The shortest plotted object in a file (`X1*`, repeating the last operation).
+const BYTES_PER_OBJECT: usize = 3;
+
+/// What the files of a set may still add to the board, and the work they may still take.
+#[derive(Debug, Clone)]
+struct SetBudget {
+    images: gerber::SetBudget,
+    holes: usize,
+}
+
+impl SetBudget {
+    /// The budget for files of `bytes` bytes together. A set without repeats always fits.
+    fn new(bytes: usize) -> Self {
+        let written = bytes / BYTES_PER_OBJECT;
+        Self {
+            images: gerber::SetBudget::holding(
+                MAX_SET_ITEMS.saturating_add(written),
+                MAX_SET_SEGMENTS.saturating_add(written),
+            ),
+            holes: MAX_SET_HOLES,
+        }
+    }
+
+    /// Reads a Gerber file up to what the set has left, with one warning for the rest. Once
+    /// nothing is left, files are only identified.
+    fn read_gerber(&mut self, text: &str) -> gerber::Image {
+        if !self.images.is_full() {
+            return gerber::read_bytes_within(text.as_bytes(), &mut self.images);
+        }
+        let mut image = gerber::Image::default();
+        if let Some(function) = layers::file_function_in(text) {
+            let values = function.split(',').map(str::to_owned).collect();
+            image
+                .file_attributes
+                .insert("FileFunction".to_owned(), values);
+        }
+        image.warnings.push(Warning {
+            code: "gerber.gerber.limit",
+            severity: ecad_model::Severity::Warning,
+            message: gerber::SET_IS_FULL.to_owned(),
+            count: 1,
+            others: 0,
+        });
+        image
+    }
 }
 
 fn read_layers<'a>(
@@ -237,6 +295,20 @@ fn read_layers<'a>(
     files: impl IntoIterator<Item = (SourceFile<'a>, Option<&'a JobEntry>)>,
     specs: &JobSpecs,
     points: Option<&mut Vec<ipc356::TestPoint>>,
+) -> Design {
+    let files: Vec<_> = files.into_iter().collect();
+    let bytes = files
+        .iter()
+        .fold(0usize, |n, (f, _)| n.saturating_add(f.text.len()));
+    read_layers_within(name, files, specs, points, SetBudget::new(bytes))
+}
+
+fn read_layers_within<'a>(
+    name: &str,
+    files: Vec<(SourceFile<'a>, Option<&'a JobEntry>)>,
+    specs: &JobSpecs,
+    points: Option<&mut Vec<ipc356::TestPoint>>,
+    mut budget: SetBudget,
 ) -> Design {
     let mut design = Design::new(SourceFormat::Gerber, name);
     let mut board = Board {
@@ -255,8 +327,15 @@ fn read_layers<'a>(
         let job_function = job.and_then(|j| j.function.as_deref());
         match layers::identify_with(f.name, f.text, job_function) {
             FileKind::Drill { .. } => {
-                let (d, format, pair_from_name) =
-                    excellon::read_with_format(f.name, f.text.as_bytes(), job_function, None);
+                let max_holes = budget.holes;
+                let (d, format, pair_from_name) = excellon::read_with_format(
+                    f.name,
+                    f.text.as_bytes(),
+                    job_function,
+                    None,
+                    max_holes,
+                );
+                budget.holes = budget.holes.saturating_sub(d.holes.len());
                 let first = design.diagnostics.len();
                 report(&mut design, f.name, &d.warnings);
                 drill_files.push((order, f.name));
@@ -269,12 +348,13 @@ fn read_layers<'a>(
                         file: f,
                         job_function,
                         format,
+                        max_holes,
                         diagnostics: first..design.diagnostics.len(),
                     }),
                 });
             }
             FileKind::Gerber(_) => {
-                let image = gerber::read(f.text);
+                let image = budget.read_gerber(f.text);
                 report(&mut design, f.name, &image.warnings);
                 // The file's own attribute (also as a G04 #@! comment) wins over the job.
                 let function = image
@@ -410,7 +490,9 @@ fn read_layers<'a>(
         {
             let plated = layers::plating_from_function(function)
                 .or_else(|| layers::plating_from_name(art.name));
-            let (holes, rest) = gerber_holes(items, plated, &mut design, art.name);
+            let max_holes = budget.holes.min(excellon::MAX_HOLES);
+            let (holes, rest) = gerber_holes(items, plated, max_holes, &mut design, art.name);
+            budget.holes = budget.holes.saturating_sub(holes.len());
             drills.push(Drills {
                 holes,
                 layers: DrillLayers::new(
@@ -594,7 +676,7 @@ fn overlap(a: &BBox, b: &BBox) -> f64 {
     if total > 0.0 { shared / total } else { 0.0 }
 }
 
-/// Excellon files that declare no number format were read with the generator's default.
+/// Excellon files that do not declare the digits of their numbers were read with a default.
 /// When their holes fall outside the artwork, they are read again with the decimal point
 /// moved by one or two places, and the reading whose holes fit the artwork best is kept, with
 /// a note. Files that declare their format are never changed.
@@ -642,6 +724,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
                 g.file.text.as_bytes(),
                 g.job_function,
                 Some(format),
+                g.max_holes,
             );
             let b = holes_bbox(&read.holes);
             if !fits_within(&b, &art) {
@@ -659,7 +742,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
             Diagnostic::info(
                 "gerber.drill.format-from-artwork",
                 format!(
-                    "{}: coordinate format not declared; as {f} the holes fall outside the \
+                    "{}: coordinate format not fully declared; as {f} the holes fall outside the \
                      artwork, so they are read as {format}, which fits it",
                     g.file.name
                 ),
@@ -669,7 +752,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
             Diagnostic::warning(
                 "gerber.drill.outside-artwork",
                 format!(
-                    "{}: coordinate format not declared; the holes fall outside the artwork \
+                    "{}: coordinate format not fully declared; the holes fall outside the artwork \
                      as {f} and with the decimal point moved by one or two places",
                     g.file.name
                 ),
@@ -724,25 +807,107 @@ fn number_inner_layers(artwork: &mut [Artwork<'_>], design: &mut Design) {
     ));
 }
 
+/// The ends of the centre line and the width of a stadium: two parallel lines joined by half
+/// circles (an obround aperture, turned or not). A circle has equal ends.
+fn stadium_axis(shape: &Shape) -> Option<(Point, Point, Coord)> {
+    /// Rounding of the corners, in nanometres.
+    const SLACK: f64 = 5.0;
+    let Shape::Polygon(polygon) = shape else {
+        return None;
+    };
+    if !polygon.holes.is_empty() {
+        return None;
+    }
+    let outline = &polygon.outline;
+    let mut from = outline.start;
+    let mut lines = Vec::new();
+    let mut arcs = Vec::new();
+    if outline.segments.len() > 4 {
+        return None;
+    }
+    for (k, segment) in outline.segments.iter().enumerate() {
+        match segment {
+            PathSegment::Line { to } => lines.push((k, from, *to)),
+            PathSegment::Arc { center, sweep, .. } => arcs.push((k, from, *center, *sweep)),
+        }
+        from = segment.end();
+    }
+    if let ([], [(_, start, center, sweep)]) = (&lines[..], &arcs[..])
+        && sweep.abs() > 359.9
+    {
+        let radius = start.distance(*center).round() as Coord;
+        return (radius > 0).then_some((*center, *center, 2 * radius));
+    }
+    let [(_, p1, c1, sweep1), (k2, p2, c2, sweep2)] = arcs[..] else {
+        return None;
+    };
+    let radius = p1.distance(c1);
+    if (sweep1.abs() - 180.0).abs() > 0.1
+        || (sweep1 - sweep2).abs() > 0.1
+        || (radius - p2.distance(c2)).abs() > SLACK
+        || radius < 1.0
+        || from.distance(outline.start) > SLACK
+    {
+        return None;
+    }
+    let width = (2.0 * radius).round() as Coord;
+    let Some(&(k, _, _)) = lines.first() else {
+        return (c1.distance(c2) <= SLACK).then_some((c1, c1, width));
+    };
+    // Lines and arcs alternate, and each line is the way from one centre to the other.
+    if lines.len() != 2 || lines[1].0 != k + 2 || k2 % 2 == k % 2 {
+        return None;
+    }
+    let along = |(_, a, b): (usize, Point, Point)| {
+        let (line, axis) = (b - a, c2 - c1);
+        let off = |sign: i64| {
+            ((line.x - sign * axis.x) as f64).hypot((line.y - sign * axis.y) as f64) <= SLACK
+        };
+        off(1) || off(-1)
+    };
+    // The half circle turns away from the axis, from a point square to it.
+    let (axis, spoke) = (c2 - c1, p2 - c2);
+    let (ax, ay, sx, sy) = (axis.x as f64, axis.y as f64, spoke.x as f64, spoke.y as f64);
+    let square = (ax * sx + ay * sy).abs() <= SLACK * ax.hypot(ay);
+    let outward = (ax * sy - ay * sx) * sweep2 < 0.0;
+    (along(lines[0]) && along(lines[1]) && square && outward).then_some((c1, c2, width))
+}
+
 /// Converts the flashes and draws of a Gerber drill file into holes; anything else stays
-/// artwork.
+/// artwork, with one warning when it is dark. At most `max_holes` holes are made.
 fn gerber_holes(
     items: Vec<gerber::Item>,
     plated: Option<bool>,
+    max_holes: usize,
     design: &mut Design,
     file: &str,
 ) -> (Vec<excellon::Drilled>, Vec<gerber::Item>) {
     let mut holes = Vec::new();
     let mut rest = Vec::new();
     let mut limited = false;
+    let mut left_over = 0usize;
     for it in items {
-        if it.clear || limited || holes.len() >= excellon::MAX_HOLES {
+        if it.clear || limited || holes.len() >= max_holes {
             limited |= !it.clear;
             rest.push(it);
             continue;
         }
+        if it.filled
+            && let Some((start, end, diameter)) = stadium_axis(&it.shape)
+            && diameter <= excellon::MAX_DIAMETER
+        {
+            holes.push(excellon::Drilled {
+                start,
+                end,
+                diameter,
+                plated,
+            });
+            continue;
+        }
         match it.shape {
-            Shape::Circle { center, radius } if it.filled && radius > 0 => {
+            Shape::Circle { center, radius }
+                if it.filled && radius > 0 && radius <= excellon::MAX_DIAMETER / 2 =>
+            {
                 holes.push(excellon::Drilled {
                     start: center,
                     end: center,
@@ -772,7 +937,7 @@ fn gerber_holes(
                     sweep,
                     excellon::ARC_TOLERANCE,
                 );
-                if path.len().saturating_sub(1) > excellon::MAX_HOLES - holes.len() {
+                if path.len().saturating_sub(1) > max_holes - holes.len() {
                     limited = true;
                     rest.push(it);
                     continue;
@@ -784,16 +949,24 @@ fn gerber_holes(
                     plated,
                 }));
             }
-            _ => rest.push(it),
+            _ => {
+                left_over += 1;
+                rest.push(it);
+            }
         }
+    }
+    if left_over > 0 {
+        design.diagnostics.push(Diagnostic::warning(
+            "gerber.drill.unsupported",
+            format!(
+                "{file}: {left_over} drawing(s) that are no round hole or slot are kept as artwork"
+            ),
+        ));
     }
     if limited {
         design.diagnostics.push(Diagnostic::warning(
             "gerber.drill.limit",
-            format!(
-                "{file}: drill routes exceeding {} holes are kept as artwork",
-                excellon::MAX_HOLES
-            ),
+            format!("{file}: drill routes exceeding {max_holes} holes are kept as artwork"),
         ));
     }
     (holes, rest)
@@ -810,42 +983,119 @@ fn copper_number(n: u8, count: u8) -> Layer {
     }
 }
 
+/// Finds the Excellon hole that a hole of a Gerber drill file repeats. The two formats round
+/// differently: an inch file with four decimals steps by 2.54 µm.
+#[derive(Default)]
+struct HoleIndex<'a> {
+    entries: Vec<IndexedHole<'a>>,
+    cells: std::collections::HashMap<HoleCell, Vec<usize>>,
+}
+
+struct IndexedHole<'a> {
+    hole: &'a excellon::Drilled,
+    /// Whether matching Gerber holes are plated, and whether some are not.
+    plated: bool,
+    non_plated: bool,
+}
+
+/// The span, then the start, the end and the diameter in steps of [`HoleIndex::CELL`].
+type HoleCell = (Option<LayerSpan>, [Coord; 5]);
+
+impl<'a> HoleIndex<'a> {
+    /// Largest difference of a coordinate of the same hole.
+    const TOLERANCE: Coord = 3_000;
+    /// Largest difference of its diameter.
+    const DIAMETER_TOLERANCE: Coord = 4_000;
+    /// Edge of a cell of the index.
+    const CELL: Coord = 10_000;
+    /// Most different holes kept in one cell, so that a crowded one stays cheap to search. A
+    /// real board has one or two.
+    const MAX_PER_CELL: usize = 64;
+
+    fn values(h: &excellon::Drilled) -> [Coord; 5] {
+        [h.start.x, h.start.y, h.end.x, h.end.y, h.diameter]
+    }
+
+    fn insert(&mut self, span: Option<LayerSpan>, hole: &'a excellon::Drilled) {
+        let cell = Self::values(hole).map(|v| v.div_euclid(Self::CELL));
+        let list = self.cells.entry((span, cell)).or_default();
+        let known = list
+            .iter()
+            .any(|&k| Self::values(self.entries[k].hole) == Self::values(hole));
+        if !known && list.len() < Self::MAX_PER_CELL {
+            list.push(self.entries.len());
+            self.entries.push(IndexedHole {
+                hole,
+                plated: false,
+                non_plated: false,
+            });
+        }
+    }
+
+    /// The entries that are the same hole as `h`, in either direction of a slot.
+    fn find(&self, span: Option<LayerSpan>, h: &excellon::Drilled) -> Vec<usize> {
+        let mut found = Vec::new();
+        let forward = Self::values(h);
+        let backward = [h.end.x, h.end.y, h.start.x, h.start.y, h.diameter];
+        let ways = if h.start == h.end { 1 } else { 2 };
+        for values in [forward, backward].into_iter().take(ways) {
+            let mut cells = vec![[0; 5]];
+            for (k, v) in values.into_iter().enumerate() {
+                let t = if k == 4 {
+                    Self::DIAMETER_TOLERANCE
+                } else {
+                    Self::TOLERANCE
+                };
+                let low = (v - t).div_euclid(Self::CELL);
+                let high = (v + t).div_euclid(Self::CELL);
+                for cell in &mut cells {
+                    cell[k] = low;
+                }
+                if high != low {
+                    let mut other = cells.clone();
+                    for cell in &mut other {
+                        cell[k] = high;
+                    }
+                    cells.extend(other);
+                }
+            }
+            for cell in cells {
+                let Some(list) = self.cells.get(&(span, cell)) else {
+                    continue;
+                };
+                found.extend(list.iter().copied().filter(|&e| {
+                    let other = Self::values(self.entries[e].hole);
+                    let near = |k: usize, t| (values[k] - other[k]).abs() <= t;
+                    (0..4).all(|k| near(k, Self::TOLERANCE)) && near(4, Self::DIAMETER_TOLERANCE)
+                }));
+            }
+        }
+        found
+    }
+}
+
 /// Adds the holes of all drill files. A Gerber drill file's hole is dropped when an Excellon
 /// file has the same hole (both are usually exported). Keep the Excellon
 /// geometry and prefer its explicit plating, but retain unambiguous Gerber
 /// plating when the drill program lacks that information.
 fn add_holes(board: &mut Board, drills: &[Drills]) {
-    #[derive(Default)]
-    struct MatchingArtwork {
-        plated: bool,
-        non_plated: bool,
-    }
-    let key = |h: &excellon::Drilled| {
-        // Round to micrometres. The same slot can be routed in either direction.
-        let r = |v: Coord| (v as f64 / 1000.0).round() as i64;
-        let a = (r(h.start.x), r(h.start.y));
-        let b = (r(h.end.x), r(h.end.y));
-        (a.min(b), a.max(b), r(h.diameter))
-    };
     let count = board.copper_layer_count;
-    let mut excellon = std::collections::HashMap::new();
+    let mut excellon = HoleIndex::default();
     if drills.iter().any(|d| d.from_gerber && !d.holes.is_empty())
         && drills.iter().any(|d| !d.from_gerber && !d.holes.is_empty())
     {
         for d in drills.iter().filter(|d| !d.from_gerber) {
             let span = d.layers.span(count);
-            excellon.extend(
-                d.holes
-                    .iter()
-                    .map(|h| ((span, key(h)), MatchingArtwork::default())),
-            );
+            for h in &d.holes {
+                excellon.insert(span, h);
+            }
         }
         for d in drills.iter().filter(|d| d.from_gerber) {
             let span = d.layers.span(count);
             for h in &d.holes {
-                if let Some(m) = excellon.get_mut(&(span, key(h))) {
-                    m.plated |= h.plated == Some(true);
-                    m.non_plated |= h.plated == Some(false);
+                for k in excellon.find(span, h) {
+                    excellon.entries[k].plated |= h.plated == Some(true);
+                    excellon.entries[k].non_plated |= h.plated == Some(false);
                 }
             }
         }
@@ -853,10 +1103,15 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
     for d in drills {
         let span = d.layers.span(count);
         for h in &d.holes {
-            let duplicate = if excellon.is_empty() || !d.from_gerber && h.plated.is_some() {
+            // An Excellon hole finds itself, and with it what the Gerber files say.
+            let duplicate = if excellon.entries.is_empty() || !d.from_gerber && h.plated.is_some() {
                 None
             } else {
-                excellon.get(&(span, key(h)))
+                excellon
+                    .find(span, h)
+                    .into_iter()
+                    .map(|k| &excellon.entries[k])
+                    .reduce(|a, b| if a.hole == h { a } else { b })
             };
             if d.from_gerber && duplicate.is_some() {
                 continue;
@@ -892,7 +1147,7 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
 /// zero-length draws do not. When the profile does not close, closed contours that cover most
 /// of the drawing are kept (the open strokes are notes or dimensions beside the board);
 /// otherwise the bounding box becomes the outline and the closed contours become cut-outs.
-/// Either way one warning says so.
+/// Either way one warning says so. Closed drawings without an area are left out and counted.
 fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut Design) {
     let shapes_of = |layer: Layer| -> Vec<Shape> {
         board
@@ -909,12 +1164,24 @@ fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut 
             .collect()
     };
     let shapes = shapes_of(Layer::BoardOutline);
-    if shapes.is_empty() {
+    let mut all = BBox::EMPTY;
+    for s in &shapes {
+        all.union(&s.bbox());
+    }
+    // A box without an area (a single line) is no board either.
+    let flat = all.is_empty() || all.width() == 0 || all.height() == 0;
+    if flat && !shapes.is_empty() {
+        design.diagnostics.push(Diagnostic::warning(
+            "gerber.layers.open-outline",
+            "board outline does not close: the profile drawings enclose no area",
+        ));
+    }
+    if flat {
         let shapes = shapes_of(Layer::Mechanical(1));
         if shapes.is_empty() {
             return;
         }
-        let o = outline::assemble(&shapes, outline::DEFAULT_TOLERANCE);
+        let (o, _) = outline::assemble_counted(&shapes, outline::DEFAULT_TOLERANCE);
         if !o.outlines.is_empty() {
             let has_profile = board.layers.iter().any(|l| l.layer == Layer::BoardOutline);
             design.diagnostics.push(Diagnostic::info(
@@ -931,32 +1198,34 @@ fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut 
         }
         return;
     }
-    let o = outline::assemble(&shapes, outline::DEFAULT_TOLERANCE);
+    let (o, without_area) = outline::assemble_counted(&shapes, outline::DEFAULT_TOLERANCE);
+    if without_area > 0 {
+        design.diagnostics.push(Diagnostic::warning(
+            "gerber.layers.flat-outline",
+            format!("{without_area} closed drawing(s) of the profile enclose no area; left out"),
+        ));
+    }
     if o.open_segments == 0 {
         board.outlines = o.outlines;
         board.cutouts = o.cutouts;
         return;
     }
-    let mut all = BBox::EMPTY;
-    for s in &shapes {
-        all.union(&s.bbox());
-    }
     let area = |b: &BBox| b.width() as f64 * b.height() as f64;
     let covered = o.outlines.iter().any(|c| {
         let b = c.bbox();
         let t = outline::DEFAULT_TOLERANCE;
-        // Covers the whole drawing, or most of it: what is left open lies beside the board.
+        // One covers the whole drawing, or together (a panel) they cover most of it: what is left
+        // open lies beside the board.
         b.min.x - t <= all.min.x
             && b.min.y - t <= all.min.y
             && b.max.x + t >= all.max.x
             && b.max.y + t >= all.max.y
-            || area(&b) >= area(&all) / 2.0
-    });
+    }) || o.outlines.iter().map(|c| area(&c.bbox())).sum::<f64>() >= area(&all) / 2.0;
     let mut message = format!(
         "board outline does not close: {} drawing(s) in {} open chain(s)",
         o.open_segments, o.open_chains
     );
-    if covered || all.is_empty() {
+    if covered {
         board.outlines = o.outlines;
         board.cutouts = o.cutouts;
     } else {
@@ -1686,6 +1955,116 @@ mod set_tests {
             set(&[("b.GTL", FLASH)]).board.unwrap().copper_layer_count,
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    //! FZ8-6, GT-LIMIT-1.2: the limits of a set, lowered so that small files reach them.
+    use super::*;
+
+    fn read(files: &[(&str, &str)], budget: SetBudget) -> Design {
+        let files = files
+            .iter()
+            .map(|&(name, text)| (SourceFile { name, text }, None))
+            .collect();
+        read_layers_within("set", files, &JobSpecs::default(), None, budget)
+    }
+
+    const COPPER: &str = "%FSLAX24Y24*%%MOMM*%%ADD10R,1X1*%%SRX10Y10I2J2*%D10*X0Y0D03*%SR*%M02*";
+    const DRILL: &str = "METRIC\nT1C0.5\nX1.0Y1.0\nR99X1.0\nM30\n";
+    const PLENTY: usize = 1_000_000;
+
+    fn budget(items: usize, segments: usize, holes: usize) -> SetBudget {
+        SetBudget {
+            images: gerber::SetBudget::holding(items, segments),
+            holes,
+        }
+    }
+
+    #[test]
+    fn the_files_of_a_set_share_one_limit() {
+        let files = [
+            ("m-F_Cu.gbr", COPPER),
+            ("m-In1_Cu.gbr", COPPER),
+            ("m-In2_Cu.gbr", COPPER),
+            ("m-B_Cu.gbr", COPPER),
+            ("a.drl", DRILL),
+            ("b.drl", DRILL),
+            ("c.drl", DRILL),
+        ];
+        let whole = read(&files, budget(PLENTY, PLENTY, PLENTY));
+        assert!(whole.diagnostics.is_empty(), "{:?}", whole.diagnostics);
+        let whole = whole.board.unwrap();
+        assert_eq!((whole.graphics.len(), whole.holes.len()), (400, 300));
+        for limits in [
+            budget(150, PLENTY, 150),
+            // A square is its shape and four sides.
+            budget(PLENTY, 150 * 5 + 4, 150),
+        ] {
+            let cut = read(&files, limits);
+            let codes: Vec<_> = cut
+                .diagnostics
+                .iter()
+                .map(|d| (d.code.as_str(), &d.message[..5]))
+                .collect();
+            assert_eq!(
+                codes,
+                [
+                    ("gerber.gerber.limit", "m-In1"),
+                    ("gerber.gerber.limit", "m-In2"),
+                    ("gerber.gerber.limit", "m-B_C"),
+                    ("gerber.drill.limit", "b.drl"),
+                    ("gerber.drill.limit", "c.drl"),
+                ]
+            );
+            let board = cut.board.unwrap();
+            assert_eq!((board.graphics.len(), board.holes.len()), (150, 150));
+            // Every file still has its layer.
+            assert_eq!(board.layers.len(), 5);
+            assert_eq!(board.copper_layer_count, 4);
+        }
+    }
+
+    #[test]
+    fn a_gerber_drill_file_shares_the_hole_limit() {
+        let gerber = COPPER
+            .replace("%FS", "%TF.FileFunction,Plated,1,2,PTH*%%FS")
+            .replace("R,1X1", "C,1");
+        let limits = budget(PLENTY, PLENTY, 150);
+        let d = read(&[("a.drl", DRILL), ("b-drl.gbr", &gerber)], limits);
+        assert_eq!(d.board.unwrap().holes.len(), 150);
+        assert_eq!(d.diagnostics.len(), 1, "{:?}", d.diagnostics);
+        assert_eq!(d.diagnostics[0].code, "gerber.drill.limit");
+    }
+
+    /// What is written out object by object always fits.
+    #[test]
+    fn a_large_set_without_repeats_fits() {
+        let bytes = 1_000_000_000;
+        let (items, segments, _) = SetBudget::new(bytes).images.left();
+        assert!(items.min(segments) > bytes / BYTES_PER_OBJECT);
+    }
+
+    /// The images are not read in full first: what a set has left bounds each file, and the
+    /// work of the apertures is shared too.
+    #[test]
+    fn a_file_stops_at_what_the_set_has_left() {
+        let huge = COPPER.replace("X10Y10", "X3000Y3000");
+        let mut left = budget(150, PLENTY, 0);
+        let image = left.read_gerber(&huge);
+        assert_eq!(image.items.len(), 150);
+        assert!(image.items.capacity() < 1_000);
+        assert!(left.images.is_full());
+        let macros = format!(
+            "%FSLAX24Y24*%%MOMM*%%AMA*{}%%ADD10A*%D10*X0Y0D03*M02*",
+            "21,1,1,1,0,0,0*".repeat(1_000)
+        );
+        let mut left = budget(PLENTY, PLENTY, 0);
+        let (_, _, before) = left.images.left();
+        assert_eq!(left.read_gerber(&macros).warnings, []);
+        let (_, _, after) = left.images.left();
+        assert!(before - after > 15_000, "{before} {after}");
     }
 }
 

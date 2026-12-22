@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use ecad_model::geometry::{Contour, Coord, PathSegment, Point, signed_area};
+use ecad_model::geometry::{Contour, Coord, PathSegment, Point, arc_steps, signed_area};
 
 use crate::warning::{point, to_coord};
 
@@ -14,6 +14,26 @@ const MAX_EXPRESSION_DEPTH: usize = 64;
 
 fn too_deep() -> String {
     format!("expression nested deeper than {MAX_EXPRESSION_DEPTH} levels is read as 0")
+}
+
+/// Bytes a macro statement counts for its own handling, on top of its text.
+const STATEMENT_COST: usize = 16;
+
+/// What the macros of one image may still take. A macro is worked out at every `%AD` that names
+/// it, so both are asked before the work is done.
+#[derive(Debug)]
+pub struct MacroBudget {
+    /// Pieces and outline segments the macro apertures may still hold.
+    pub segments: usize,
+    /// Bytes of macro statements that may still be evaluated.
+    pub bytes: usize,
+}
+
+/// Takes `cost` from `left`; `None`, with nothing left, when there is not enough.
+fn take(left: &mut usize, cost: usize) -> Option<()> {
+    let rest = left.checked_sub(cost);
+    *left = rest.unwrap_or(0);
+    rest.map(|_| ())
 }
 
 /// One filled piece of an aperture.
@@ -130,8 +150,94 @@ impl Aperture {
         }
     }
 
-    /// The flashed geometry.
+    /// Whether the aperture has a hole that reaches past its outline.
+    pub fn hole_reaches_out(&self) -> bool {
+        /// Rounding of the sizes, in nanometres.
+        const SLACK: f64 = 2.0;
+        let (Aperture::Circle { hole, .. }
+        | Aperture::Rect { hole, .. }
+        | Aperture::Obround { hole, .. }
+        | Aperture::Polygon { hole, .. }) = self
+        else {
+            return false;
+        };
+        let Some(hole) = hole.filter(|h| h.has_area()) else {
+            return false;
+        };
+        // Half the hole, and how far it reaches from the centre.
+        let (hx, hy, reach) = match hole {
+            Hole::Round(d) => (d as f64 / 2.0, d as f64 / 2.0, d as f64 / 2.0),
+            Hole::Rect(w, h) => {
+                let (hx, hy) = (w as f64 / 2.0, h as f64 / 2.0);
+                (hx, hy, hx.hypot(hy))
+            }
+        };
+        let round = matches!(hole, Hole::Round(_));
+        match *self {
+            Aperture::Circle { diameter, .. } => reach > diameter as f64 / 2.0 + SLACK,
+            Aperture::Rect { w, h, .. } => {
+                hx > w as f64 / 2.0 + SLACK || hy > h as f64 / 2.0 + SLACK
+            }
+            Aperture::Obround { w, h, .. } => {
+                let r = w.min(h) as f64 / 2.0;
+                if round {
+                    return reach > r + SLACK;
+                }
+                // The corner of the hole against the half circle it is nearest to.
+                let dx = (hx - (w as f64 / 2.0 - r)).max(0.0);
+                let dy = (hy - (h as f64 / 2.0 - r)).max(0.0);
+                dx.hypot(dy) > r + SLACK
+            }
+            Aperture::Polygon {
+                diameter,
+                vertices,
+                rotation,
+                ..
+            } => {
+                let half = 180.0 / f64::from(vertices.clamp(3, 12));
+                let side = diameter as f64 / 2.0 * half.to_radians().cos() + SLACK;
+                let mut normals = (0..vertices.clamp(3, 12)).map(|k| {
+                    (rotation + half * f64::from(2 * k + 1))
+                        .to_radians()
+                        .sin_cos()
+                });
+                // The hole's reach towards each side.
+                normals.any(|(sin, cos)| {
+                    let towards = if round {
+                        reach
+                    } else {
+                        hx * cos.abs() + hy * sin.abs()
+                    };
+                    towards > side
+                })
+            }
+            Aperture::Macro(_) | Aperture::Block(_) => false,
+        }
+    }
+
+    /// The flashed geometry. A hole that reaches past the aperture only takes away what the
+    /// aperture has.
     pub fn pieces(&self) -> Vec<Exposed> {
+        let mut pieces = self.shape_with_hole();
+        if self.hole_reaches_out() {
+            let mut cuts = Vec::new();
+            for (piece, _) in &mut pieces {
+                if let Piece::Outline { holes, .. } = piece {
+                    cuts.extend(holes.drain(..).map(|outline| {
+                        let holes = Vec::new();
+                        (Piece::Outline { outline, holes }, false)
+                    }));
+                }
+            }
+            pieces.extend(cuts);
+            pieces =
+                resolve_exposure(pieces, &mut Budget::new(MAX_HELD_VERTICES)).unwrap_or_default();
+        }
+        pieces
+    }
+
+    /// The pieces, with the hole of a standard aperture as it is written.
+    fn shape_with_hole(&self) -> Vec<Exposed> {
         let hole_of = |h: Option<Hole>| h.and_then(Hole::contour).into_iter().collect::<Vec<_>>();
         match self {
             Aperture::Circle { diameter, hole } => match hole.and_then(Hole::contour) {
@@ -347,20 +453,26 @@ pub struct Macro {
 impl Macro {
     /// Evaluates the macro with `params` ($1, $2, …). `to_nm` converts file units. Problems
     /// (expressions nested too deeply, outlines with fewer points than declared) are appended
-    /// to `problems`.
+    /// to `problems`. `None` when it takes more than `budget` has left.
     pub fn instantiate(
         &self,
         params: &[f64],
         to_nm: f64,
         problems: &mut Vec<String>,
-    ) -> Vec<Exposed> {
+        budget: &mut MacroBudget,
+    ) -> Option<Vec<Exposed>> {
         let mut vars: HashMap<u32, f64> = params
             .iter()
             .enumerate()
             .map(|(i, &v)| (i as u32 + 1, v))
             .collect();
         let mut out: Vec<Exposed> = Vec::new();
+        // The pieces of `out` that are paid for.
+        let mut paid = 0;
         for st in &self.statements {
+            take(&mut budget.segments, pieces_cost(&out[paid..]))?;
+            paid = out.len();
+            take(&mut budget.bytes, st.len().saturating_add(STATEMENT_COST))?;
             let st = st.trim();
             if st.is_empty()
                 || st.starts_with('0')
@@ -403,6 +515,10 @@ impl Macro {
                 }
             };
             let piece = match code {
+                1 if a(2) < 0.0 => {
+                    problems.push("circle of negative diameter is left out".to_owned());
+                    None
+                }
                 1 => {
                     let center = p(a(3), a(4)).rotated(Point::ZERO, a(5));
                     Some((
@@ -456,17 +572,21 @@ impl Macro {
                     Some((outline(rot_pts(pts, a(6))), a(1) != 0.0))
                 }
                 4 => {
-                    // Code, exposure, n, n + 1 points and the rotation: never read more points
-                    // than the statement holds.
+                    // Code, exposure, n, n + 1 points and the rotation. Coordinates come in
+                    // pairs, so a statement cut short still tells its rotation, if it has one,
+                    // from its last coordinate.
                     let declared = a(2).max(0.0) as usize;
-                    let n = declared.min(args.len().saturating_sub(6) / 2);
-                    if n < declared {
+                    let given = args.len().saturating_sub(3);
+                    let (n, rot) = if given / 2 > declared {
+                        (declared, a(5 + 2 * declared))
+                    } else {
+                        let n = (given / 2).saturating_sub(1);
                         problems.push(format!(
                             "outline declares {declared} vertices but gives {n}"
                         ));
-                    }
+                        (n, if given % 2 == 1 { a(2 + given) } else { 0.0 })
+                    };
                     let pts: Vec<Point> = (0..=n).map(|i| p(a(3 + 2 * i), a(4 + 2 * i))).collect();
-                    let rot = a(5 + 2 * n);
                     (n >= 2).then(|| (outline(rot_pts(pts, rot)), a(1) != 0.0))
                 }
                 5 => {
@@ -481,14 +601,16 @@ impl Macro {
                     Some((outline(rot_pts(pts, rot)), a(1) != 0.0))
                 }
                 7 => {
-                    for piece in thermal(
-                        p(a(1), a(2)),
-                        a(3) * to_nm / 2.0,
-                        a(4) * to_nm / 2.0,
-                        a(5) * to_nm,
-                        a(6),
-                    ) {
-                        out.push((piece, true));
+                    let (ro, ri) = (a(3) * to_nm / 2.0, a(4) * to_nm / 2.0);
+                    if ri >= ro {
+                        problems.push(
+                            "thermal whose inner diameter is not smaller than the outer one is \
+                             left out"
+                                .to_owned(),
+                        );
+                    } else {
+                        let pads = thermal(p(a(1), a(2)), ro, ri, a(5) * to_nm, a(6));
+                        out.extend(pads.into_iter().map(|piece| (piece, true)));
                     }
                     None
                 }
@@ -541,7 +663,8 @@ impl Macro {
                 out.push(pc);
             }
         }
-        out
+        take(&mut budget.segments, pieces_cost(&out[paid..]))?;
+        Some(out)
     }
 }
 
@@ -560,31 +683,187 @@ pub fn merge_pieces(pieces: Vec<Exposed>, budget: &mut Budget) -> Option<Vec<Exp
     resolve(pieces, true, budget)
 }
 
-/// The vertices the boolean operations of one image or job may still work on. Every change
-/// from dark to clear inside an aperture is one more operation over what it touches, so a
-/// small file could otherwise ask for quadratic work. Once spent, it stays spent.
-#[derive(Debug)]
-pub struct Budget(usize);
+/// Curves are flattened to 1 um before they are combined.
+const FLATTEN_TOLERANCE: f64 = 1_000.0;
+/// Most vertices one boolean operation may hold: the library keeps over 100 bytes for each.
+pub const MAX_HELD_VERTICES: usize = 2_000_000;
+/// Most points where edges meet in one boolean operation. Its work and memory follow them, and
+/// a small aperture can have the square of its edges.
+const MAX_CROSSINGS_AT_ONCE: usize = 1_000_000;
+
+/// The work the boolean operations of one image or job may still take. Every change from dark
+/// to clear inside an aperture is one more operation over what it touches, and edges can cross
+/// all others, so a small file could otherwise ask for quadratic work. It is asked before the
+/// work is done. Once spent, it stays spent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    /// Vertices worked on.
+    pub vertices: usize,
+    /// Points where edges cross or touch.
+    pub crossings: usize,
+    /// Pairs of edges looked at to count the crossings.
+    pub pairs: usize,
+}
 
 impl Budget {
     /// About ten seconds of work in a release build; real apertures use a few thousand.
     pub const MAX_VERTICES: usize = 50_000_000;
+    /// A few seconds of work in a release build.
+    pub const MAX_CROSSINGS: usize = 4_000_000;
+    /// About a second of work in a release build.
+    pub const MAX_PAIRS: usize = 400_000_000;
 
-    /// A budget of `vertices`.
+    /// A budget of `vertices`, with the default crossings.
     pub fn new(vertices: usize) -> Self {
-        Self(vertices)
+        Self {
+            vertices,
+            crossings: Self::MAX_CROSSINGS,
+            pairs: Self::MAX_PAIRS,
+        }
     }
 
-    fn spend(&mut self, vertices: usize) -> Option<()> {
-        let left = self.0.checked_sub(vertices);
-        self.0 = left.unwrap_or(0);
-        left.map(|_| ())
+    /// Takes the work on `vertices`, or gives `None` when it is not left.
+    pub fn spend(&mut self, vertices: usize) -> Option<()> {
+        take(&mut self.vertices, vertices)
     }
+
+    /// Takes the work of combining `areas`: `None` when their edges meet in more points than
+    /// one operation, or this budget, allows. Finding that out is bounded too.
+    pub fn spend_crossings(&mut self, areas: &[&[Area]]) -> Option<()> {
+        let limit = self.crossings.min(MAX_CROSSINGS_AT_ONCE);
+        let edges = edges(areas.iter().copied().flatten().flatten());
+        let found = crossings(&edges, limit, &mut self.pairs)?;
+        if found <= limit {
+            return take(&mut self.crossings, found);
+        }
+        if limit == self.crossings {
+            self.crossings = 0;
+        }
+        None
+    }
+}
+
+/// An edge, its lower end (by the first coordinate, then the second) first.
+type Edge = [[f64; 2]; 2];
+
+/// The order of two points: by the first coordinate, then the second.
+fn order(a: &[f64; 2], b: &[f64; 2]) -> std::cmp::Ordering {
+    a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1]))
+}
+
+/// The distinct edges of closed rings in the order of their lower end. The coordinates are
+/// swapped when that spreads the edges better.
+fn edges<'a>(rings: impl Iterator<Item = &'a Vec<[f64; 2]>>) -> Vec<Edge> {
+    let mut edges: Vec<Edge> = Vec::new();
+    // Length of the edges along each axis, and the range they lie in.
+    let mut along = [0.0; 2];
+    let mut low = [f64::MAX; 2];
+    let mut high = [f64::MIN; 2];
+    for ring in rings {
+        let mut a = ring.last().copied().unwrap_or_default();
+        for &b in ring {
+            for k in 0..2 {
+                along[k] += (b[k] - a[k]).abs();
+                low[k] = low[k].min(b[k]);
+                high[k] = high[k].max(b[k]);
+            }
+            if order(&a, &b).is_ne() {
+                edges.push([a, b]);
+            }
+            a = b;
+        }
+    }
+    let load = |k: usize| along[k] / (high[k] - low[k]).max(1.0);
+    let swap = load(1) < load(0);
+    for e in &mut edges {
+        if swap {
+            e[0].swap(0, 1);
+            e[1].swap(0, 1);
+        }
+        if order(&e[1], &e[0]).is_lt() {
+            e.swap(0, 1);
+        }
+    }
+    edges.sort_unstable_by(|a, b| order(&a[0], &b[0]).then(order(&a[1], &b[1])));
+    edges.dedup();
+    edges
+}
+
+/// The pairs of `edges` (from [`edges`]) that cross, touch or lie on each other; two that only
+/// share an end do not count. Stops above `limit`. `None` when more than `pairs` pairs have to
+/// be looked at.
+fn crossings(edges: &[Edge], limit: usize, pairs: &mut usize) -> Option<usize> {
+    let mut found = 0;
+    // The edges that the sweep line may still meet.
+    let mut open: Vec<Edge> = Vec::new();
+    for &e in edges {
+        take(pairs, open.len())?;
+        let (bottom, top) = (e[0][1].min(e[1][1]), e[0][1].max(e[1][1]));
+        open.retain(|o| {
+            if o[1][0] < e[0][0] {
+                return false;
+            }
+            if o[0][1].max(o[1][1]) >= bottom && o[0][1].min(o[1][1]) <= top && meet(o, &e) {
+                found += 1;
+            }
+            true
+        });
+        if found > limit {
+            break;
+        }
+        open.push(e);
+    }
+    Some(found)
+}
+
+/// Whether two edges whose boxes overlap have a point in common, other than one shared end.
+fn meet(a: &Edge, b: &Edge) -> bool {
+    /// Nearer than this, in nanometres, a point is on a line.
+    const NEAR: f64 = 1.0;
+    // The distance of `p` from the line through `e`, positive on its left.
+    let side = |e: &Edge, p: [f64; 2]| {
+        let (dx, dy) = (e[1][0] - e[0][0], e[1][1] - e[0][1]);
+        (dx * (p[1] - e[0][1]) - dy * (p[0] - e[0][0])) / dx.hypot(dy)
+    };
+    for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        if order(&a[i], &b[j]).is_eq() {
+            // They run on together only when both leave the shared end the same way.
+            let (o, p, q) = (a[i], a[1 - i], b[1 - j]);
+            let along = (p[0] - o[0]) * (q[0] - o[0]) + (p[1] - o[1]) * (q[1] - o[1]);
+            return along > 0.0 && (side(a, q).abs() < NEAR || side(b, p).abs() < NEAR);
+        }
+    }
+    let apart = |s: f64, t: f64| s > NEAR && t > NEAR || s < -NEAR && t < -NEAR;
+    !apart(side(a, b[0]), side(a, b[1])) && !apart(side(b, a[0]), side(b, a[1]))
+}
+
+/// The points [`Contour::flatten`] gives at most, without flattening.
+pub fn flat_len(c: &Contour, tolerance: f64) -> usize {
+    let mut at = c.start;
+    let mut n = 1_usize;
+    for segment in &c.segments {
+        n = n.saturating_add(match *segment {
+            PathSegment::Line { .. } => 1,
+            PathSegment::Arc { center, sweep, .. } => {
+                arc_steps(at.distance(center), sweep.clamp(-360.0, 360.0), tolerance).max(1)
+            }
+        });
+        at = segment.end();
+    }
+    n
+}
+
+/// [`flat_len`] of an outline and its holes.
+pub fn flat_len_all(outline: &Contour, holes: &[Contour], tolerance: f64) -> usize {
+    std::iter::once(outline)
+        .chain(holes)
+        .map(|c| flat_len(c, tolerance))
+        .fold(0, usize::saturating_add)
 }
 
 /// A flattened area: the outline counter-clockwise, then the holes clockwise, so that under
 /// the non-zero rule it covers exactly its own area.
-type Area = Vec<Vec<[f64; 2]>>;
+pub type Area = Vec<Vec<[f64; 2]>>;
 
 /// How many bounding box comparisons cost as much as one vertex of a boolean operation.
 const BOXES_PER_VERTEX: usize = 128;
@@ -608,28 +887,9 @@ fn resolve(pieces: Vec<Exposed>, merge: bool, budget: &mut Budget) -> Option<Vec
     if (!merge || pieces.len() <= 1) && pieces.iter().all(|(_, dark)| *dark) {
         return Some(pieces);
     }
-    // Arcs are flattened to 1 um.
-    let ring = |c: &Contour, outer: bool| {
-        let mut points = c.flatten(1_000.0);
-        if (signed_area(&points) > 0.0) != outer {
-            points.reverse();
-        }
-        points
-            .into_iter()
-            .map(|p| [p.x as f64, p.y as f64])
-            .collect::<Vec<_>>()
-    };
-    let area = |piece: &Piece| -> Area {
-        match piece {
-            Piece::Circle { center, radius } => {
-                vec![ring(&Contour::circle(*center, *radius), true)]
-            }
-            Piece::Outline { outline, holes } => std::iter::once(ring(outline, true))
-                .chain(holes.iter().map(|h| ring(h, false)))
-                .collect(),
-        }
-    };
     let vertices = |areas: &[Area]| areas.iter().flatten().map(Vec::len).sum::<usize>();
+    // Flattened vertices held, counted before a piece is flattened.
+    let mut held = 0_usize;
     // The dark areas so far, which may overlap, and the box of each.
     let mut dark_areas: Vec<Area> = Vec::new();
     let mut boxes: Vec<[f64; 4]> = Vec::new();
@@ -638,18 +898,26 @@ fn resolve(pieces: Vec<Exposed>, merge: bool, budget: &mut Budget) -> Option<Vec
         if !dark && dark_areas.is_empty() {
             continue;
         }
-        let areas = run
-            .iter()
-            .map(|(piece, _)| area(piece))
-            .filter(|s| s.first().is_some_and(|r| r.len() >= 3));
-        if dark {
-            for a in areas {
-                boxes.push(area_box(&a));
-                dark_areas.push(a);
+        let mut cuts: Vec<Area> = Vec::new();
+        for (piece, _) in run {
+            let len = piece.flat_len();
+            budget.spend(len)?;
+            held = held.saturating_add(len);
+            if held > MAX_HELD_VERTICES {
+                return None;
             }
+            for a in areas(piece, budget)? {
+                if dark {
+                    boxes.push(area_box(&a));
+                    dark_areas.push(a);
+                } else {
+                    cuts.push(a);
+                }
+            }
+        }
+        if dark {
             continue;
         }
-        let cuts: Vec<Area> = areas.collect();
         let mut hole = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
         for b in cuts.iter().map(area_box) {
             hole = [
@@ -675,27 +943,145 @@ fn resolve(pieces: Vec<Exposed>, merge: bool, budget: &mut Budget) -> Option<Vec
             continue;
         }
         budget.spend(vertices(&touched).saturating_add(vertices(&cuts)))?;
+        budget.spend_crossings(&[&touched, &cuts])?;
         for a in touched.overlay(&cuts, OverlayRule::Difference, FillRule::NonZero) {
             boxes.push(area_box(&a));
             dark_areas.push(a);
         }
+        held = vertices(&dark_areas);
     }
     budget.spend(vertices(&dark_areas))?;
+    budget.spend_crossings(&[&dark_areas])?;
+    let merged = dark_areas.simplify_shape(FillRule::NonZero);
+    Some(merged.iter().filter_map(area_piece).collect())
+}
+
+/// An area as a dark piece.
+fn area_piece(area: &Area) -> Option<Exposed> {
     let contour = |r: &Vec<[f64; 2]>| {
         Contour::from_points(&r.iter().map(|&[x, y]| point(x, y)).collect::<Vec<_>>())
     };
-    let merged = dark_areas.simplify_shape(FillRule::NonZero);
-    let resolved = merged.iter().filter_map(|area| {
-        let (outer, holes) = area.split_first()?;
-        Some((
-            Piece::Outline {
-                outline: contour(outer),
-                holes: holes.iter().map(contour).collect(),
-            },
-            true,
-        ))
-    });
-    Some(resolved.collect())
+    let (outer, holes) = area.split_first()?;
+    Some((
+        Piece::Outline {
+            outline: contour(outer),
+            holes: holes.iter().map(contour).collect(),
+        },
+        true,
+    ))
+}
+
+/// A flattened contour, counter-clockwise or not.
+fn ring(c: &Contour, counter_clockwise: bool) -> Vec<[f64; 2]> {
+    let mut points = c.flatten(FLATTEN_TOLERANCE);
+    if (signed_area(&points) > 0.0) != counter_clockwise {
+        points.reverse();
+    }
+    points
+        .into_iter()
+        .map(|p| [p.x as f64, p.y as f64])
+        .collect()
+}
+
+impl Piece {
+    /// The points the piece has once flattened, at most.
+    fn flat_len(&self) -> usize {
+        match self {
+            Piece::Circle { center, radius } => {
+                flat_len(&Contour::circle(*center, *radius), FLATTEN_TOLERANCE)
+            }
+            Piece::Outline { outline, holes } => flat_len_all(outline, holes, FLATTEN_TOLERANCE),
+        }
+    }
+}
+
+/// The areas of a piece, one unless its outline crosses itself: the lobes of such an outline
+/// may wind either way, and one that winds backwards would take away what overlaps it.
+fn areas(piece: &Piece, budget: &mut Budget) -> Option<Vec<Area>> {
+    use i_overlay::core::fill_rule::FillRule;
+    use i_overlay::float::simplify::SimplifyShape;
+
+    let area = match piece {
+        Piece::Circle { center, radius } => {
+            vec![ring(&Contour::circle(*center, *radius), true)]
+        }
+        Piece::Outline { outline, holes } => std::iter::once(ring(outline, true))
+            .chain(holes.iter().map(|h| ring(h, false)))
+            .collect(),
+    };
+    if area.first().is_none_or(|r| r.len() < 3) {
+        return Some(Vec::new());
+    }
+    if area.len() > 1 || matches!(piece, Piece::Circle { .. }) || turns_once(&area[0]) {
+        return Some(vec![area]);
+    }
+    let before = budget.crossings;
+    let area = vec![area];
+    budget.spend_crossings(&[&area])?;
+    let meets_itself = budget.crossings != before;
+    let turns = turning(&area[0][0]).abs() / std::f64::consts::TAU;
+    if !meets_itself && (turns - 1.0).abs() < 0.5 {
+        return Some(area);
+    }
+    budget.spend(area[0][0].len())?;
+    Some(area.simplify_shape(FillRule::NonZero))
+}
+
+/// The angle a closed ring turns through, in radians: a full turn for one that does not cross
+/// itself.
+fn turning(ring: &[[f64; 2]]) -> f64 {
+    corners(ring).map(|(cross, dot)| cross.atan2(dot)).sum()
+}
+
+/// Whether a closed ring is convex: it turns one way only, once around.
+fn turns_once(ring: &[[f64; 2]]) -> bool {
+    (corners(ring).all(|(cross, _)| cross >= 0.0) || corners(ring).all(|(cross, _)| cross <= 0.0))
+        && turning(ring).abs() < std::f64::consts::TAU + 0.1
+}
+
+/// The cross and dot product of the edges at each corner of a closed ring.
+fn corners(ring: &[[f64; 2]]) -> impl Iterator<Item = (f64, f64)> {
+    let n = ring.len();
+    (0..n).map(move |k| {
+        let (a, b, c) = (ring[k], ring[(k + 1) % n], ring[(k + 2) % n]);
+        let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        (u[0] * v[1] - u[1] * v[0], u[0] * v[0] + u[1] * v[1])
+    })
+}
+
+/// The dark `pieces` with every outline that crosses itself replaced by the areas it encloses,
+/// so that copies of it only ever add to each other. `None` past the budget.
+pub fn untangle(pieces: Vec<Exposed>, budget: &mut Budget) -> Option<Vec<Exposed>> {
+    let mut out = Vec::with_capacity(pieces.len());
+    for (piece, dark) in pieces {
+        let Piece::Outline { outline, holes } = &piece else {
+            out.push((piece, dark));
+            continue;
+        };
+        if !holes.is_empty() {
+            out.push((piece, dark));
+            continue;
+        }
+        let len = piece.flat_len();
+        budget.spend(len)?;
+        if len > MAX_HELD_VERTICES {
+            return None;
+        }
+        let whole = ring(outline, true);
+        if whole.len() < 3 || turns_once(&whole) {
+            out.push((piece, dark));
+            continue;
+        }
+        let areas = areas(&piece, budget)?;
+        if let [area] = areas.as_slice()
+            && area.as_slice() == [whole]
+        {
+            out.push((piece, dark));
+        } else {
+            out.extend(areas.iter().filter_map(area_piece));
+        }
+    }
+    Some(out)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -887,6 +1273,15 @@ mod tests {
         assert!((eval("1.5", &vars).unwrap() - 1.5).abs() < 1e-12);
     }
 
+    fn evaluated(m: &Macro, params: &[f64]) -> Vec<Exposed> {
+        let mut budget = MacroBudget {
+            segments: 100_000,
+            bytes: 100_000,
+        };
+        m.instantiate(params, 1e6, &mut Vec::new(), &mut budget)
+            .unwrap()
+    }
+
     #[test]
     fn macro_circle_and_outline() {
         let m = Macro {
@@ -896,7 +1291,7 @@ mod tests {
                 "21,0,$2,$2,0,0,45".into(),
             ],
         };
-        let pieces = m.instantiate(&[1.0, 0.5], 1e6, &mut Vec::new());
+        let pieces = evaluated(&m, &[1.0, 0.5]);
         assert_eq!(pieces.len(), 2);
         assert!(matches!(
             pieces[0],
@@ -949,11 +1344,7 @@ mod tests {
             .map(str::to_owned)
             .into(),
         };
-        let pieces = merge_pieces(
-            m.instantiate(&[], 1e6, &mut Vec::new()),
-            &mut Budget::new(1_000),
-        )
-        .unwrap();
+        let pieces = merge_pieces(evaluated(&m, &[]), &mut Budget::new(1_000)).unwrap();
         assert_eq!(pieces.len(), 2);
         let mut counts = pieces
             .iter()
@@ -986,7 +1377,7 @@ mod tests {
             let mut budget = Budget::new(Budget::MAX_VERTICES);
             let out = merge_pieces(alternating(n, 300_000), &mut budget).unwrap();
             assert_eq!(out.len(), n as usize);
-            Budget::MAX_VERTICES - budget.0
+            Budget::MAX_VERTICES - budget.vertices
         };
         // Four times the pieces: linear work is four times as much, quadratic sixteen.
         let (small, large) = (spent(500), spent(2_000));
@@ -1004,9 +1395,64 @@ mod tests {
         }
         let mut budget = Budget::new(20_000);
         assert_eq!(merge_pieces(pieces.clone(), &mut budget), None);
-        assert_eq!(budget.0, 0);
+        assert_eq!(budget.vertices, 0);
         let mut budget = Budget::new(Budget::MAX_VERTICES);
         assert!(resolve_exposure(pieces, &mut budget).is_some_and(|p| !p.is_empty()));
+    }
+
+    /// GB8-1
+    #[test]
+    fn crossings_count_where_edges_meet_but_not_shared_ends() {
+        let count = |rings: &[&[[f64; 2]]]| {
+            let rings: Vec<Vec<[f64; 2]>> = rings.iter().map(|r| r.to_vec()).collect();
+            crossings(&edges(rings.iter()), 1_000, &mut 10_000).unwrap()
+        };
+        let square: &[[f64; 2]] = &[[0., 0.], [100., 0.], [100., 100.], [0., 100.]];
+        assert_eq!(count(&[square]), 0);
+        // The same edges again are one edge each.
+        assert_eq!(count(&[square, square]), 0);
+        // Two corners inside each other: two crossings.
+        let moved = square
+            .iter()
+            .map(|p| [p[0] + 50., p[1] + 50.])
+            .collect::<Vec<_>>();
+        assert_eq!(count(&[square, &moved]), 2);
+        // Side by side along part of an edge: the edges lie on each other, and the ends of one
+        // touch the other.
+        let beside: &[[f64; 2]] = &[[100., 20.], [200., 20.], [200., 80.], [100., 80.]];
+        assert_eq!(count(&[square, beside]), 3);
+        // A bow tie crosses itself once.
+        assert_eq!(
+            count(&[&[[0., 0.], [100., 100.], [100., 0.], [0., 100.]]]),
+            1
+        );
+        // Both the count and the search for it stop.
+        let bars: Vec<Vec<[f64; 2]>> = (0..50)
+            .flat_map(|k| {
+                let p = f64::from(k) * 10.;
+                [
+                    vec![[p, -5.], [p + 3., -5.], [p + 3., 600.], [p, 600.]],
+                    vec![[-5., p], [600., p], [600., p + 3.], [-5., p + 3.]],
+                ]
+            })
+            .collect();
+        let edges = edges(bars.iter());
+        assert_eq!(crossings(&edges, 100_000, &mut 1_000_000), Some(10_000));
+        assert!(crossings(&edges, 100, &mut 1_000_000).is_some_and(|n| n > 100 && n < 400));
+        assert_eq!(crossings(&edges, 100_000, &mut 500), None);
+    }
+
+    /// GB8-2
+    #[test]
+    fn resolving_stops_at_the_first_piece_past_the_budget() {
+        let mut budget = Budget::new(1_000);
+        let pieces = alternating(2_000, 300_000);
+        assert_eq!(merge_pieces(pieces, &mut budget), None);
+        assert_eq!(budget.vertices, 0);
+        // Two pieces that both fit work.
+        let mut budget = Budget::new(1_000);
+        assert!(merge_pieces(alternating(1, 0), &mut budget).is_some());
+        assert!(budget.vertices > 0);
     }
 
     /// G7-13: exact where a product of `f64` rounds, 100 m from the origin.
@@ -1037,7 +1483,7 @@ mod tests {
         let m = Macro {
             statements: vec!["7,2,0,1,0.6,0.1,90".into()],
         };
-        let pieces = m.instantiate(&[], 1e6, &mut Vec::new());
+        let pieces = evaluated(&m, &[]);
         assert_eq!(pieces.len(), 4);
         assert_centred(&pieces, Point::from_mm(0.0, 2.0));
     }
@@ -1047,7 +1493,7 @@ mod tests {
         let m = Macro {
             statements: vec!["6,2,0,1,0.1,0.1,1,0.05,1.2,90".into()],
         };
-        let pieces = m.instantiate(&[], 1e6, &mut Vec::new());
+        let pieces = evaluated(&m, &[]);
         assert_eq!(pieces.len(), 3);
         for piece in &pieces {
             assert_centred(std::slice::from_ref(piece), Point::from_mm(0.0, 2.0));
@@ -1059,6 +1505,6 @@ mod tests {
         let m = Macro {
             statements: vec!["7,0,0,1.0,0.6,0.2,0".into()],
         };
-        assert_eq!(m.instantiate(&[], 1e6, &mut Vec::new()).len(), 4);
+        assert_eq!(evaluated(&m, &[]).len(), 4);
     }
 }

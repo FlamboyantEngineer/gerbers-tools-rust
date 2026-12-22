@@ -47,7 +47,7 @@ pub(crate) mod symbols;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use ecad_model::{Design, SourceFormat};
@@ -119,23 +119,130 @@ pub fn is_job_archive(name: &str, bytes: &[u8]) -> bool {
 struct Limits {
     /// Bytes its compressed files may unpack to, together.
     unpacked: usize,
-    /// Work of combining the positive and negative features of user symbols.
+    /// Work of combining the positive and negative features of user symbols, and as much
+    /// again for cutting pads.
     exposure_vertices: usize,
+    /// See [`MAX_RECORDS`].
+    records: usize,
+    /// See [`MAX_WORK`].
+    work: usize,
 }
+
+/// Most records read from the text files of one job, together: lines, attributes of features
+/// and layer names of `eda/data`. A record can be two bytes of text that compress to nothing,
+/// so the byte limit alone does not bound the memory: measured with files of one kind of record
+/// at this limit, a job takes up to 4 GB. Real boards have well below a million.
+const MAX_RECORDS: usize = 10_000_000;
+/// What a feature (but a surface, which has more lines) counts for [`MAX_RECORDS`]: with what
+/// it adds to the board it takes up to 700 bytes, a line of a contour below 200.
+pub(crate) const FEATURE_RECORDS: usize = 2;
+/// What a component counts: it takes some 900 bytes.
+pub(crate) const COMPONENT_RECORDS: usize = 3;
+/// Bytes of a name or text that count as one more record each time it is copied. Real names
+/// are shorter and count nothing.
+const TEXT_PER_RECORD: usize = 200;
+/// Most comparisons, together, that find the island of a hole, the lands and holes of a pin or
+/// via and the negative features over a land. They search by place, so only odd files that
+/// put everything in one place come near this.
+const MAX_WORK: usize = 500_000_000;
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             unpacked: archive::MAX_UNPACKED,
             exposure_vertices: Budget::MAX_VERTICES,
+            records: MAX_RECORDS,
+            work: MAX_WORK,
         }
+    }
+}
+
+/// What one job may still cost. Once a part is spent, it stays spent.
+#[derive(Debug)]
+pub(crate) struct Quota {
+    records: Cell<usize>,
+    work: Cell<usize>,
+    /// Whether more records, or more work, were asked for than there were.
+    over: Cell<(bool, bool)>,
+}
+
+impl Quota {
+    fn new(records: usize, work: usize) -> Self {
+        Self {
+            records: Cell::new(records),
+            work: Cell::new(work),
+            over: Cell::default(),
+        }
+    }
+
+    /// Takes `n` records; false when they are not left.
+    pub(crate) fn records(&self, n: usize) -> bool {
+        let left = self.records.get().checked_sub(n);
+        self.records.set(left.unwrap_or(0));
+        if left.is_none() {
+            self.over.set((true, self.over.get().1));
+        }
+        left.is_some()
+    }
+
+    /// A copy of a text that many records can name, counted as a record for each
+    /// [`TEXT_PER_RECORD`] bytes; `None` when they are not left.
+    pub(crate) fn copy(&self, text: &str) -> Option<String> {
+        self.records(text.len() / TEXT_PER_RECORD)
+            .then(|| text.to_owned())
+    }
+
+    /// Takes `n` units of work; false when they are not left.
+    pub(crate) fn work(&self, n: usize) -> bool {
+        let left = self.work.get().checked_sub(n);
+        self.work.set(left.unwrap_or(0));
+        if left.is_none() {
+            self.over.set((self.over.get().0, true));
+        }
+        left.is_some()
+    }
+
+    /// Whether the work is spent.
+    pub(crate) fn tired(&self) -> bool {
+        self.over.get().1
+    }
+
+    /// Reports what ran out.
+    fn report(&self, limits: &Limits, warnings: &mut Warnings) {
+        let (records, work) = self.over.get();
+        if records {
+            warnings.error(
+                "odb.job.too-large",
+                format!(
+                    "the files of the job hold more than {} records; the rest is not read",
+                    limits.records
+                ),
+            );
+        }
+        if work {
+            warnings.warn(
+                "odb.job.too-much-work",
+                "matching holes, lands and clearances by place takes too much work; the rest \
+                 stay unmatched",
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for Quota {
+    fn default() -> Self {
+        Self::new(MAX_RECORDS, MAX_WORK)
     }
 }
 
 /// The files of one job, keyed by their path under the job root.
 pub(crate) struct Job<'a> {
     limits: Limits,
-    files: HashMap<String, (&'a [u8], bool)>,
+    /// Sorted, so that the files of a folder are found without a search.
+    files: BTreeMap<String, (&'a [u8], bool)>,
+    /// What reading may still cost.
+    pub(crate) quota: Quota,
     /// Bytes the compressed files may still unpack to.
     unpack_left: Cell<usize>,
     /// The texts of [`Job::shared_text`].
@@ -166,7 +273,7 @@ impl<'a> Job<'a> {
             })
             .min_by_key(String::len)
             .ok_or(Error::NotAJob)?;
-        let mut map: HashMap<String, (&'a [u8], bool)> = HashMap::new();
+        let mut map: BTreeMap<String, (&'a [u8], bool)> = BTreeMap::new();
         for (p, packed, data) in normalized {
             let Some(rel) = p.strip_prefix(&root) else {
                 continue;
@@ -182,6 +289,7 @@ impl<'a> Job<'a> {
         Ok(Self {
             limits,
             files: map,
+            quota: Quota::new(limits.records, limits.work),
             unpack_left: Cell::new(limits.unpacked),
             shared: RefCell::default(),
             warnings: RefCell::default(),
@@ -257,7 +365,10 @@ impl<'a> Job<'a> {
     /// Whether any file lies under folder `rel`.
     pub(crate) fn has_dir(&self, rel: &str) -> bool {
         let prefix = format!("{}/", rel.trim_end_matches('/'));
-        self.files.keys().any(|k| k.starts_with(&prefix))
+        self.files
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
     }
 }
 
@@ -269,7 +380,7 @@ impl<'a> Job<'a> {
 pub fn steps(files: &[OdbFile<'_>]) -> Result<Vec<String>, Error> {
     let job = Job::new(files, Limits::default())?;
     let matrix = job.text(MATRIX).unwrap_or_default();
-    Ok(build::matrix_steps(&matrix))
+    Ok(build::matrix_steps(&matrix, &job.quota))
 }
 
 /// Reads an unpacked ODB++ tree. `name` is the name the design gets.
@@ -290,7 +401,9 @@ fn read_limited(
     let job = Job::new(files, limits)?;
     let mut design = Design::new(SourceFormat::OdbPlusPlus, name);
     build::read(&job, options, &mut design)?;
-    crate::report(&mut design, "job", &job.warnings.take().into_vec());
+    let mut warnings = job.warnings.take();
+    job.quota.report(&job.limits, &mut warnings);
+    crate::report(&mut design, "job", &warnings.into_vec());
     Ok(design)
 }
 
@@ -395,6 +508,135 @@ mod tests {
         assert!(d.diagnostics.iter().any(error), "{:?}", d.diagnostics);
         let graphics = d.board.unwrap().graphics;
         assert!(graphics.is_empty(), "{graphics:?}");
+    }
+
+    /// GO8-11: tiny records take far more memory than text, so their number is bounded over
+    /// all files of the job.
+    #[test]
+    fn records_of_all_files_share_one_limit() {
+        let top = "S\nSE\n".repeat(1_000);
+        let info = "#c\n\n".repeat(5_000) + "UNITS=MM\n";
+        let more = [("job/misc/info", info.as_bytes())];
+        let read = |records: usize| {
+            let limits = Limits {
+                records,
+                ..Limits::default()
+            };
+            read_job(top.as_bytes(), &more, limits)
+        };
+        // 1 of `misc/info`, 11 of the matrix, 2 000 of the layer.
+        let d = read(2_012);
+        assert_eq!(count(&d, "odb.job.too-large"), 0, "{:?}", d.diagnostics);
+        let d = read(2_011);
+        assert_eq!(count(&d, "odb.job.too-large"), 1, "{:?}", d.diagnostics);
+        let quota = Quota::new(100, 0);
+        let mut w = Warnings::default();
+        let f = parse::features(&top, parse::Units::Mm, &quota, &mut w);
+        assert!(f.items.len() <= 51, "{}", f.items.len());
+        // A pad counts for two and a component for three.
+        let quota = Quota::new(100, 0);
+        let pads = "P 0 0 0 P 0 0\n".repeat(100);
+        let f = parse::features(&pads, parse::Units::Mm, &quota, &mut w);
+        assert_eq!(f.items.len(), 50);
+        let quota = Quota::new(99, 0);
+        let parts = "CMP 0 0 0 0 N A B\n".repeat(100);
+        let (parts, _) = parse::components(&parts, parse::Units::Mm, &quota);
+        assert_eq!(parts.len(), 33);
+        // One line can hold many attributes and one `LYR` record many layers.
+        let quota = Quota::new(100, 0);
+        let line = format!("P 0 0 0 P 0 0;{}", "1,".repeat(10_000));
+        let f = parse::features(&line, parse::Units::Mm, &quota, &mut w);
+        assert!(f.items[0].attrs.list.len() < 100);
+        let quota = Quota::new(100, 0);
+        let line = format!("LYR {}", "a ".repeat(10_000));
+        let eda = parse::eda(&line, parse::Units::Mm, &quota, &mut w);
+        assert!(eda.layers.len() < 100);
+    }
+
+    /// What many components share is copied for each: a long name and a large outline do not
+    /// multiply without a bound.
+    #[test]
+    fn what_components_copy_is_bounded() {
+        const N: usize = 3_000;
+        let matrix = "STEP {\nCOL=1\nNAME=PCB\n}\nLAYER {\nROW=1\nTYPE=COMPONENT\n\
+            NAME=COMP_+_TOP\n}\nLAYER {\nROW=2\nTYPE=SIGNAL\nNAME=TOP\n}\n";
+        let read = |name: &str, outline: usize, attribute: &str| {
+            let eda = format!("UNITS=MM\nPKG {name}\n{}", "RC 0 0 1 1\n".repeat(outline));
+            let parts = format!("UNITS=MM\n@0 {attribute}\n&0 {attribute}\n")
+                + &"CMP 0 5 5 0 N J1 X ;0=0\n".repeat(N);
+            let files = [
+                ("matrix/matrix", matrix),
+                ("steps/pcb/layers/top/features", "UNITS=MM\n"),
+                ("steps/pcb/layers/comp_+_top/components", &parts),
+                ("steps/pcb/eda/data", &eda),
+            ];
+            let files = files.map(|(path, text)| OdbFile {
+                path,
+                data: text.as_bytes(),
+            });
+            let limits = Limits {
+                records: 100_000,
+                ..Limits::default()
+            };
+            read_limited("job", &files, &Options::default(), limits).unwrap()
+        };
+        let d = read("SO8", 3, ".a");
+        for code in ["odb.job.too-large", "odb.symbols.too-large"] {
+            assert_eq!(count(&d, code), 0, "{:?}", d.diagnostics);
+        }
+        let board = d.board.unwrap();
+        assert_eq!((board.components.len(), board.graphics.len()), (N, 3 * N));
+        let long = "x".repeat(100_000);
+        for d in [read(&long, 0, ".a"), read("SO8", 0, &long)] {
+            assert_eq!(count(&d, "odb.job.too-large"), 1, "{:?}", d.diagnostics);
+            let parts = d.board.unwrap().components;
+            let copies = parts.iter().filter(|c| c.footprint == long).count();
+            assert!(copies < 250, "{copies}");
+        }
+        // 3 000 times 2 000 rectangles of five would be 30 million.
+        let d = read("SO8", 2_000, ".a");
+        assert_eq!(count(&d, "odb.symbols.too-large"), 1, "{:?}", d.diagnostics);
+        let board = d.board.unwrap();
+        assert_eq!(board.components.len(), N);
+        assert!(
+            board.graphics.len() <= 1_000_000,
+            "{}",
+            board.graphics.len()
+        );
+    }
+
+    /// GO8-10: holes and lands that all lie in one place end at the work limit, and none of
+    /// the vias is lost.
+    #[test]
+    fn crowded_vias_stop_at_the_work_limit() {
+        const N: usize = 1_000;
+        let matrix = "STEP {\nCOL=1\nNAME=PCB\n}\nLAYER {\nROW=1\nTYPE=SIGNAL\nNAME=TOP\n}\n\
+            LAYER {\nROW=2\nTYPE=DRILL\nNAME=DRL\n}\n";
+        let pads = "UNITS=MM\n$0 r1000\n".to_owned() + &"P 5 5 0 P 0 0\n".repeat(N);
+        let mut eda = "LYR top drl\nNET A\nSNT VIA\n".to_owned();
+        for i in 0..N {
+            write!(eda, "FID C 0 {i}\nFID H 1 {i}\n").unwrap();
+        }
+        let files = [
+            ("matrix/matrix", matrix),
+            ("steps/pcb/layers/top/features", &pads),
+            ("steps/pcb/layers/drl/features", &pads),
+            ("steps/pcb/eda/data", &eda),
+        ]
+        .map(|(path, data)| OdbFile {
+            path,
+            data: data.as_bytes(),
+        });
+        for (work, limited) in [(10 * N * N, 0), (N * N, 1)] {
+            let limits = Limits {
+                work,
+                ..Limits::default()
+            };
+            let d = read_limited("job", &files, &Options::default(), limits).unwrap();
+            let n = count(&d, "odb.job.too-much-work");
+            assert_eq!(n, limited, "{:?}", d.diagnostics);
+            assert_eq!(d.board.unwrap().vias.len(), N);
+        }
     }
 
     #[test]

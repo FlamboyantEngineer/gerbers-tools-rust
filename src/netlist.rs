@@ -18,6 +18,7 @@
 //!
 //! Negative planes are left as they are: their items are removed copper.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use ecad_model::board::{Board, Graphic, NetInterner};
@@ -35,6 +36,13 @@ const MIN_PITCH: f64 = 10_000.0;
 const COARSE_PITCH: f64 = 40_000.0;
 /// How far a test point may lie from a flash centre or hole and still match it.
 const MATCH_TOLERANCE: Coord = 50_000;
+
+/// How far from a test point copper is looked for, whatever the size its record gives. A larger
+/// land has copper at its centre, and a hole's radius is smaller.
+const MAX_SEARCH: Coord = 5_000_000;
+/// Most pixels looked at around test points and holes on one layer (about 0.2 s). Past it only
+/// the pixels next to a point are looked at.
+const MAX_SEARCH_PIXELS: usize = 200_000_000;
 
 /// Assigns the nets of `netlists` to the copper graphics of `board` and adds the netlist's
 /// diagnostics. Return the IPC names that were unambiguously reconciled to X2 nets.
@@ -158,6 +166,7 @@ pub(crate) fn assign<'a>(
             ),
         ));
     }
+    let mut search_limited = false;
     for &layer in &positive {
         let Some(grid) = Grid::paint(board, layer, pitch, &mut islands) else {
             continue;
@@ -180,7 +189,17 @@ pub(crate) fn assign<'a>(
                 }
             }
         }
+        search_limited |= grid.search_left.get() == 0;
         grid.record_coverage(board, layer, &mut islands, &mut coverage);
+    }
+    if search_limited {
+        diagnostics.push(Diagnostic::info(
+            "gerber.netlist.limit",
+            format!(
+                "{file}: too many points are away from copper to search around each; some are \
+                 only matched to copper they touch"
+            ),
+        ));
     }
 
     // 4. Seeds per island.
@@ -727,6 +746,8 @@ struct Grid {
     height: usize,
     owner: Vec<u32>,
     base: usize,
+    /// Pixels that searches may still look at (see [`MAX_SEARCH_PIXELS`]).
+    search_left: Cell<usize>,
 }
 
 impl Grid {
@@ -748,6 +769,7 @@ impl Grid {
             height,
             owner: vec![0; width * height],
             base: islands.parent.len(),
+            search_left: Cell::new(MAX_SEARCH_PIXELS),
         };
         for g in board.graphics.iter().filter(|g| g.layer == layer) {
             grid.visit(g, |run| run.fill(u32::from(!g.clear)));
@@ -840,11 +862,11 @@ impl Grid {
         )
     }
 
-    /// The island at `at`, or the nearest one within `radius` (at least one pixel).
+    /// The island at `at`, or the nearest one within `radius` (at least one pixel, at most
+    /// [`MAX_SEARCH`]).
     fn owner_near(&self, at: Point, radius: Coord) -> Option<usize> {
         let (fx, fy) = self.to_px(at);
         let (cx, cy) = (fx.floor() as i64, fy.floor() as i64);
-        let r = (radius as f64 / self.pitch).ceil().max(1.0) as i64;
         let (width, height) = (self.width as i64, self.height as i64);
         if (0..width).contains(&cx) && (0..height).contains(&cy) {
             let o = self.owner[cy as usize * self.width + cx as usize];
@@ -852,20 +874,42 @@ impl Grid {
                 return Some(self.index(o));
             }
         }
-        let mut best: Option<(i64, u32)> = None;
-        // Clip the search to the raster, even for oversized test lands.
-        for dy in (-r).max(-cy)..=r.min(height - 1 - cy) {
-            for dx in (-r).max(-cx)..=r.min(width - 1 - cx) {
-                let d2 = dx * dx + dy * dy;
-                if d2 > r * r || best.is_some_and(|(b, _)| b <= d2) {
-                    continue;
+        let r = (radius.min(MAX_SEARCH) as f64 / self.pitch).ceil().max(1.0) as i64;
+        // The best pixel as (squared distance, dy, dx), so that ties do not depend on the order
+        // of the search.
+        let mut best: Option<((i64, i64, i64), u32)> = None;
+        // Square rings around the centre, clipped to the raster. No pixel of ring `k` is closer
+        // than `k`.
+        for k in 1..=r {
+            if best.is_some_and(|((d2, _, _), _)| k * k > d2) {
+                break;
+            }
+            if k > 1 && self.search_left.get() == 0 {
+                break;
+            }
+            let mut seen = 0;
+            for dy in (-k).max(-cy)..=k.min(height - 1 - cy) {
+                // The first and the last row of the ring are whole, the others have two ends.
+                let step = if dy.abs() == k { 1 } else { 2 * k };
+                let mut dx = -k;
+                if step == 1 {
+                    dx = dx.max(-cx);
                 }
-                let (x, y) = (cx + dx, cy + dy);
-                let o = self.owner[y as usize * self.width + x as usize];
-                if o != 0 {
-                    best = Some((d2, o));
+                while dx <= k.min(width - 1 - cx) {
+                    let x = cx + dx;
+                    if x >= 0 {
+                        seen += 1;
+                        let o = self.owner[(cy + dy) as usize * self.width + x as usize];
+                        let key = (dx * dx + dy * dy, dy, dx);
+                        if o != 0 && key.0 <= r * r && best.is_none_or(|(b, _)| key < b) {
+                            best = Some((key, o));
+                        }
+                    }
+                    dx += step;
                 }
             }
+            self.search_left
+                .set(self.search_left.get().saturating_sub(seen));
         }
         best.map(|(_, o)| self.index(o))
     }
@@ -1057,9 +1101,72 @@ mod tests {
             height: 2,
             owner: vec![0, 0, 0, 1],
             base: 4,
+            search_left: Cell::new(MAX_SEARCH_PIXELS),
         };
         let limit = crate::warning::COORD_LIMIT;
         assert_eq!(grid.owner_near(Point::ZERO, limit), Some(4));
         assert_eq!(grid.owner_near(Point::new(-limit, -limit), limit), None);
+        // Copper past the longest search, across an empty raster.
+        let mut grid = grid;
+        grid.width = 1_000;
+        grid.owner = vec![0; 2_000];
+        grid.owner[999] = 1;
+        assert_eq!(grid.owner_near(Point::ZERO, limit), None);
+        let near = Point::new(499 * MIN_PITCH as Coord, 0);
+        assert_eq!(grid.owner_near(near, limit), Some(4));
+        assert_eq!(grid.owner_near(near, 4_000_000), None);
+        // Without pixels left, only what touches the point counts.
+        grid.search_left.set(0);
+        assert_eq!(grid.owner_near(near, limit), None);
+        let next = Point::new(998 * MIN_PITCH as Coord, 0);
+        assert_eq!(grid.owner_near(next, limit), Some(4));
+    }
+
+    /// The nearest pixel by looking at all of them.
+    fn nearest(grid: &Grid, cx: i64, cy: i64, r: i64) -> Option<usize> {
+        (0..grid.height as i64)
+            .flat_map(|y| (0..grid.width as i64).map(move |x| (x, y)))
+            .filter_map(|(x, y)| {
+                let o = grid.owner[y as usize * grid.width + x as usize];
+                let (dx, dy) = (x - cx, y - cy);
+                let d2 = dx * dx + dy * dy;
+                (o != 0 && d2 <= r * r).then_some(((d2, dy, dx), o))
+            })
+            .min()
+            .map(|(_, o)| grid.index(o))
+    }
+
+    #[test]
+    fn ring_searches_find_the_nearest_pixel() {
+        let (width, height) = (23_i64, 17_i64);
+        let mut state = 7_u32;
+        for _ in 0..20 {
+            let owner = (0..width * height)
+                .map(|k| {
+                    state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    if (state >> 16).is_multiple_of(32) {
+                        k as u32 + 1
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            let grid = Grid {
+                origin: (0.0, 0.0),
+                pitch: MIN_PITCH,
+                width: width as usize,
+                height: height as usize,
+                owner,
+                base: 0,
+                search_left: Cell::new(MAX_SEARCH_PIXELS),
+            };
+            for (cx, cy) in [(0, 0), (11, 8), (22, 3), (-4, 9), (30, 20), (5, -2)] {
+                for r in [1, 3, 9, 40] {
+                    let at = Point::new(cx * 10_000 + 5_000, cy * 10_000 + 5_000);
+                    let got = grid.owner_near(at, r * 10_000);
+                    assert_eq!(got, nearest(&grid, cx, cy, r), "{cx},{cy} within {r}");
+                }
+            }
+        }
     }
 }

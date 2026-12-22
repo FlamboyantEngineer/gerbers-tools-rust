@@ -10,6 +10,7 @@ use ecad_model::geometry::Shape;
 use ecad_model::layer::Layer;
 use gerber_tools::ipc356::{self, Units};
 use gerber_tools::{SourceFile, group_files, read_group, read_set};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 const DIR: &str = "tests/ipc356";
@@ -460,6 +461,52 @@ fn a_round_land_keeps_its_radius() {
     assert!(
         !diags.iter().any(|d| d.contains("netlist.unplaced")),
         "{diags:#?}"
+    );
+}
+
+/// G7-3: the size of a test point does not make it reach copper across the board.
+#[test]
+fn a_far_point_with_a_huge_land_is_not_placed() {
+    let top = "%FSLAX46Y46*%%MOMM*%%TF.FileFunction,Copper,L1,Top*%%ADD10C,0.5*%D10*\
+        X0Y0D03*X39000000Y0D03*X39000000Y39000000D03*M02*";
+    let mut netlist = String::from("P  UNITS CUST 1\n");
+    for (net, x, y) in [
+        ("N0", 0, 0),
+        ("N1", 19_000, 20_000),
+        ("N2", 39_000, 0),
+        ("N3", 20_000, 21_000),
+        ("N4", 39_000, 39_000),
+    ] {
+        writeln!(
+            netlist,
+            "327{net:<17}R1    -1          A01X{x:+07}Y{y:+07}X9999999Y9999999R000 S0"
+        )
+        .unwrap();
+    }
+    netlist.push_str("999\n");
+    let d = read_set(&[
+        SourceFile {
+            name: "b-F_Cu.gbr",
+            text: top,
+        },
+        SourceFile {
+            name: "b.ipc",
+            text: &netlist,
+        },
+    ]);
+    let message = |code: &str| {
+        d.diagnostics
+            .iter()
+            .find(|x| x.code == code)
+            .map(|x| x.message.clone())
+    };
+    assert_eq!(message("gerber.netlist.short"), None);
+    let unplaced = message("gerber.netlist.unplaced").unwrap();
+    assert!(unplaced.contains("2 of 5"), "{unplaced}");
+    let b = d.board.unwrap();
+    assert_eq!(
+        net_at(&b, Layer::TOP_COPPER, 0.0, 0.0).as_deref(),
+        Some("N0")
     );
 }
 

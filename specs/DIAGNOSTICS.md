@@ -49,7 +49,10 @@
 | `gerber.drill.outside-artwork` | warning | Holes outside the artwork, and no format that fits |
 | `gerber.drill.undeclared-format` | note | The number format was assumed |
 | `gerber.drill.undefined-tool` | warning | Holes of an undefined tool dropped |
-| `gerber.drill.unsupported` | warning | Program lines that are not drawn |
+| `gerber.drill.unsupported` | warning | Program lines, or drawings of a Gerber drill file, that give no hole |
+| `gerber.drill.bad-number` | warning | Lines with a coordinate that is no number skipped |
+| `gerber.drill.no-end` | warning | A program without `M30` or `M00`; its end may be missing |
+| `gerber.drill.tool-diameter` | warning | A tool that drills without a diameter, or wider than 100 mm |
 
 ## GT-DIAG-4 Layers and sets
 

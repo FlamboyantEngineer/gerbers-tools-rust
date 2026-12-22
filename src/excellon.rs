@@ -21,13 +21,16 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use ecad_model::geometry::{Coord, NM_PER_MM, Point};
+use ecad_model::geometry::{Coord, NM_PER_MIL, NM_PER_MM, Point};
 
 use crate::layers;
 use crate::warning::{self, COORD_LIMIT, NM_PER_INCH, Warning, Warnings, to_coord};
 
 /// Most holes and slot segments one drill file may produce. More is reported once and dropped.
 pub const MAX_HOLES: usize = 1_000_000;
+/// Largest tool diameter that is still a hole (100 mm; drills end near 10 mm). A larger one comes
+/// from text or from numbers of another unit, and would cover the board.
+pub(crate) const MAX_DIAMETER: Coord = 100_000_000;
 /// Largest deviation of the straight slots that stand for a routed arc from the true arc.
 pub(crate) const ARC_TOLERANCE: f64 = 10_000.0;
 
@@ -74,7 +77,7 @@ pub fn read_bytes(bytes: &[u8]) -> DrillFile {
 /// Parses an Excellon drill file, also using its file `name` and the `FileFunction` a job
 /// file gives it (comma-separated) for plating and layer span.
 pub fn read_named(name: &str, bytes: &[u8], job_function: Option<&str>) -> DrillFile {
-    read_with_format(name, bytes, job_function, None).0
+    read_with_format(name, bytes, job_function, None, MAX_HOLES).0
 }
 
 /// A drill file as [`read_with_format`] gives it: the file, the number format that was
@@ -115,20 +118,25 @@ impl std::fmt::Display for Format {
 /// Parses a drill file. When the file does not declare the format of its integer
 /// coordinates, `forced` (if any) is used in place of the assumed default, without the
 /// `undeclared-format` note. Also returns the format that was assumed or forced, `None` when
-/// the file declares its own (or writes no integer coordinates).
+/// the file declares its own (or writes no integer coordinates). At most `max_holes` holes are
+/// read: a set gives what its other files have left.
 pub(crate) fn read_with_format(
     name: &str,
     bytes: &[u8],
     job_function: Option<&str>,
     forced: Option<Format>,
+    max_holes: usize,
 ) -> ReadDrill {
     let text = String::from_utf8_lossy(warning::strip_bom(bytes));
     let mut r = Reader::new(&text);
     r.forced = forced;
-    for raw in text.lines() {
-        if !r.line(raw.trim()) {
-            break;
-        }
+    r.max_holes = max_holes.min(MAX_HOLES);
+    let ended = lines(&text).any(|raw| !r.line(raw.trim()));
+    if !ended && r.has_blocks {
+        r.warnings.warn(
+            "gerber.drill.no-end",
+            "the file ends without M30; its end may be missing",
+        );
     }
     let assumed = r.assumed;
     let (file, pair_from_name) = r.finish(name, job_function);
@@ -168,6 +176,8 @@ struct Reader {
     tool_plated: HashMap<u32, bool>,
     /// Plating from comments that name a tool (Allegro `;T03 … PLATED`).
     comment_plated: HashMap<u32, bool>,
+    /// Diameters from such comments, for tools without a definition.
+    comment_sizes: HashMap<u32, Coord>,
     tool: u32,
     /// Sticky plating for the tools defined next (`;TYPE=…`, `TA.AperFunction`).
     current_type: Option<bool>,
@@ -186,20 +196,36 @@ struct Reader {
     pattern: Option<(usize, Option<usize>)>,
     /// Where `M02X#Y#` placed the last copy of the pattern, from the original.
     pattern_offset: Point,
+    /// The tool went down (`M15`) at `pos` and has not cut since.
+    plunged: bool,
+    /// Whether the file has any block besides comments.
+    has_blocks: bool,
+    /// Most holes to read, up to [`MAX_HOLES`].
+    max_holes: usize,
 }
 
-/// Normalise an NC block for both format detection and execution. Most
-/// programs already have compact uppercase records, so borrow those lines.
-pub(crate) fn block(raw: &str) -> Cow<'_, str> {
+/// The lines of a program, ended by LF, CR or both. Between CR and LF lies an empty line.
+pub(crate) fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['\n', '\r'])
+}
+
+/// A line without its comment and its `N` number.
+fn active(raw: &str) -> &str {
     let data = raw.split(';').next().unwrap_or("").trim();
-    let data = if let Some(rest) = data.strip_prefix(['N', 'n'])
+    if let Some(rest) = data.strip_prefix(['N', 'n'])
         && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
     {
         rest.trim_start_matches(|c: char| c.is_ascii_digit())
             .trim_start()
     } else {
         data
-    };
+    }
+}
+
+/// Normalise an NC block for both format detection and execution. Most
+/// programs already have compact uppercase records, so borrow those lines.
+pub(crate) fn block(raw: &str) -> Cow<'_, str> {
+    let data = active(raw);
     if data
         .bytes()
         .any(|c| c.is_ascii_lowercase() || c.is_ascii_whitespace())
@@ -220,12 +246,144 @@ fn end_program(cmd: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['X', 'Y', '*']))
 }
 
+/// Whether text without an `M48` header is a drill program all the same: it declares a unit or
+/// a tool in its first 4096 bytes, or it is a program of drill blocks from the start. A line of
+/// a parts list or of prose is neither.
+pub(crate) fn is_program(text: &str) -> bool {
+    let head = &text[..text.floor_char_boundary(4096)];
+    let mut unit = false;
+    let mut code = false;
+    for line in lines(head).map(active) {
+        if is_tool_definition(line) {
+            return true;
+        }
+        let is_unit = is_unit_line(line);
+        unit |= is_unit;
+        code |= !is_unit && (line == "%" || program_words(line).is_some());
+        if unit && code {
+            return true;
+        }
+    }
+    is_headerless(text)
+}
+
+/// `METRIC` or `INCH`, alone or with zeros and digit patterns after a comma.
+fn is_unit_line(line: &str) -> bool {
+    let line = block(line);
+    line.strip_prefix("METRIC")
+        .or_else(|| line.strip_prefix("INCH"))
+        .is_some_and(|rest| {
+            let mut fields = rest.split(',');
+            fields.next() == Some("")
+                && fields.all(|f| {
+                    matches!(f, "LZ" | "TZ") || f.bytes().all(|c| c == b'.' || c.is_ascii_digit())
+                })
+        })
+}
+
+/// Calls `each` for every word of a block as written: a letter and its number, which spaces may
+/// separate. False when the text holds anything else, such as a longer word or a loose number.
+fn each_word(line: &str, mut each: impl FnMut(u8, &str)) -> bool {
+    let mut rest = line.trim_start();
+    while let Some(&c) = rest.as_bytes().first() {
+        if !c.is_ascii_alphabetic() {
+            return false;
+        }
+        rest = rest[1..].trim_start();
+        let end = rest
+            .bytes()
+            .take_while(|c| matches!(c, b'0'..=b'9' | b'.' | b',' | b'+' | b'-'))
+            .count();
+        let (number, tail) = rest.split_at(end);
+        let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
+        if !digits.ends_with(|c: char| c.is_ascii_digit() || c == '.')
+            || !digits.contains(|c: char| c.is_ascii_digit())
+            || digits.contains(['+', '-'])
+        {
+            return false;
+        }
+        each(c.to_ascii_uppercase(), number);
+        rest = tail.trim_start();
+    }
+    true
+}
+
+/// `T<n>` with a diameter (`C`) among its words.
+fn is_tool_definition(line: &str) -> bool {
+    let mut first = None;
+    let mut diameter = false;
+    each_word(line, |c, number| {
+        first.get_or_insert(c == b'T' && number.bytes().all(|b| b.is_ascii_digit()));
+        diameter |= c == b'C';
+    }) && first == Some(true)
+        && diameter
+}
+
+/// What a block of a program without a header does.
+#[derive(Clone, Copy, PartialEq)]
+enum Block {
+    Tool,
+    Unit,
+    Hit,
+    Other,
+}
+
+/// Reads a line as a block of the codes a drill program uses in its body; `None` when it is
+/// something else, such as a milling program (`G21`, `Z` moves).
+fn program_words(line: &str) -> Option<Block> {
+    let mut known = true;
+    let mut seen = Vec::new();
+    let words = each_word(line, |c, number| {
+        let code = number.parse::<u16>().ok();
+        known &= match c {
+            b'G' => matches!(code, Some(0..=5 | 32..=42 | 81..=87 | 90..=93)),
+            b'M' | b'T' => code.is_some(),
+            b'C' => seen.first() == Some(&b'T'),
+            b'X' | b'Y' | b'I' | b'J' | b'A' | b'R' | b'F' | b'S' => true,
+            _ => false,
+        };
+        if seen.is_empty() && c == b'M' && matches!(code, Some(71 | 72)) {
+            seen.push(b'U');
+        }
+        seen.push(c);
+    });
+    if !words || !known || seen.is_empty() {
+        return None;
+    }
+    Some(if seen[0] == b'T' {
+        Block::Tool
+    } else if seen[0] == b'U' {
+        Block::Unit
+    } else if seen.contains(&b'X') && seen.contains(&b'Y') {
+        Block::Hit
+    } else {
+        Block::Other
+    })
+}
+
+/// A program that starts without a header: nothing but drill blocks up to the first with X and
+/// Y after a tool selection or a unit.
+fn is_headerless(text: &str) -> bool {
+    let mut set_up = false;
+    for line in lines(text).map(active) {
+        if line.is_empty() || line == "%" {
+            continue;
+        }
+        match program_words(line) {
+            Some(Block::Tool | Block::Unit) => set_up = true,
+            Some(Block::Hit) if set_up => return true,
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    false
+}
+
 impl Reader {
     fn new(text: &str) -> Self {
         // Whether numbers are written with leading zeros: the only reliable hint when a file
         // does not declare its zero suppression.
-        let leading_zero_seen = text
-            .lines()
+        let leading_zero_seen = lines(text)
             .map(block)
             .take_while(|l| !end_program(l))
             .any(|l| {
@@ -255,6 +413,7 @@ impl Reader {
             tools: HashMap::new(),
             tool_plated: HashMap::new(),
             comment_plated: HashMap::new(),
+            comment_sizes: HashMap::new(),
             tool: 0,
             current_type: None,
             file_function: None,
@@ -266,6 +425,9 @@ impl Reader {
             zero: Point::ZERO,
             pattern: None,
             pattern_offset: Point::ZERO,
+            plunged: false,
+            has_blocks: false,
+            max_holes: MAX_HOLES,
         }
     }
 
@@ -287,6 +449,7 @@ impl Reader {
         }
         let data = block(line);
         let upper = data.as_ref();
+        self.has_blocks |= !upper.is_empty();
         if end_program(upper) {
             return false;
         }
@@ -299,10 +462,15 @@ impl Reader {
             "%" | "M95" => self.in_header = false,
             "M71" => self.set_units(true),
             "M72" => self.set_units(false),
-            // Tool down does nothing by itself; tool up (`M16`, `M17`) ends the routed path, so
-            // later bare coordinates are drill hits again (KiCad: `FinishRouteCommand`).
-            "M15" => {}
-            "M16" | "M17" => self.motion = Motion::Drill,
+            "M15" => self.plunged = !matches!(self.motion, Motion::Drill),
+            // Tool up ends the routed path, so later bare coordinates are drill hits again. A
+            // tool that went down and up without a cut left a round hole.
+            "M16" | "M17" => {
+                self.motion = Motion::Drill;
+                if std::mem::take(&mut self.plunged) {
+                    self.push(self.pos, self.pos);
+                }
+            }
             "M25" => {
                 self.pattern = Some((self.out.holes.len(), None));
                 self.pattern_offset = Point::ZERO;
@@ -318,12 +486,12 @@ impl Reader {
             }
             _ if upper.starts_with('T') => self.tool_line(&upper[1..]),
             _ if upper.starts_with('R') => self.repeat(&upper[1..]),
-            _ if upper.starts_with("M02") => self.repeat_pattern(&upper[3..]),
+            _ if upper.starts_with("M02") => self.repeat_pattern(&upper[3..], 1),
             _ if upper.starts_with("G93") => {
                 // Zero set: later absolute coordinates are relative to this point.
-                let incremental = std::mem::replace(&mut self.incremental, true);
-                self.zero = self.read_xy(&upper[3..], Point::ZERO);
-                self.incremental = incremental;
+                if let Some(zero) = self.step(&upper[3..]) {
+                    self.zero = zero;
+                }
             }
             _ if upper.starts_with(['X', 'Y', 'G'])
                 || matches!(self.motion, Motion::Arc { .. }) && upper.starts_with(['I', 'J']) =>
@@ -351,43 +519,81 @@ impl Reader {
         );
     }
 
-    /// `M02X#Y#`: the pattern between `M25` and `M01` repeated, each offset from the last
-    /// copy. Mirrored or swapped repeats (`M70`, `M80`, `M90`) are not drawn.
-    fn repeat_pattern(&mut self, rest: &str) {
-        let Some((start, Some(end))) = self.pattern else {
-            if rest.contains(['X', 'Y']) {
+    /// Whether every coordinate in `s` is a number. If not, its block is skipped and counted.
+    fn numbers_are_valid(&mut self, s: &str) -> bool {
+        let valid = warning::words(s.as_bytes()).all(|(c, n)| match c {
+            // A decimal comma would cut the number in two.
+            b',' => false,
+            b'X' | b'Y' | b'I' | b'J' | b'A' => {
+                let n = n.strip_prefix(b"-").or(n.strip_prefix(b"+")).unwrap_or(n);
+                n.iter().any(u8::is_ascii_digit)
+                    && !n.contains(&b'-')
+                    && !n.contains(&b'+')
+                    && n.split(|&c| c == b'.').count() < 3
+            }
+            _ => true,
+        });
+        if !valid {
+            self.warnings.warn(
+                "gerber.drill.bad-number",
+                "program lines with a coordinate that is no number are skipped",
+            );
+        }
+        valid
+    }
+
+    /// The X and Y words of `s` as a step, whatever the distance mode; `None` when they are no
+    /// numbers.
+    fn step(&mut self, s: &str) -> Option<Point> {
+        if !self.numbers_are_valid(s) {
+            return None;
+        }
+        let incremental = std::mem::replace(&mut self.incremental, true);
+        let step = self.read_xy(s, Point::ZERO);
+        self.incremental = incremental;
+        Some(step)
+    }
+
+    /// `M02X#Y#`, or `R<n>M02X#Y#`: the pattern between `M25` and `M01` repeated `n` times, each
+    /// offset from the last copy. Mirrored or swapped repeats (`M70`, `M80`, `M90`) are not
+    /// drawn, but the next copy counts from them.
+    fn repeat_pattern(&mut self, rest: &str, n: usize) {
+        // Without a step a copy would lie on the last one.
+        if !rest.contains(['X', 'Y']) {
+            if rest.contains('M') {
                 self.unsupported();
             }
             return;
-        };
-        if rest.contains('M') {
+        }
+        let Some((start, Some(end))) = self.pattern else {
             self.unsupported();
             return;
+        };
+        let Some(step) = self.step(rest) else {
+            return;
+        };
+        let mirrored = rest.contains('M');
+        if mirrored {
+            self.unsupported();
         }
-        let step = {
-            let incremental = std::mem::replace(&mut self.incremental, true);
-            let s = self.read_xy(rest, Point::ZERO);
-            self.incremental = incremental;
-            s
-        };
-        let shift = |p: Point, d: Point| {
-            Point::new(
-                (p.x + d.x).clamp(-COORD_LIMIT, COORD_LIMIT),
-                (p.y + d.y).clamp(-COORD_LIMIT, COORD_LIMIT),
-            )
-        };
-        self.pattern_offset = shift(self.pattern_offset, step);
-        for k in start..end {
-            if self.at_limit() {
-                return;
+        if mirrored || start == end {
+            self.pattern_offset = shift(self.pattern_offset, step, n);
+            return;
+        }
+        for _ in 0..n {
+            self.pattern_offset = shift(self.pattern_offset, step, 1);
+            for k in start..end {
+                if self.at_limit() {
+                    return;
+                }
+                let h = &self.out.holes[k];
+                let copy = Drilled {
+                    start: shift(h.start, self.pattern_offset, 1),
+                    end: shift(h.end, self.pattern_offset, 1),
+                    ..h.clone()
+                };
+                self.out.holes.push(copy);
             }
-            let h = &self.out.holes[k];
-            let copy = Drilled {
-                start: shift(h.start, self.pattern_offset),
-                end: shift(h.end, self.pattern_offset),
-                ..h.clone()
-            };
-            self.out.holes.push(copy);
         }
     }
 
@@ -438,6 +644,20 @@ impl Reader {
             } else if words.contains(&"PLATED") {
                 self.comment_plated.insert(n, true);
             }
+            // The diameter, for programs that define no tools.
+            let size = words
+                .iter()
+                .position(|w| *w == "=")
+                .and_then(|k| warning::finite(words.get(k + 1)?));
+            let unit = words.iter().find_map(|w| match *w {
+                "MM" => Some(NM_PER_MM),
+                "MIL" | "MILS" => Some(NM_PER_MIL),
+                "INCH" | "INCHES" => Some(NM_PER_INCH),
+                _ => None,
+            });
+            if let (Some(size), Some(unit)) = (size, unit) {
+                self.comment_sizes.insert(n, to_coord(size * unit));
+            }
         } else if ["LEADER:", "HEADER:", "CODE  :", "FILE  :", "DESIGN:"]
             .iter()
             .any(|k| c.starts_with(k))
@@ -487,8 +707,12 @@ impl Reader {
 
     /// Decodes one coordinate value.
     fn number(&mut self, text: &[u8]) -> Coord {
-        if !text.contains(&b'.') && !self.zeros_declared {
-            self.assume_format();
+        if !text.contains(&b'.') {
+            if !self.zeros_declared {
+                self.assume_format();
+            } else if !self.digits_declared && text.iter().any(|c| matches!(c, b'1'..=b'9')) {
+                self.assume_digits();
+            }
         }
         let v = warning::fixed_point(text, self.int_digits, self.dec_digits, self.leading_kept)
             * self.to_nm();
@@ -555,16 +779,34 @@ impl Reader {
         );
     }
 
+    /// Takes the usual digits for integers of a file that declares its zeros but not its digits.
+    /// That is common and usually right, so it is not reported; a set checks it against the
+    /// artwork.
+    fn assume_digits(&mut self) {
+        if let Some(f) = self.forced {
+            (self.int_digits, self.dec_digits) = (f.int_digits, f.dec_digits);
+            self.digits_declared = true;
+        }
+        self.assumed = Some(Format {
+            metric: self.metric,
+            int_digits: self.int_digits,
+            dec_digits: self.dec_digits,
+            leading_kept: self.leading_kept,
+        });
+    }
+
     fn tool_line(&mut self, rest: &str) {
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
         let n: u32 = rest[..digits].parse().unwrap_or(0);
         let after = &rest[digits..];
         if let Some(ci) = after.find('C') {
-            let d: String = after[ci + 1..]
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-            let dia = d.parse::<f64>().map_or(0, |v| to_coord(v * self.to_nm()));
+            // 0 when it cannot be read; reported at the first hole. A comma is a decimal point.
+            let value = &after[ci + 1..];
+            let end = value
+                .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | ','))
+                .unwrap_or(value.len());
+            let value = value[..end].trim_end_matches(',').replace(',', ".");
+            let dia = warning::finite(&value).map_or(0, |v| to_coord(v * self.to_nm()));
             self.tools.insert(n, dia);
             if let Some(t) = self.current_type {
                 self.tool_plated.insert(n, t);
@@ -579,8 +821,66 @@ impl Reader {
         } else {
             // A header holds no bare tool selection: one ends a header not closed by `%`.
             self.in_header = false;
-            self.tool = n;
+            self.select(&rest[..digits]);
         }
+        // Coordinates in the same block are drilled with the tool.
+        if after.contains(['X', 'Y'])
+            && let Some(k) = after.find(['X', 'Y', 'G'])
+        {
+            if after.contains('C') {
+                self.tool = n;
+            }
+            self.coordinates(&after[k..]);
+        }
+    }
+
+    /// Selects the tool with these digits. Four digits may be a tool and its compensation index
+    /// (`T0302`): then the first two count, unless the whole number is a tool.
+    fn select(&mut self, digits: &str) {
+        let n: u32 = digits.parse().unwrap_or(0);
+        let known = |n| self.tools.contains_key(&n) || self.comment_sizes.contains_key(&n);
+        self.tool = if digits.len() == 4 && !known(n) && known(n / 100) {
+            n / 100
+        } else {
+            n
+        };
+    }
+
+    /// The diameter of the selected tool, from its definition or else a comment.
+    fn diameter(&self) -> Option<Coord> {
+        self.tools
+            .get(&self.tool)
+            .or_else(|| self.comment_sizes.get(&self.tool))
+            .copied()
+    }
+
+    /// The diameter for `count` holes, or `None` when they are dropped; reports what is wrong
+    /// with it.
+    fn checked_diameter(&mut self, count: usize) -> Option<Coord> {
+        let Some(d) = self.diameter() else {
+            self.undefined_tool(count);
+            return None;
+        };
+        if d > MAX_DIAMETER {
+            self.warnings.warn_repeated(
+                "gerber.drill.tool-diameter",
+                format!(
+                    "holes of tool T{}, which is wider than {} mm, are dropped",
+                    self.tool,
+                    MAX_DIAMETER / 1_000_000
+                ),
+                count,
+            );
+            return None;
+        }
+        if d <= 0 {
+            self.warnings.warn_repeated(
+                "gerber.drill.tool-diameter",
+                format!("tool T{} has no diameter above 0", self.tool),
+                count,
+            );
+        }
+        Some(d)
     }
 
     /// Reads the X and Y words of `s` into a position, starting from `from`. In incremental
@@ -620,19 +920,21 @@ impl Reader {
 
     /// Stop expansion as soon as the output is full, including within an arc.
     fn at_limit(&mut self) -> bool {
-        if self.out.holes.len() >= MAX_HOLES {
-            self.warnings.warn(
-                "gerber.drill.limit",
-                format!("more than {MAX_HOLES} holes; the rest is dropped"),
-            );
+        if self.out.holes.len() >= self.max_holes {
+            let message = if self.max_holes < MAX_HOLES {
+                "the drill files of the set have too many holes together; the rest is dropped"
+                    .to_owned()
+            } else {
+                format!("more than {MAX_HOLES} holes; the rest is dropped")
+            };
+            self.warnings.warn("gerber.drill.limit", message);
             return true;
         }
         false
     }
 
     fn push(&mut self, start: Point, end: Point) {
-        let Some(&diameter) = self.tools.get(&self.tool) else {
-            self.undefined_tool(1);
+        let Some(diameter) = self.checked_diameter(1) else {
             return;
         };
         if self.at_limit() {
@@ -651,36 +953,35 @@ impl Reader {
         });
     }
 
-    /// `R<n>X<dx>Y<dy>`: the last hole repeated `n` more times, each step relative.
+    /// `R<n>X<dx>Y<dy>`: the last hole repeated `n` more times, each step relative. `R<n>M02`
+    /// repeats the pattern.
     fn repeat(&mut self, rest: &str) {
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
         let n: usize = rest[..digits].parse().unwrap_or(0);
-        let step = {
-            let incremental = std::mem::replace(&mut self.incremental, true);
-            let s = self.read_xy(&rest[digits..], Point::ZERO);
-            self.incremental = incremental;
-            s
+        let rest = &rest[digits..];
+        if let Some(step) = rest.strip_prefix("M02") {
+            self.repeat_pattern(step, n);
+            return;
+        }
+        if !rest.is_empty() && !rest.starts_with(['X', 'Y']) {
+            self.unsupported();
+            return;
+        }
+        let Some(step) = self.step(rest) else {
+            return;
         };
-        // A missing tool emits no holes, so the output limit cannot stop this run.
+        // A tool that is not usable emits no holes, so the output limit cannot stop this run.
         // Advance each axis in one step, preserving the position for the next command.
-        if !self.tools.contains_key(&self.tool) {
-            let advance = |v: Coord, delta: Coord| {
-                let n = Coord::try_from(n).unwrap_or(Coord::MAX);
-                v.saturating_add(delta.saturating_mul(n))
-                    .clamp(-COORD_LIMIT, COORD_LIMIT)
-            };
-            self.pos = Point::new(advance(self.pos.x, step.x), advance(self.pos.y, step.y));
-            self.undefined_tool(n);
+        if self.diameter().is_none_or(|d| d > MAX_DIAMETER) {
+            self.pos = shift(self.pos, step, n);
+            self.checked_diameter(n);
             return;
         }
         for _ in 0..n {
             if self.at_limit() {
                 return;
             }
-            self.pos = Point::new(
-                (self.pos.x + step.x).clamp(-COORD_LIMIT, COORD_LIMIT),
-                (self.pos.y + step.y).clamp(-COORD_LIMIT, COORD_LIMIT),
-            );
+            self.pos = shift(self.pos, step, 1);
             self.push(self.pos, self.pos);
         }
     }
@@ -689,6 +990,7 @@ impl Reader {
         // Distance and motion modes may share a block (G91G01X...).
         // Parse complete numeric codes so G1 is a line but G10 is not.
         let mut cmd = upper;
+        let mut supported = true;
         while let Some(rest) = cmd.strip_prefix('G') {
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
             match rest[..digits].parse::<u8>() {
@@ -696,25 +998,82 @@ impl Reader {
                 Ok(1) => self.motion = Motion::Linear,
                 Ok(n @ (2 | 3)) => self.motion = Motion::Arc { ccw: n == 3 },
                 Ok(5) => self.motion = Motion::Drill,
+                // Without cutter compensation the tool runs on the path as written.
+                Ok(40) => {}
                 Ok(n @ (90 | 91)) => self.incremental = n == 91,
                 Ok(85) => break,
-                _ => {
+                // The X of a dwell is a time, and a preset moves nothing.
+                Ok(4 | 92) => {
                     if upper.contains(['X', 'Y']) {
                         self.unsupported();
                     }
                     return;
                 }
+                _ => supported = false,
             }
             cmd = &rest[digits..];
         }
+        // A mode may also follow the coordinates.
+        while let Some((head, mode)) = cmd.rsplit_once('G').filter(|(h, _)| !h.is_empty()) {
+            match mode {
+                "5" | "05" => self.motion = Motion::Drill,
+                "90" | "91" => self.incremental = mode == "91",
+                _ => break,
+            }
+            cmd = head;
+        }
+        // So may a tool, for the holes after this one.
+        let (cmd, next_tool) = match cmd.split_once('T') {
+            Some((head, tool)) if head.contains(['X', 'Y']) => (head, Some(tool)),
+            _ => (cmd, None),
+        };
+        self.hit(cmd, supported);
+        if let Some(tool) = next_tool {
+            let digits = tool.bytes().take_while(u8::is_ascii_digit).count();
+            self.warnings.warn(
+                "gerber.drill.unsupported",
+                "a tool written after coordinates is selected for the next hole",
+            );
+            self.select(&tool[..digits]);
+            if tool.contains(['X', 'Y']) {
+                self.unsupported();
+            }
+        }
+    }
+
+    /// Drills, moves or cuts to the coordinates of a block without its modes. A block that is
+    /// not `supported` only moves to its first position.
+    fn hit(&mut self, cmd: &str, supported: bool) {
         // A header holds no coordinates: they end a header not closed by `%`.
         if cmd.contains(['X', 'Y']) {
             self.in_header = false;
         }
-        if let Some((a, b)) = cmd.split_once("G85") {
-            let start = self.read_xy(a, self.pos);
-            let end = self.read_xy(b, start);
+        if !self.numbers_are_valid(cmd) {
+            return;
+        }
+        // The only code between two positions that is read is the slot, `G85`.
+        let (head, slot) = match cmd.split_once('G') {
+            None => (cmd, None),
+            Some((a, code)) => {
+                let end = code
+                    .strip_prefix("85")
+                    .filter(|b| !b.contains('G') && !b.starts_with(|c: char| c.is_ascii_digit()));
+                (a, Some(end))
+            }
+        };
+        if !supported || slot == Some(None) {
+            if cmd.contains(['X', 'Y']) {
+                self.unsupported();
+                self.pos = self.read_xy(head, self.pos);
+                self.plunged = false;
+            }
+            return;
+        }
+        if let Some(Some(end)) = slot {
+            let start = self.read_xy(head, self.pos);
+            let end = self.read_xy(end, start);
             self.pos = end;
+            self.plunged = false;
             self.push(start, end);
             return;
         }
@@ -728,6 +1087,7 @@ impl Reader {
         let from = self.pos;
         let to = self.read_xy(cmd, from);
         self.pos = to;
+        self.plunged = false;
         match self.motion {
             Motion::Drill => self.push(to, to),
             Motion::Rapid => {}
@@ -766,8 +1126,8 @@ impl Reader {
             sweep = 0.0;
         }
         let n = ecad_model::geometry::arc_steps(radius, sweep.to_degrees(), ARC_TOLERANCE);
-        if !self.tools.contains_key(&self.tool) {
-            self.undefined_tool(n);
+        if self.diameter().is_none_or(|d| d > MAX_DIAMETER) {
+            self.checked_diameter(n);
             return;
         }
         let mut prev = from;
@@ -807,13 +1167,23 @@ impl Reader {
         for h in &mut self.out.holes {
             h.plated = h.plated.or(file);
         }
-        if self.tools.is_empty() && !self.out.holes.is_empty() {
+        if self.tools.is_empty() && self.comment_sizes.is_empty() && !self.out.holes.is_empty() {
             self.warnings
                 .warn("gerber.drill.no-tools", "no tool definitions found");
         }
         self.out.warnings = self.warnings.into_vec();
         (self.out, pair_from_name)
     }
+}
+
+/// `p` moved by `n` steps, inside the coordinate range.
+fn shift(p: Point, step: Point, n: usize) -> Point {
+    let n = Coord::try_from(n).unwrap_or(Coord::MAX);
+    let advance = |v: Coord, delta: Coord| {
+        v.saturating_add(delta.saturating_mul(n))
+            .clamp(-COORD_LIMIT, COORD_LIMIT)
+    };
+    Point::new(advance(p.x, step.x), advance(p.y, step.y))
 }
 
 /// The centre of an arc of radius `r` from `from` to `to`, on the side that makes the arc at

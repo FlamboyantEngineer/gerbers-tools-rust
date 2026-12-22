@@ -228,6 +228,8 @@ struct Guessed<'a> {
     file: SourceFile<'a>,
     job_function: Option<&'a str>,
     format: excellon::Format,
+    /// Most holes it could give when it was read.
+    max_holes: usize,
     /// Where its diagnostics are in `Design::diagnostics`.
     diagnostics: std::ops::Range<usize>,
 }
@@ -255,8 +257,14 @@ fn read_layers<'a>(
         let job_function = job.and_then(|j| j.function.as_deref());
         match layers::identify_with(f.name, f.text, job_function) {
             FileKind::Drill { .. } => {
-                let (d, format, pair_from_name) =
-                    excellon::read_with_format(f.name, f.text.as_bytes(), job_function, None);
+                let max_holes = excellon::MAX_HOLES;
+                let (d, format, pair_from_name) = excellon::read_with_format(
+                    f.name,
+                    f.text.as_bytes(),
+                    job_function,
+                    None,
+                    max_holes,
+                );
                 let first = design.diagnostics.len();
                 report(&mut design, f.name, &d.warnings);
                 drill_files.push((order, f.name));
@@ -269,6 +277,7 @@ fn read_layers<'a>(
                         file: f,
                         job_function,
                         format,
+                        max_holes,
                         diagnostics: first..design.diagnostics.len(),
                     }),
                 });
@@ -594,7 +603,7 @@ fn overlap(a: &BBox, b: &BBox) -> f64 {
     if total > 0.0 { shared / total } else { 0.0 }
 }
 
-/// Excellon files that declare no number format were read with the generator's default.
+/// Excellon files that do not declare the digits of their numbers were read with a default.
 /// When their holes fall outside the artwork, they are read again with the decimal point
 /// moved by one or two places, and the reading whose holes fit the artwork best is kept, with
 /// a note. Files that declare their format are never changed.
@@ -642,6 +651,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
                 g.file.text.as_bytes(),
                 g.job_function,
                 Some(format),
+                g.max_holes,
             );
             let b = holes_bbox(&read.holes);
             if !fits_within(&b, &art) {
@@ -659,7 +669,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
             Diagnostic::info(
                 "gerber.drill.format-from-artwork",
                 format!(
-                    "{}: coordinate format not declared; as {f} the holes fall outside the \
+                    "{}: coordinate format not fully declared; as {f} the holes fall outside the \
                      artwork, so they are read as {format}, which fits it",
                     g.file.name
                 ),
@@ -669,7 +679,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
             Diagnostic::warning(
                 "gerber.drill.outside-artwork",
                 format!(
-                    "{}: coordinate format not declared; the holes fall outside the artwork \
+                    "{}: coordinate format not fully declared; the holes fall outside the artwork \
                      as {f} and with the decimal point moved by one or two places",
                     g.file.name
                 ),

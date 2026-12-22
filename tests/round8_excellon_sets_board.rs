@@ -1,0 +1,136 @@
+//! Sets: what a file is, the holes and the outline of a board.
+use ecad_model::layer::{LayerSpan, Side};
+use ecad_model::{Design, Layer, Point};
+use gerber_tools::{FileKind, SourceFile, excellon, gerber, identify, read_set};
+
+const F: &str = "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
+const D: &str = "M48\nMETRIC\nT1C0.8\n%\nT1\nX1.0Y1.0\nM30\n";
+
+fn set(files: &[(&str, &str)]) -> Design {
+    let files: Vec<_> = files
+        .iter()
+        .map(|&(name, text)| SourceFile { name, text })
+        .collect();
+    read_set(&files)
+}
+
+fn codes(d: &Design) -> Vec<&str> {
+    d.diagnostics.iter().map(|d| d.code.as_str()).collect()
+}
+
+/// GX8-7, GT-DRILL-2.6
+#[test]
+fn declared_zeros_without_digits_are_checked_against_the_artwork() {
+    let outline = "%TF.FileFunction,Profile,NP*%%FSLAX24Y24*%%MOMM*%%ADD10C,0.1*%D10*\
+        X0Y0D02*X500000D01*Y300000D01*X0D01*Y0D01*M02*";
+    let program = |zeros: &str, hole: &str| {
+        format!("M48\nMETRIC,{zeros}\nT1C0.8\n%\nT1\n{hole}\nX0Y0\nM30\n")
+    };
+    // Four decimals; the usual three are 10 times too large.
+    for (zeros, hole) in [("LZ", "X0100000Y0100000"), ("TZ", "X100000Y100000")] {
+        let d = set(&[("a.GKO", outline), ("a.drl", &program(zeros, hole))]);
+        let b = d.board.as_ref().unwrap();
+        assert_eq!(b.holes[0].position, Point::from_mm(10., 10.), "{zeros}");
+        assert_eq!(codes(&d), ["gerber.drill.format-from-artwork"], "{zeros}");
+    }
+    // The usual digits are no news, and declared ones are not touched.
+    let d = set(&[
+        ("a.GKO", outline),
+        ("a.drl", &program("TZ", "X10000Y10000")),
+    ]);
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    let program = program("LZ,000.000", "X0100000Y0100000");
+    let d = set(&[("a.GKO", outline), ("a.drl", &program)]);
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    // Alone, the file reads as before.
+    let holes = excellon::read("METRIC,TZ\nT1C0.8\nX100000Y100000\nM30\n").holes;
+    assert_eq!(holes[0].start, Point::from_mm(100., 100.));
+}
+
+/// GX8-11, GT-DRILL-5.1
+#[test]
+fn plating_words_of_a_name() {
+    for (name, plated) in [
+        ("amp-NON-PTH.drl", Some(false)),
+        ("amp Non Plated.drl", Some(false)),
+        ("amp_NonPlatedHoles.drl", Some(false)),
+        ("amp-not-plated.drl", Some(false)),
+        ("amp-NPTH.drl", Some(false)),
+        ("amp-PTH.drl", Some(true)),
+        ("amp-RoundHoles-Plated.drl", Some(true)),
+        ("amp_PlatedHoles.drl", Some(true)),
+        ("amp-PTH-NPTH.drl", None),
+        ("canon-amp.drl", None),
+    ] {
+        assert_eq!(identify(name, D), FileKind::Drill { plated }, "{name}");
+    }
+}
+
+/// GX8-10, GT-LAYER-1.4
+#[test]
+fn a_placement_list_makes_no_holes() {
+    let list = "Designator Footprint X Y\nT1 SOT23-C1 10 20\nX1 crystal 1.0 2.0 TOP\n\
+        Y1 Res 3.0 4.0\n";
+    let d = set(&[("top.gbr", F), ("place.txt", list)]);
+    assert_eq!(codes(&d), ["gerber.layers.unknown-file"]);
+    let b = d.board.unwrap();
+    assert!(b.holes.is_empty(), "{:?}", b.holes);
+}
+
+/// GX8-13, GT-LAYER-3.3
+#[test]
+fn a_project_name_does_not_beat_the_extension() {
+    for (name, layer) in [
+        ("low-margin.GTL", Layer::TOP_COPPER),
+        ("low-margin.GBL", Layer::BOTTOM_COPPER),
+        ("multi-user-2.GTL", Layer::TOP_COPPER),
+        ("led-outline.cmp", Layer::TOP_COPPER),
+        ("led-outline.sol", Layer::BOTTOM_COPPER),
+        ("led-profile.G2", Layer::Copper(2)),
+        // KiCad's own files keep their layer.
+        ("led-Margin.gbr", Layer::Mechanical(0)),
+        ("led-User_2.gbr", Layer::Mechanical(2)),
+        ("led-outline.gm1", Layer::BoardOutline),
+        ("led-outline.gbr", Layer::BoardOutline),
+        // Three words (GX8-1).
+        ("solder_mask_top.gbr", Layer::SolderMask(Side::Top)),
+    ] {
+        assert_eq!(identify(name, F), FileKind::Gerber(Some(layer)), "{name}");
+    }
+}
+
+/// GX8-18, GT-DRILL-6.1
+#[test]
+fn a_drill_pair_may_be_written_from_the_bottom() {
+    let text = format!(";#@! TF.FileFunction,Plated,4,3,Blind\n{D}");
+    let b = set(&[
+        ("a.GTL", F),
+        ("a.G1", F),
+        ("a.G2", F),
+        ("a.GBL", F),
+        ("a.drl", &text),
+    ])
+    .board
+    .unwrap();
+    let span = LayerSpan {
+        from: Layer::Copper(2),
+        to: Layer::BOTTOM_COPPER,
+    };
+    assert_eq!(b.holes[0].span, Some(span));
+    let far = excellon::read(";#@! TF.FileFunction,Plated,3,66,Blind\nM30\n");
+    assert_eq!(far.layers, Some((3, 66)));
+}
+
+/// GX8-15, GT-LAYER-1.3
+#[test]
+fn commands_joined_in_one_percent_block_are_gerber() {
+    let joined = "%INTOP*FSLAX24Y24*MOMM*%\n%ADD10C,1*%\nD10*\nX0Y0D03*\nM02*\n";
+    let lines = "%\nFSLAX24Y24*\nMOMM*\n%\n%ADD10C,1*%\nD10*\nX0Y0D03*\nM02*\n";
+    for text in [joined, lines] {
+        assert_eq!(gerber::read(text).items.len(), 1);
+        let b = set(&[("a.gtl", text)]).board.unwrap();
+        assert_eq!(b.graphics.len(), 1, "{text}");
+    }
+    let prose = "50% MOMM and FSLA are names, 20% not\n";
+    assert_eq!(identify("a.txt", prose), FileKind::Unknown);
+}

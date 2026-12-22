@@ -6,6 +6,8 @@
 
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
+use crate::excellon;
+
 /// What a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
@@ -131,27 +133,18 @@ pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) 
     }
     // A drill header is stronger evidence than a Gerber token inside a
     // machine comment. The first active block can follow a long preamble.
-    let header = text
-        .lines()
+    let header = excellon::lines(text)
         .map(str::trim_start)
         .find(|line| !line.is_empty() && !line.starts_with(';'))
         .is_some_and(|line| {
-            line.starts_with(['M', 'm', 'N', 'n']) && crate::excellon::block(line) == "M48"
+            line.starts_with(['M', 'm', 'N', 'n']) && excellon::block(line) == "M48"
         });
     let is_gerber = !header
         && (text.contains("%FS")
             || head.contains("%MO")
-            || head.contains("G04") && head.contains("D0"));
-    let is_drill = header
-        || !is_gerber
-            && head.lines().any(|l| {
-                let l = crate::excellon::block(l);
-                l.starts_with("METRIC")
-                    || l.starts_with("INCH")
-                    || (l.starts_with('T')
-                        && l.contains('C')
-                        && l[1..].starts_with(|c: char| c.is_ascii_digit()))
-            });
+            || head.contains("G04") && head.contains("D0")
+            || has_joined_format(text));
+    let is_drill = header || !is_gerber && excellon::is_program(text);
     if is_drill {
         let function = file_function_in(text).or(job_function);
         let plated = function
@@ -169,6 +162,22 @@ pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) 
         return FileKind::Gerber(Some(layer));
     }
     FileKind::Gerber(from_name(name))
+}
+
+/// Whether a `%…%` block of several commands (`%INTOP*FSLAX24Y24*MOMM*%`) holds a format or a
+/// unit command that does not come first.
+fn has_joined_format(text: &str) -> bool {
+    text.split('%').skip(1).step_by(2).any(|block| {
+        let mut commands = block.split('*').map(str::trim);
+        // What follows the last `*` is no command.
+        commands.next_back();
+        commands.any(|c| {
+            matches!(c, "MOMM" | "MOIN")
+                || ["FSLA", "FSLI", "FSTA", "FSTI"]
+                    .iter()
+                    .any(|f| c.starts_with(f))
+        })
+    })
 }
 
 /// The value of the first `TF.FileFunction` attribute written in `text` (as `%TF…*%` or as a
@@ -200,15 +209,18 @@ pub(crate) fn is_drill_function(function: &str) -> bool {
         .any(|k| kind.eq_ignore_ascii_case(k))
 }
 
-/// The copper layer pair of a drill `FileFunction` such as `Plated,1,4,PTH`.
+/// The copper layer pair of a drill `FileFunction` such as `Plated,1,4,PTH`, the upper layer
+/// first in whatever order it is written.
 pub(crate) fn layer_pair_from_function(function: &str) -> Option<(u8, u8)> {
     if !is_drill_function(function) {
         return None;
     }
     let mut tokens = function.split([',', '*']).map(str::trim).skip(1);
-    pair(tokens.next()?, tokens.next()?)
+    let (a, b): (u8, u8) = (tokens.next()?.parse().ok()?, tokens.next()?.parse().ok()?);
+    (a >= 1 && b >= 1 && a != b).then_some((a.min(b), a.max(b)))
 }
 
+/// A pair written in a name, where the order and the size tell it from other numbers.
 fn pair(a: &str, b: &str) -> Option<(u8, u8)> {
     let (a, b): (u8, u8) = (a.parse().ok()?, b.parse().ok()?);
     (a >= 1 && a < b && b <= 64).then_some((a, b))
@@ -222,23 +234,36 @@ fn stem(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Plating from a name token such as `board-NPTH.drl` or `board_PTH.drl`.
+/// Plating from the words of a name such as `board-NPTH.drl`, `board_PTH.drl` or
+/// `board non-plated.drl`. A name with both kinds says nothing.
 pub(crate) fn plating_from_name(name: &str) -> Option<bool> {
     let stem = stem(name);
-    let tokens: Vec<&str> = stem.split(['-', '_', '.', ' ']).collect();
-    if tokens
-        .iter()
-        .any(|t| matches!(*t, "npth" | "nonplated" | "unplated"))
-        || stem.contains("non-plated")
-        || stem.contains("non_plated")
-    {
-        Some(false)
-    } else if tokens.iter().any(|t| matches!(*t, "pth" | "plated")) {
-        Some(true)
-    } else {
-        None
+    let (mut plated, mut non_plated) = (false, false);
+    let mut words = stem
+        .split(NAME_SEPARATORS)
+        .filter(|w| !w.is_empty())
+        .peekable();
+    while let Some(word) = words.next() {
+        if matches!(word, "non" | "not")
+            && words
+                .next_if(|w| matches!(*w, "pth" | "npth") || w.starts_with("plated"))
+                .is_some()
+            || ["npth", "nonpth", "unplated"]
+                .iter()
+                .any(|w| word.starts_with(w))
+            || word.contains("nonplated")
+        {
+            non_plated = true;
+            plated |= word.starts_with("plated");
+        } else if word == "pth" || word.starts_with("plated") {
+            plated = true;
+        }
     }
+    (plated != non_plated).then_some(plated)
 }
+
+/// What separates the words of a file name.
+pub(crate) const NAME_SEPARATORS: [char; 4] = ['-', '_', '.', ' '];
 
 /// A layer pair from a name ending in `-<from>-<to>`, as Allegro names blind and buried drill
 /// files (`board-1-2.drl`). Layer numbers are written without leading zeros, and a date
@@ -265,7 +290,7 @@ pub(crate) fn kicad_drill_span(name: &str) -> Option<LayerSpan> {
     let mut tokens = stem
         .strip_suffix("-drl")
         .unwrap_or(&stem)
-        .rsplit(['-', '_', '.', ' ']);
+        .rsplit(NAME_SEPARATORS);
     let inner = |s: &str| {
         s.strip_prefix("in")
             .and_then(inner_number)
@@ -396,7 +421,7 @@ pub(crate) fn from_name(name: &str) -> Option<Layer> {
     }
     // Both modern and canonical KiCad names use the final two tokens.
     // A matching project name or parent directory is not a layer suffix.
-    let mut words = stem.rsplit(['-', '_', '.', ' ']);
+    let mut words = stem.rsplit(NAME_SEPARATORS);
     let kind = words.next()?;
     let prefix = words.next().unwrap_or("");
     if matches!(prefix, "f" | "b") {
@@ -427,10 +452,15 @@ pub(crate) fn from_name(name: &str) -> Option<Layer> {
     {
         return Some(Layer::Copper(n));
     }
-    // A project name ending in `outline` does not beat a Protel layer extension.
-    if matches!(kind, "outline" | "profile") && !is_protel_layer_extension(ext)
-        || (prefix == "edge" && kind == "cuts")
-    {
+    if prefix == "edge" && kind == "cuts" {
+        return Some(Layer::BoardOutline);
+    }
+    // A project name ending in one of the words below does not beat the extension of a layer
+    // that is made on the board. (KiCad writes those layers as `.gbr` or `.gm<n>`.)
+    if let Some(layer) = from_extension(ext).filter(|l| is_board_image(*l)) {
+        return Some(layer);
+    }
+    if matches!(kind, "outline" | "profile") {
         return Some(Layer::BoardOutline);
     }
     if prefix == "drl" && kind == "map" {
@@ -451,27 +481,32 @@ pub(crate) fn from_name(name: &str) -> Option<Layer> {
     from_extension(ext).or_else(|| from_words(stem))
 }
 
-/// The specific Protel layer extensions (`.GTL`, `.G2`, `.GP1` …), as opposed to the
-/// mechanical and outline ones, which KiCad also uses for its `Edge_Cuts` file.
-fn is_protel_layer_extension(ext: &str) -> bool {
-    matches!(
-        ext,
-        "gtl" | "gbl" | "gts" | "gbs" | "gto" | "gbo" | "gtp" | "gbp" | "gta" | "gba"
-    ) || numbered(ext, "g").is_some()
-        || numbered(ext, "gp").is_some()
+/// Copper, mask, silkscreen, paste, adhesive and assembly layers, as opposed to the
+/// mechanical and outline ones.
+fn is_board_image(layer: Layer) -> bool {
+    layer.is_copper()
+        || matches!(
+            layer,
+            Layer::SolderMask(_)
+                | Layer::Silkscreen(_)
+                | Layer::SolderPaste(_)
+                | Layer::Adhesive(_)
+                | Layer::Fabrication(_)
+        )
 }
 
-/// Generic names of one or two words that tools without X2 use: `copper_top`, `TopSilk`,
-/// `soldermask_bottom`, `Bottom`, `BoardOutline`, Allegro's `TOP.art`.
-fn from_words(stem: &str) -> Option<Layer> {
+/// Generic names of up to three words that tools without X2 use: `copper_top`, `TopSilk`,
+/// `solder_mask_bottom`, `Bottom`, `BoardOutline`, Allegro's `TOP.art`.
+pub(crate) fn from_words(stem: &str) -> Option<Layer> {
     let words: Vec<&str> = stem
-        .split(['-', '_', '.', ' '])
+        .split(NAME_SEPARATORS)
         .filter(|w| !w.is_empty())
+        .take(4)
         .collect();
-    if words.is_empty() || words.len() > 2 {
+    if words.is_empty() || words.len() > 3 {
         return None;
     }
-    let joined = words.concat();
+    let joined = words.concat().to_ascii_lowercase();
     if joined == "boardoutline" {
         return Some(Layer::BoardOutline);
     }

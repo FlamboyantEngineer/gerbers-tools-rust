@@ -13,7 +13,8 @@ Code: `src/layers.rs` (identification) and `src/lib.rs` (`read_set`, `read_file`
 - **1.3** Gerber: `%FS` anywhere, or in the first 4096 bytes `%MO`, or `G04` and `D0`.
 - **1.4** A drill file: in the first 4096 bytes a line that starts with `METRIC` or `INCH`, or a tool
   definition.
-- **1.5** Anything else is `Unknown`; in a set it is left out with the note `gerber.layers.unknown-file`.
+- **1.5** Anything else is `Unknown`; in a set it is left out with the note `gerber.layers.unknown-file`. So is
+  a job file, which only a group reads (GT-GROUP-4.1); the message says so.
 - **1.6** Extensions alone never decide what a file is. `is_gerber_extension`, `is_drill_extension`,
   `is_netlist_extension` and `is_job_extension` help a program choose files to load; `txt` counts as a drill
   extension.

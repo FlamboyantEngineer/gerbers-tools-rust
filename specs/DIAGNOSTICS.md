@@ -59,7 +59,7 @@
 | `gerber.layers.outline-from-mechanical` | note | The outline comes from mechanical layer 1 |
 | `gerber.layers.positive-mask` | warning | A mask that shows the material drawn as openings |
 | `gerber.layers.unidentified` | note | Artwork kept on a user layer |
-| `gerber.layers.unknown-file` | note | A file that is none of the formats left out |
+| `gerber.layers.unknown-file` | note | A file that is none of the formats, or a job file outside a group, left out |
 
 ## GT-DIAG-5 Netlists
 

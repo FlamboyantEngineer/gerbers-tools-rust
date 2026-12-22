@@ -342,10 +342,24 @@ fn read_layers<'a>(
                 report(&mut design, f.name, &n.warnings);
                 netlists.push((f.name, n));
             }
-            FileKind::Unknown => design.diagnostics.push(Diagnostic::info(
-                "gerber.layers.unknown-file",
-                format!("{} is not a Gerber or drill file", f.name),
-            )),
+            FileKind::Unknown => {
+                let extension = f.name.rsplit_once('.').map_or("", |(_, e)| e);
+                design.diagnostics.push(Diagnostic::info(
+                    "gerber.layers.unknown-file",
+                    if layers::is_job_extension(extension) {
+                        format!(
+                            "{} is a job file, which counts only as the first file of a group; \
+                             left out",
+                            f.name
+                        )
+                    } else {
+                        format!(
+                            "{} is not a Gerber file, drill file or IPC-D-356 netlist; left out",
+                            f.name
+                        )
+                    },
+                ));
+            }
         }
     }
     number_inner_layers(&mut artwork, &mut design);
@@ -1430,6 +1444,16 @@ mod set_tests {
         assert_eq!(plated.len(), 2, "{plated:?}");
         assert!(plated.contains(&(1_000_000, true)), "{plated:?}");
         assert!(plated.contains(&(3_000_000, false)), "{plated:?}");
+    }
+
+    /// GT-LAYER-1.5: the note says what the reader takes, and where a job file belongs.
+    #[test]
+    fn files_left_out_of_a_set_are_explained() {
+        let d = set(&[("notes.txt", "hello"), ("amp.gbrjob", "{}")]);
+        assert_eq!(codes(&d), ["gerber.layers.unknown-file"; 2]);
+        let text = |k: usize| d.diagnostics[k].message.as_str();
+        assert!(text(0).contains("netlist"), "{}", text(0));
+        assert!(text(1).contains("job file"), "{}", text(1));
     }
 
     #[test]

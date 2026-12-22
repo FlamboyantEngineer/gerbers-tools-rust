@@ -49,6 +49,10 @@
 //! a small file can expand to is bounded. The requirements, limits and all diagnostic codes are
 //! in the [specification](https://github.com/FlamboyantEngineer/gerbers-tools-rust/tree/main/specs).
 
+#![cfg_attr(
+    not(test),
+    warn(clippy::print_stderr, clippy::print_stdout, clippy::unwrap_used)
+)]
 #![forbid(unsafe_code)]
 
 mod aperture;
@@ -792,7 +796,7 @@ fn number_inner_layers(artwork: &mut [Artwork<'_>], design: &mut Design) {
     if inner.iter().all(|&i| seen.insert(index(&artwork[i]))) {
         return;
     }
-    let mut order = inner.clone();
+    let mut order = inner;
     order.sort_by_key(|&i| (artwork[i].plane, index(&artwork[i]), i));
     for (k, &i) in order.iter().enumerate() {
         artwork[i].layer = Layer::Copper(u8::try_from(k + 1).unwrap_or(254).min(254));
@@ -1121,7 +1125,7 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
                 .unwrap_or_else(|| duplicate.is_none_or(|m| m.plated || !m.non_plated));
             let (dx, dy) = ((h.end.x - h.start.x) as f64, (h.end.y - h.start.y) as f64);
             let length = dx.hypot(dy);
-            let center = ecad_model::Point::new(
+            let center = Point::new(
                 i64::midpoint(h.start.x, h.end.x),
                 i64::midpoint(h.start.y, h.end.y),
             );

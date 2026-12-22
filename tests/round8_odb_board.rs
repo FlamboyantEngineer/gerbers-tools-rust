@@ -153,8 +153,8 @@ fn holes_belong_to_the_island_that_contains_them() {
     // An island in a hole of A, its own hole, then another hole of A.
     let got = islands(&[
         a.clone(),
-        hole_a.clone(),
-        inner.clone(),
+        hole_a,
+        inner,
         square('H', 2.25, 2.25, 0.5),
         square('H', 4.5, 1.0, 1.0),
     ]);

@@ -1084,7 +1084,10 @@ pub fn untangle(pieces: Vec<Exposed>, budget: &mut Budget) -> Option<Vec<Exposed
     Some(out)
 }
 
-#[allow(clippy::needless_pass_by_value)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "callers build the points for it alone"
+)]
 fn outline(pts: Vec<Point>) -> Piece {
     Piece::Outline {
         outline: Contour::from_points(&pts),
@@ -1119,7 +1122,7 @@ fn thermal(center: Point, ro: f64, ri: f64, gap: f64, rotation: f64) -> Vec<Piec
         // Reserve half the model tolerance for this first approximation,
         // leaving room for later contour flattening in the viewer.
         let tolerance = ecad_model::outline::DEFAULT_TOLERANCE as f64 / 2.0;
-        let steps = ecad_model::geometry::arc_steps(ro, a1 - a0, tolerance).max(16);
+        let steps = arc_steps(ro, a1 - a0, tolerance).max(16);
         for i in 0..=steps {
             pts.push(at(ro, a0 + (a1 - a0) * i as f64 / steps as f64));
         }

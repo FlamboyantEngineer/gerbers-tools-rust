@@ -1,4 +1,4 @@
-//! Apertures, arcs and outlines that gave other copper than the file says (review round 8).
+//! Apertures, arcs and outlines that gave other copper than the file says.
 use ecad_model::geometry::{Point, Polygon, Shape};
 use gerber_tools::gerber::{Image, read};
 use gerber_tools::{SourceFile, read_set};

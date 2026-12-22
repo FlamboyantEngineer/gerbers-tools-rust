@@ -43,7 +43,8 @@ Code: `src/aperture.rs` (shapes, macros, exposure) and `src/gerber.rs` (definiti
   objects of the image: the hole shows what lies below.
 - **4.2** The dark parts of one aperture are merged, so a flash gives one graphic for each separate area.
   Curves of merged parts are flattened within 1 µm. An aperture with a single dark part keeps its exact
-  shape (a disc stays a disc).
+  shape (a disc stays a disc). An outline that crosses itself is dark in all its lobes: dark parts never
+  cancel each other.
 - **4.3** `%ABD<n>*%` to `%AB*%` defines a block aperture. A flash places a copy of every object, mirrored,
   rotated and scaled; a clear flash inverts the polarity of the objects. Objects without a net of their
   own take the net of the flash.
@@ -63,5 +64,7 @@ others are shown as the area the aperture covers, with one note `gerber.gerber.a
 - **5.3** The first body of a draw keeps the drawn centre line in `Item::path`, from which a board profile
   is built.
 - **5.4** A draw of no length is a flash.
-- **5.5** Past the sweep budgets ([DIAGNOSTICS.md](DIAGNOSTICS.md)), non-convex parts are shown at the two
-  ends of the draw only, and convex ones sweep straight from end to end, with `gerber.gerber.limit`.
+- **5.5** Past the sweep budgets ([DIAGNOSTICS.md](DIAGNOSTICS.md)), or when the parts of one draw meet in too
+  many points, the merged parts of the aperture are not combined along the draw: non-convex ones are
+  shown at its two ends only, and convex ones sweep straight from end to end, each as an object of its
+  own, with `gerber.gerber.limit`.

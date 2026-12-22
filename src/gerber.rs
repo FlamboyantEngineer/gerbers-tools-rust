@@ -30,8 +30,8 @@ use ecad_model::geometry::{
 use ecad_model::outline;
 
 use crate::aperture::{
-    self, Aperture, Budget, Exposed, Hole, Macro, Piece, contours_cost, convex_hull, pieces_cost,
-    stadium,
+    self, Aperture, Area, Budget, Exposed, Hole, MAX_HELD_VERTICES, Macro, MacroBudget, Piece,
+    contours_cost, convex_hull, flat_len_all, stadium,
 };
 use crate::warning::{self, COORD_LIMIT, NM_PER_INCH, Warning, Warnings, finite, to_coord};
 
@@ -46,17 +46,22 @@ pub const MAX_SEGMENTS: usize = 20_000_000;
 /// hold: a macro is worked out at every `%AD` that uses it, flashed or not. Past it, further
 /// macro apertures are left undefined, with one warning.
 const MAX_MACRO_SEGMENTS: usize = 2_000_000;
+/// Most bytes of macro statements one image may evaluate, counting each `%AD` that uses them: a
+/// macro of assignments has no pieces, but still takes time.
+const MAX_MACRO_BYTES: usize = 50_000_000;
+/// How many files at their limits the files of one set may cost together.
+const SET_FILES: usize = 4;
 /// Most points one image may sweep for convex aperture pieces (obround, polygon, rectangle
-/// along an arc, octagon macros), counting both end copies of a piece per path segment. Such
-/// a sweep is linear in its input, so the budget is generous; past it, a convex piece sweeps
-/// the hull of its copies at the two ends of the draw, with one warning.
-const MAX_CONVEX_SWEEP_POINTS: usize = 50_000_000;
+/// along an arc, octagon macros), counting both end copies of a piece per path segment. Past
+/// it, a convex piece sweeps the hull of its copies at the two ends of the draw, with one
+/// warning.
+const MAX_CONVEX_SWEEP_POINTS: usize = 20_000_000;
 /// Deepest nesting of aperture blocks (`%AB`).
 const MAX_BLOCK_DEPTH: usize = 32;
 /// Most aperture edges one image may sweep for non-convex aperture pieces (macro and block
 /// apertures), counting the copies of each piece at the points of the flattened path as well
-/// as the swept edges. Past it, the rest of the image's such pieces only show the aperture at
-/// the two ends of their draws, with one warning.
+/// as the swept edges. Past it, the rest of the image's such draws only show the aperture at
+/// their two ends, with one warning.
 const MAX_SWEEP_EDGES: usize = 200_000;
 /// Largest aperture scale (`%LS`) accepted; larger factors are clamped, so that scaled
 /// apertures stay far inside the coordinate range.
@@ -158,6 +163,8 @@ struct Plotter {
     /// The shapes of each aperture that a draw sweeps, worked out at its first
     /// draw: not merged, so that a disc stays a stroke.
     swept: HashMap<i32, Rc<[Shape]>>,
+    /// The merged shapes of each aperture without its discs, for the draws past a sweep budget.
+    bodies: HashMap<i32, Rc<[Shape]>>,
     macros: HashMap<String, Macro>,
     clear: bool,
     mirror_x: bool,
@@ -181,10 +188,13 @@ struct Plotter {
     /// Geometry the image may still hold (see [`MAX_SEGMENTS`]), and its limit.
     segments_left: usize,
     max_segments: usize,
-    /// Geometry macro apertures may still add (see [`MAX_MACRO_SEGMENTS`]).
-    macro_left: usize,
+    /// What macro apertures may still take (see [`MAX_MACRO_SEGMENTS`], [`MAX_MACRO_BYTES`]).
+    macro_left: MacroBudget,
     /// Work the exposure of macro and block apertures may still take.
     exposure_left: Budget,
+    /// Work the union of what aperture draws sweep may still take: apart from the exposure, so
+    /// that costly draws leave the pads alone.
+    sweep_left: Budget,
     /// Points convex sweeps may still use (see [`MAX_CONVEX_SWEEP_POINTS`]).
     convex_sweep_left: usize,
     image_negative: bool,
@@ -222,15 +232,61 @@ pub fn read_bytes(bytes: &[u8]) -> Image {
     read_limited(bytes, Limits::default())
 }
 
+/// [`read_bytes`] for one file of a set, whose files together stay inside `budget`. A file that
+/// reaches what the files before it left is cut like one that reaches its own limit, with the
+/// same warning.
+pub fn read_bytes_within(bytes: &[u8], budget: &mut SetBudget) -> Image {
+    let limits = Limits::default().with(budget.0, usize::min);
+    let (image, left) = read_counted(bytes, limits);
+    let used = limits.with(left, usize::saturating_sub);
+    budget.0 = budget.0.with(used, usize::saturating_sub);
+    image
+}
+
+/// What the Gerber files of one set may still take together, in memory and in work: four times
+/// the limits of one file at the start. For [`read_bytes_within`].
+#[derive(Debug, Clone)]
+pub struct SetBudget(Limits);
+
+impl Default for SetBudget {
+    fn default() -> Self {
+        let file = Limits::default();
+        Self(file.with(file, |n, _| n.saturating_mul(SET_FILES)))
+    }
+}
+
 /// The expansion limits of one image.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Limits {
     items: usize,
     segments: usize,
     macro_segments: usize,
-    exposure_vertices: usize,
+    macro_bytes: usize,
+    exposure: Budget,
+    sweep: Budget,
     sweep_edges: usize,
     convex_sweep_points: usize,
+}
+
+impl Limits {
+    /// Both limits combined one by one.
+    fn with(self, other: Self, f: impl Fn(usize, usize) -> usize) -> Self {
+        let work = |a: Budget, b: Budget| Budget {
+            vertices: f(a.vertices, b.vertices),
+            crossings: f(a.crossings, b.crossings),
+            pairs: f(a.pairs, b.pairs),
+        };
+        Self {
+            items: f(self.items, other.items),
+            segments: f(self.segments, other.segments),
+            macro_segments: f(self.macro_segments, other.macro_segments),
+            macro_bytes: f(self.macro_bytes, other.macro_bytes),
+            exposure: work(self.exposure, other.exposure),
+            sweep: work(self.sweep, other.sweep),
+            sweep_edges: f(self.sweep_edges, other.sweep_edges),
+            convex_sweep_points: f(self.convex_sweep_points, other.convex_sweep_points),
+        }
+    }
 }
 
 impl Default for Limits {
@@ -239,7 +295,9 @@ impl Default for Limits {
             items: MAX_ITEMS,
             segments: MAX_SEGMENTS,
             macro_segments: MAX_MACRO_SEGMENTS,
-            exposure_vertices: Budget::MAX_VERTICES,
+            macro_bytes: MAX_MACRO_BYTES,
+            exposure: Budget::new(Budget::MAX_VERTICES),
+            sweep: Budget::new(Budget::MAX_VERTICES),
             sweep_edges: MAX_SWEEP_EDGES,
             convex_sweep_points: MAX_CONVEX_SWEEP_POINTS,
         }
@@ -247,12 +305,21 @@ impl Default for Limits {
 }
 
 fn read_limited(bytes: &[u8], limits: Limits) -> Image {
+    read_counted(bytes, limits).0
+}
+
+/// Reads an image, and gives what it left of `limits`.
+fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
     let mut p = Plotter {
         max_items: limits.items,
         segments_left: limits.segments,
         max_segments: limits.segments,
-        macro_left: limits.macro_segments,
-        exposure_left: Budget::new(limits.exposure_vertices),
+        macro_left: MacroBudget {
+            segments: limits.macro_segments,
+            bytes: limits.macro_bytes,
+        },
+        exposure_left: limits.exposure,
+        sweep_left: limits.sweep,
         convex_sweep_left: limits.convex_sweep_points,
         to_nm: NM_PER_INCH,
         format_x: (2, 4),
@@ -266,6 +333,7 @@ fn read_limited(bytes: &[u8], limits: Limits) -> Image {
         apertures: HashMap::new(),
         flashes: HashMap::new(),
         swept: HashMap::new(),
+        bodies: HashMap::new(),
         macros: HashMap::new(),
         clear: false,
         mirror_x: false,
@@ -307,7 +375,17 @@ fn read_limited(bytes: &[u8], limits: Limits) -> Image {
     p.out.items = items;
     p.out.image_negative = p.image_negative;
     p.out.warnings = p.warnings.into_vec();
-    p.out
+    let left = Limits {
+        items: limits.items.saturating_sub(p.emitted),
+        segments: p.segments_left,
+        macro_segments: p.macro_left.segments,
+        macro_bytes: p.macro_left.bytes,
+        exposure: p.exposure_left,
+        sweep: p.sweep_left,
+        sweep_edges: p.sweep_budget,
+        convex_sweep_points: p.convex_sweep_left,
+    };
+    (p.out, left)
 }
 
 impl Plotter {
@@ -563,23 +641,16 @@ impl Plotter {
                     );
                     return;
                 };
-                if self.macro_left == 0 {
-                    self.macro_limit();
-                    return;
-                }
                 let mut problems = Vec::new();
-                let pieces = m.instantiate(&vals, self.to_nm, &mut problems);
+                let pieces = m.instantiate(&vals, self.to_nm, &mut problems, &mut self.macro_left);
                 for p in problems {
                     self.warnings
                         .warn("gerber.gerber.macro", format!("macro {name}: {p}"));
                 }
-                let cost = pieces_cost(&pieces);
-                if cost > self.macro_left {
-                    self.macro_left = 0;
+                let Some(pieces) = pieces else {
                     self.macro_limit();
                     return;
-                }
-                self.macro_left -= cost;
+                };
                 Aperture::Macro(pieces)
             }
         };
@@ -590,8 +661,8 @@ impl Plotter {
         self.warnings.warn(
             "gerber.gerber.limit",
             format!(
-                "macro apertures hold more than {MAX_MACRO_SEGMENTS} pieces and segments; the \
-                 rest are left undefined"
+                "macro apertures hold more than {MAX_MACRO_SEGMENTS} pieces and segments or \
+                 evaluate more than {MAX_MACRO_BYTES} bytes; the rest are left undefined"
             ),
         );
     }
@@ -603,8 +674,7 @@ impl Plotter {
             self.warnings.warn(
                 "gerber.gerber.limit",
                 format!(
-                    "the dark and clear parts of the apertures take too much work to combine; \
-                     D{d} and later apertures with several parts are not drawn"
+                    "the parts of the apertures take too much work to combine; D{d} is not drawn"
                 ),
             );
             Vec::new()
@@ -617,6 +687,7 @@ impl Plotter {
         self.apertures.remove(&d);
         self.flashes.remove(&d);
         self.swept.remove(&d);
+        self.bodies.remove(&d);
     }
 
     fn step_repeat(&mut self, rest: &str) {
@@ -705,6 +776,18 @@ impl Plotter {
     /// Adds an object to the current buffer, unless the image already holds [`MAX_ITEMS`]
     /// objects or [`MAX_SEGMENTS`] of geometry.
     fn push_item(&mut self, item: Item) -> bool {
+        let cost = shape_cost(&item.shape).saturating_add(item.path.as_ref().map_or(0, shape_cost));
+        if !self.has_room(cost) {
+            return false;
+        }
+        self.segments_left -= cost;
+        self.emitted += 1;
+        self.current().push(item);
+        true
+    }
+
+    /// Whether the image has room for an object of `cost`; if not, a warning says so.
+    fn has_room(&mut self, cost: usize) -> bool {
         if self.emitted >= self.max_items {
             self.warnings.warn(
                 "gerber.gerber.limit",
@@ -712,8 +795,7 @@ impl Plotter {
             );
             return false;
         }
-        let cost = shape_cost(&item.shape).saturating_add(item.path.as_ref().map_or(0, shape_cost));
-        if cost > self.segments_left {
+        if cost > self.segments_left || self.segments_left == 0 {
             self.segments_left = 0;
             self.warnings.warn(
                 "gerber.gerber.limit",
@@ -724,9 +806,6 @@ impl Plotter {
             );
             return false;
         }
-        self.segments_left -= cost;
-        self.emitted += 1;
-        self.current().push(item);
         true
     }
 
@@ -1077,27 +1156,48 @@ impl Plotter {
             }
             ap => ap.pieces(),
         };
-        let pieces = aperture::resolve_exposure(pieces, &mut self.exposure_left);
+        let pieces = aperture::resolve_exposure(pieces, &mut self.exposure_left)
+            .and_then(|pieces| aperture::untangle(pieces, &mut self.exposure_left));
         let shapes = self.resolved_shapes(d, pieces);
         self.swept.insert(d, Rc::clone(&shapes));
         Some(shapes)
+    }
+
+    /// The shapes `swept` of aperture `d` but its discs, merged at first use.
+    fn merged_bodies(&mut self, d: i32, swept: &[Shape]) -> Rc<[Shape]> {
+        if let Some(b) = self.bodies.get(&d) {
+            return Rc::clone(b);
+        }
+        let pieces = swept
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Polygon(p) => Some(Piece::Outline {
+                    outline: p.outline.clone(),
+                    holes: p.holes.clone(),
+                }),
+                _ => None,
+            })
+            .map(|piece| (piece, true))
+            .collect();
+        let pieces = aperture::merge_pieces(pieces, &mut self.exposure_left);
+        let bodies = self.resolved_shapes(d, pieces);
+        self.bodies.insert(d, Rc::clone(&bodies));
+        bodies
     }
 
     /// A complex aperture draw along `drawn` (a line or an arc), flattened to
     /// `path` (two or more points): the area the aperture covers as it moves. The
     /// specification deprecates such draws; they are shown, with one note. A disc of the
     /// aperture becomes a stroke of `drawn` as wide as the disc. Other pieces give filled
-    /// polygons: the union of the piece at each point of the path and of every piece edge
-    /// swept along every path segment (for a convex piece, the hull of its two end copies per
-    /// segment), which is exact for straight paths; arcs are flattened within
-    /// [`SWEEP_TOLERANCE`].
+    /// polygons (see [`Self::swept_union`]), or stay as they are at the ends of the draw when
+    /// that takes too much work.
     fn sweep(&mut self, drawn: &Shape, path: &[Point]) {
-        use i_overlay::core::fill_rule::FillRule;
-        use i_overlay::float::simplify::SimplifyShape;
-
         let Some(d) = self.aperture else {
             return;
         };
+        if !self.has_room(0) {
+            return;
+        }
         let Some(shapes) = self.swept_shapes(d) else {
             return;
         };
@@ -1105,38 +1205,138 @@ impl Plotter {
             "gerber.gerber.aperture-draw",
             "complex aperture draws are shown as the area the aperture sweeps",
         );
-        let xy = |p: Point| [p.x as f64, p.y as f64];
-        let mut subject: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
-        let mut stroked = false;
+        // The first body keeps the drawn path, unless a stroke of it was pushed already.
+        let mut drawn_path = Some(drawn.clone());
         for shape in shapes.iter() {
-            // Rings of the transformed piece at the origin: the outline counter-clockwise,
-            // holes clockwise, so that each copy winds exactly once over its own area.
-            let shape = self.place(shape, Point::ZERO);
-            if let Shape::Circle { center, radius } = shape {
-                if radius > 0 {
-                    let item = Item {
-                        shape: drawn.translated(center),
-                        width: radius.saturating_mul(2),
-                        filled: false,
-                        region: false,
-                        clear: self.clear,
-                        net: self.net.clone(),
-                        path: None,
-                    };
-                    if !self.push_item(item) {
-                        return;
-                    }
-                    // The stroke already carries the drawn path.
-                    stroked = true;
-                }
+            if !matches!(shape, Shape::Circle { .. }) {
                 continue;
             }
-            let contours: Vec<&Contour> = match &shape {
-                Shape::Polygon(p) => std::iter::once(&p.outline).chain(&p.holes).collect(),
-                _ => Vec::new(),
+            let Shape::Circle { center, radius } = self.place(shape, Point::ZERO) else {
+                continue;
             };
-            let rings: Vec<Vec<Point>> = contours
-                .iter()
+            if radius <= 0 {
+                continue;
+            }
+            let item = Item {
+                shape: drawn.translated(center),
+                width: radius.saturating_mul(2),
+                filled: false,
+                region: false,
+                clear: self.clear,
+                net: self.net.clone(),
+                path: None,
+            };
+            if !self.push_item(item) {
+                return;
+            }
+            // The stroke already carries the drawn path.
+            drawn_path = None;
+        }
+        if shapes.iter().all(|s| matches!(s, Shape::Circle { .. })) {
+            return;
+        }
+        if let Some(areas) = self.swept_union(&shapes, path) {
+            let contour = |r: &Vec<[f64; 2]>| {
+                Contour::from_points(
+                    &r.iter()
+                        .map(|&[x, y]| warning::point(x, y))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            for area in areas {
+                let Some((outer, holes)) = area.split_first() else {
+                    continue;
+                };
+                let polygon = Polygon {
+                    outline: contour(outer),
+                    holes: holes.iter().map(contour).collect(),
+                };
+                if !self.push_body(polygon, &mut drawn_path) {
+                    return;
+                }
+            }
+            return;
+        }
+        // Too much work: a convex part sweeps straight from end to end, any other shows at the
+        // two ends of the draw. Nothing is combined, so the cost is that of the objects added.
+        let (from, to) = (path[0], path[path.len() - 1]);
+        for body in self.merged_bodies(d, &shapes).iter() {
+            let Shape::Polygon(body) = self.place(body, Point::ZERO) else {
+                continue;
+            };
+            let len = flat_len_all(&body.outline, &[], SWEEP_TOLERANCE);
+            if body.holes.is_empty() && self.sweep_left.spend(len).is_some() {
+                let ring = body.outline.flatten(SWEEP_TOLERANCE);
+                if ring.len() >= 3 && is_convex(&ring) {
+                    let hull = convex_hull(copies(&ring, from, to));
+                    let hull = Polygon::simple(Contour::from_points(&hull));
+                    if !self.push_body(hull, &mut drawn_path) {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            for at in [Some(from), (to != from).then_some(to)]
+                .into_iter()
+                .flatten()
+            {
+                let mut copy = body.clone();
+                copy.outline.translate(at);
+                for hole in &mut copy.holes {
+                    hole.translate(at);
+                }
+                if !self.push_body(copy, &mut drawn_path) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Adds a filled body of a draw; the first one takes the drawn path.
+    fn push_body(&mut self, body: Polygon, drawn_path: &mut Option<Shape>) -> bool {
+        self.push_item(Item {
+            shape: Shape::Polygon(body),
+            width: 0,
+            filled: true,
+            region: false,
+            clear: self.clear,
+            net: self.net.clone(),
+            path: drawn_path.take(),
+        })
+    }
+
+    /// The area the polygons of `shapes` cover as they move along `path`: the union of each
+    /// one at each point of the path and of every edge swept along every path segment (for a
+    /// convex one, the hull of its two end copies per segment), which is exact for straight
+    /// paths; arcs are flattened within [`SWEEP_TOLERANCE`]. `None`, with a warning, when it
+    /// takes more work than the image has left.
+    fn swept_union(&mut self, shapes: &[Shape], path: &[Point]) -> Option<Vec<Area>> {
+        use i_overlay::core::fill_rule::FillRule;
+        use i_overlay::float::simplify::SimplifyShape;
+
+        // What it takes to place and flatten the shapes, asked before doing so.
+        let polygons = shapes.iter().filter_map(|s| match s {
+            Shape::Polygon(p) => Some(p),
+            _ => None,
+        });
+        let points = polygons
+            .map(|p| flat_len_all(&p.outline, &p.holes, SWEEP_TOLERANCE))
+            .fold(0, usize::saturating_add);
+        if points > MAX_HELD_VERTICES || self.sweep_left.spend(points).is_none() {
+            self.sweep_limit();
+            return None;
+        }
+        // Rings of the transformed pieces at the origin: the outline counter-clockwise, holes
+        // clockwise, so that each copy winds exactly once over its own area.
+        let mut pieces: Vec<(Vec<Vec<Point>>, bool)> = Vec::new();
+        let mut convex_points = 0_usize;
+        let mut other_points = 0_usize;
+        for shape in shapes {
+            let Shape::Polygon(p) = self.place(shape, Point::ZERO) else {
+                continue;
+            };
+            let rings: Vec<Vec<Point>> = std::iter::once(&p.outline)
+                .chain(&p.holes)
                 .enumerate()
                 .map(|(k, c)| {
                     let mut pts = c.flatten(SWEEP_TOLERANCE);
@@ -1150,56 +1350,52 @@ impl Plotter {
             if rings.first().is_none_or(|r| signed_area(r) <= 0.0) {
                 continue;
             }
-            let ring_points: usize = rings.iter().map(Vec::len).sum();
+            let points: usize = rings.iter().map(Vec::len).sum();
             let convex = matches!(rings.as_slice(), [ring] if is_convex(ring));
-            // A convex piece sweeps the convex hull of its two end copies per segment: linear
-            // in the draw, with its own generous budget. Past it, the hull of the copies at the
-            // two ends of the draw still gives the body.
+            let sum = if convex {
+                &mut convex_points
+            } else {
+                &mut other_points
+            };
+            *sum = sum.saturating_add(points);
+            pieces.push((rings, convex));
+        }
+        // A convex piece sweeps the hull of its two end copies per segment. Another piece needs
+        // a copy at every path point and a quad per edge and segment.
+        let convex_cost = convex_points.saturating_mul(2 * (path.len() - 1));
+        let other_cost = other_points.saturating_mul(2 * path.len() - 1);
+        if convex_cost > self.convex_sweep_left {
+            self.convex_sweep_left = 0;
+            self.warnings.warn(
+                "gerber.gerber.limit",
+                format!(
+                    "convex aperture draws sweep more than {MAX_CONVEX_SWEEP_POINTS} points; \
+                     the rest sweep straight from end to end"
+                ),
+            );
+            return None;
+        }
+        if other_cost > self.sweep_budget {
+            self.sweep_budget = 0;
+            self.sweep_limit();
+            return None;
+        }
+        if convex_cost > MAX_HELD_VERTICES {
+            self.sweep_limit();
+            return None;
+        }
+        self.convex_sweep_left -= convex_cost;
+        self.sweep_budget -= other_cost;
+        let xy = |p: Point| [p.x as f64, p.y as f64];
+        let mut subject: Vec<Area> = Vec::new();
+        for (rings, convex) in &pieces {
             if let ([ring], true) = (rings.as_slice(), convex) {
-                let cost = 2 * ring_points * (path.len() - 1);
-                let ends = [path[0], path[path.len() - 1]];
-                let segments: &[Point] = if cost > self.convex_sweep_left {
-                    self.convex_sweep_left = 0;
-                    self.warnings.warn(
-                        "gerber.gerber.limit",
-                        format!(
-                            "convex aperture draws sweep more than {MAX_CONVEX_SWEEP_POINTS} \
-                             points; the rest sweep straight from end to end"
-                        ),
-                    );
-                    &ends
-                } else {
-                    self.convex_sweep_left -= cost;
-                    path
-                };
-                for seg in segments.windows(2) {
-                    let pts: Vec<Point> = ring
-                        .iter()
-                        .map(|&v| v + seg[0])
-                        .chain(ring.iter().map(|&v| v + seg[1]))
-                        .collect();
-                    let hull = convex_hull(pts);
+                for seg in path.windows(2) {
+                    let hull = convex_hull(copies(ring, seg[0], seg[1]));
                     subject.push(vec![hull.iter().map(|&v| xy(v)).collect()]);
                 }
                 continue;
             }
-            // Another piece needs a copy at every path point and a quad per edge and segment.
-            let cost = ring_points * (2 * path.len() - 1);
-            if cost > self.sweep_budget {
-                // Out of budget: the aperture at the two ends of the draw only.
-                self.sweep_budget = 0;
-                self.sweep_limit();
-                for p in [path[0], path[path.len() - 1]] {
-                    subject.push(
-                        rings
-                            .iter()
-                            .map(|r| r.iter().map(|&q| xy(q + p)).collect())
-                            .collect(),
-                    );
-                }
-                continue;
-            }
-            self.sweep_budget -= cost;
             for &p in path {
                 subject.push(
                     rings
@@ -1210,7 +1406,7 @@ impl Plotter {
             }
             for seg in path.windows(2) {
                 let (p, q) = (seg[0], seg[1]);
-                for r in &rings {
+                for r in rings {
                     for (k, &u) in r.iter().enumerate() {
                         let w = r[(k + 1) % r.len()];
                         let mut quad = [u + p, w + p, w + q, u + q];
@@ -1226,35 +1422,15 @@ impl Plotter {
                 }
             }
         }
-        let contour = |r: &Vec<[f64; 2]>| {
-            Contour::from_points(
-                &r.iter()
-                    .map(|&[x, y]| warning::point(x, y))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        // The first body keeps the drawn path, unless a stroke of it was pushed already.
-        let mut path = (!stroked).then(|| drawn.clone());
-        for shape in subject.simplify_shape(FillRule::NonZero) {
-            let Some((outer, holes)) = shape.split_first() else {
-                continue;
-            };
-            let polygon = Polygon {
-                outline: contour(outer),
-                holes: holes.iter().map(contour).collect(),
-            };
-            if !self.push_item(Item {
-                shape: Shape::Polygon(polygon),
-                width: 0,
-                filled: true,
-                region: false,
-                clear: self.clear,
-                net: self.net.clone(),
-                path: path.take(),
-            }) {
-                break;
-            }
+        if self.sweep_left.spend_crossings(&[&subject]).is_none() {
+            self.warnings.warn(
+                "gerber.gerber.limit",
+                "the area of an aperture draw takes too much work to combine; it only shows the \
+                 aperture at its ends",
+            );
+            return None;
         }
+        Some(subject.simplify_shape(FillRule::NonZero))
     }
 
     fn sweep_limit(&mut self) {
@@ -1362,6 +1538,9 @@ impl Plotter {
             return;
         };
         if let Aperture::Block(b) = *ap {
+            if !self.has_room(0) {
+                return;
+            }
             for k in 0..self.blocks[b].len() {
                 let source = &self.blocks[b][k];
                 let mut it = source.mapped(|s| self.place(s, at));
@@ -1387,6 +1566,9 @@ impl Plotter {
             self.flashes.insert(d, Rc::clone(&shapes));
             shapes
         };
+        if !self.has_room(0) {
+            return;
+        }
         for shape in shapes.iter() {
             let item = Item {
                 shape: self.place(shape, at),
@@ -1438,6 +1620,12 @@ impl Plotter {
             false,
         )
     }
+}
+
+/// The points of `ring` moved to `from` and to `to`.
+fn copies(ring: &[Point], from: Point, to: Point) -> Vec<Point> {
+    let at = |p: Point| ring.iter().map(move |&v| v + p);
+    at(from).chain(at(to)).collect()
 }
 
 /// Whether a closed ring of points is convex: it turns one way only, once around.
@@ -2026,7 +2214,7 @@ mod robustness_tests {
              D11*X5000000Y0D03*M02*",
         );
         let limits = Limits {
-            exposure_vertices: 50_000,
+            exposure: Budget::new(50_000),
             ..Limits::default()
         };
         let img = read_limited(text.as_bytes(), limits);
@@ -2792,5 +2980,184 @@ mod behaviour_tests {
         assert!(covered(&img, Point::from_mm(5.0, 0.45)));
         assert_eq!(img.warnings.len(), 1, "{:?}", img.warnings);
         assert_eq!(img.warnings[0].code, "gerber.gerber.aperture-draw");
+    }
+}
+
+#[cfg(test)]
+mod round8_tests {
+    //! Work and memory are asked before they are spent (GB8-1 to GB8-4, FZ8-6, FZ8-7).
+    use super::*;
+    use std::fmt::Write as _;
+
+    const HEAD: &str = "%FSLAX24Y24*%%MOMM*%";
+
+    /// The messages of the limit warnings.
+    fn limits_hit(img: &Image) -> Vec<&Warning> {
+        img.warnings
+            .iter()
+            .filter(|w| w.code == "gerber.gerber.limit")
+            .collect()
+    }
+
+    /// Defaults with `crossings` for the pads and for the draws.
+    fn crossings(crossings: usize) -> Limits {
+        let work = Budget {
+            crossings,
+            ..Budget::new(Budget::MAX_VERTICES)
+        };
+        Limits {
+            exposure: work,
+            sweep: work,
+            ..Limits::default()
+        }
+    }
+
+    /// `n` vertical and `n` horizontal bars in one macro.
+    fn grid(n: usize) -> String {
+        let mut t = format!("{HEAD}%AMA*");
+        for k in 0..n {
+            let p = k as f64 * 0.01;
+            write!(
+                t,
+                "20,1,.005,0,{p:.2},9,{p:.2},0*20,1,.005,{p:.2},0,{p:.2},9,0*"
+            )
+            .unwrap();
+        }
+        t + "%%ADD10A*%%ADD11C,1*%D10*X0Y0D03*D11*X0Y0D03*M02*"
+    }
+
+    #[test]
+    fn bars_that_cross_all_others_are_bounded() {
+        // 2 x 30 bars with two long sides each cross in 60 x 60 points.
+        let img = read_limited(grid(30).as_bytes(), crossings(3_000));
+        assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
+        assert_eq!(img.items.len(), 1, "only the disc is left");
+        let img = read_limited(grid(30).as_bytes(), crossings(5_000));
+        assert_eq!(img.warnings, []);
+        assert_eq!(img.items.len(), 2);
+        // A million points are refused before they are worked out.
+        let start = std::time::Instant::now();
+        let img = read(&grid(1_000));
+        assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_comb_drawn_along_itself_is_bounded() {
+        let n = 200;
+        let mut t = format!("{HEAD}%AMA*4,1,{},0,-1", 2 * n + 1);
+        for k in 0..n {
+            let x = f64::from(k) * 0.01;
+            write!(t, ",{x:.3},0,{:.3},1", x + 0.005).unwrap();
+        }
+        t += ",2,-1,0,-1,0*%%ADD10A*%D10*X0Y0D02*X90000D01*M02*";
+        let img = read_limited(t.as_bytes(), crossings(10_000));
+        assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
+        // The comb itself, at both ends of the draw; the first has the drawn path.
+        let at: Vec<_> = img.items.iter().map(|i| i.shape.bbox().min).collect();
+        assert_eq!(at, [Point::from_mm(0.0, -1.0), Point::from_mm(9.0, -1.0)]);
+        assert!(img.items[0].path.is_some() && img.items[1].path.is_none());
+        let img = read(&t);
+        assert!(limits_hit(&img).is_empty(), "{:?}", img.warnings);
+        assert_eq!(img.items.len(), 1);
+        assert_eq!(img.items[0].shape.bbox().max, Point::from_mm(11.0, 1.0));
+    }
+
+    #[test]
+    fn discs_are_counted_before_they_are_flattened() {
+        let t = format!(
+            "{HEAD}%ADD10C,99000*%%ABD11*%D10*%SRX100000Y1I0J0*%X0Y0D03*%SR*%%LPC*%X0D03*%LPD*%\
+             %AB*%D11*X0Y0D02*X1D01*M02*"
+        );
+        let limits = Limits {
+            exposure: Budget::new(100_000),
+            ..Limits::default()
+        };
+        let (img, left) = read_counted(t.as_bytes(), limits);
+        assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
+        assert_eq!(left.exposure.vertices, 0);
+        // With the real limits it stops at what one operation may hold.
+        let (img, left) = read_counted(t.as_bytes(), Limits::default());
+        assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
+        let used = Budget::MAX_VERTICES - left.exposure.vertices;
+        assert!(used < MAX_HELD_VERTICES + 1_000, "{used}");
+    }
+
+    #[test]
+    fn macros_are_counted_while_they_are_evaluated() {
+        let limits = Limits {
+            macro_segments: 10_000,
+            macro_bytes: 100_000,
+            ..Limits::default()
+        };
+        let thermals = "7,0,0,99999,9999,1,0*".repeat(1_000);
+        let t = format!("{HEAD}%AMA*{thermals}%%ADD10A*%M02*");
+        let (img, left) = read_counted(t.as_bytes(), limits);
+        assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
+        assert_eq!(left.macro_segments, 0);
+        // It stopped long before the last of the 1 000 statements.
+        assert!(left.macro_bytes > 90_000, "{}", left.macro_bytes);
+        // Statements without a piece count too: 100 a time, 21 bytes each.
+        let mut t = format!("{HEAD}%AMA*{}%", "$1=1*".repeat(100));
+        for d in 10..110 {
+            write!(t, "%ADD{d}A*%").unwrap();
+        }
+        let (img, left) = read_counted((t + "M02*").as_bytes(), limits);
+        let hit = limits_hit(&img);
+        assert_eq!(hit.len(), 1, "{:?}", img.warnings);
+        assert!(hit[0].count > 40, "{hit:?}");
+        assert_eq!(left.macro_bytes, 0);
+    }
+
+    #[test]
+    fn draws_past_a_sweep_budget_only_cost_what_they_add() {
+        // 300 squares, all in one place.
+        let mut t = format!("{HEAD}%AMA*{}%%ADD10A*%D10*", "21,1,1,1,0,0,0*".repeat(300));
+        for _ in 0..2_000 {
+            t += "X1D01*X0D01*";
+        }
+        t += "M02*";
+        let limits = Limits {
+            convex_sweep_points: 10_000,
+            sweep: Budget::new(100_000),
+            ..Limits::default()
+        };
+        let (img, left) = read_counted(t.as_bytes(), limits);
+        assert_eq!(limits_hit(&img).len(), 2, "{:?}", img.warnings);
+        assert_eq!(left.sweep.vertices, 0);
+        // One body a draw, not 300, each with its path. A straight draw stays exact while the
+        // budget lasts.
+        assert!(img.items.len() >= 4_000, "{}", img.items.len());
+        assert!(img.items.len() <= 8_000, "{}", img.items.len());
+        assert_eq!(img.items.iter().filter(|i| i.path.is_some()).count(), 4_000);
+        for i in &img.items[..20] {
+            assert_eq!(
+                (i.shape.bbox().width(), i.shape.bbox().height()),
+                (1_000_100, 1_000_000)
+            );
+        }
+    }
+
+    #[test]
+    fn the_files_of_a_set_share_one_budget() {
+        let t = format!("{HEAD}%ADD10C,1*%%SRX10Y10I1J1*%D10*X0Y0D03*%SR*%M02*");
+        let mut budget = SetBudget(Limits {
+            items: 250,
+            ..Limits::default()
+        });
+        let read: Vec<(usize, usize)> = (0..4)
+            .map(|_| read_bytes_within(t.as_bytes(), &mut budget))
+            .map(|img| (img.items.len(), limits_hit(&img).len()))
+            .collect();
+        assert_eq!(read, [(100, 0), (100, 0), (50, 1), (0, 1)]);
+        // A set starts with four files' worth, and one file cannot take more than its own.
+        let mut budget = SetBudget::default();
+        assert_eq!(budget.0.items, 4 * MAX_ITEMS);
+        assert_eq!(
+            read_bytes_within(t.as_bytes(), &mut budget),
+            super::read(&t)
+        );
+        assert_eq!(budget.0.items, 4 * MAX_ITEMS - 100);
+        assert_eq!(budget.0.segments, 4 * MAX_SEGMENTS - 100);
     }
 }

@@ -126,7 +126,7 @@ diagnostic; an archive is refused.
 | Depth of aperture blocks | 32 | `MAX_BLOCK_DEPTH` |
 | Aperture scale | ±1000 | `MAX_APERTURE_SCALE` |
 | Vertices combined for exposure, per image or job | 50 000 000 | `Budget::MAX_VERTICES` |
-| Points swept for convex apertures, per image | 50 000 000 | `MAX_CONVEX_SWEEP_POINTS` |
+| Points swept for convex apertures, per image | 20 000 000 | `MAX_CONVEX_SWEEP_POINTS` |
 | Edges swept for other apertures, per image | 200 000 | `MAX_SWEEP_EDGES` |
 | Holes and slot pieces of one drill file | 1 000 000 | `excellon::MAX_HOLES` |
 | Netlist grid, pixels per layer | 16 000 000 | `MAX_PIXELS` |
@@ -138,6 +138,14 @@ diagnostic; an archive is refused.
 | Pieces and segments of one ODB++ symbol | 100 000 | `MAX_SYMBOL_SEGMENTS` |
 | Pieces and segments of all placed ODB++ symbols | 5 000 000 | `MAX_PLACED_SEGMENTS` |
 | Different messages of one code and file | 8 | `MAX_VARIANTS` |
+| Bytes of macro statements evaluated for one image | 50 000 000 | `MAX_MACRO_BYTES` |
+| Vertices of one boolean operation | 2 000 000 | `MAX_HELD_VERTICES` |
+| Points where edges meet, in one boolean operation | 1 000 000 | `MAX_CROSSINGS_AT_ONCE` |
+| The same, per image (exposure and draws apart) or job | 4 000 000 | `Budget::MAX_CROSSINGS` |
+| Pairs of edges looked at to find them, per image (apart) or job | 400 000 000 | `Budget::MAX_PAIRS` |
+| All limits of one image, for the Gerber files read with one `gerber::SetBudget` | 4 times | `SET_FILES` |
 
 - **1.1** Only `MAX_ITEMS`, `MAX_SEGMENTS`, `MAX_HOLES`, `MAX_UNPACKED` and `MAX_ENTRIES` are public. No limit can
   be changed by the caller.
+- **1.2** The limits on aperture geometry are asked before the work is done: vertices before a curve is
+  flattened, macro statements before they are evaluated, crossings before areas are combined.

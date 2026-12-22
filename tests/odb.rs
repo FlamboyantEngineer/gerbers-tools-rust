@@ -211,6 +211,28 @@ fn reads_a_file_tree() {
 }
 
 #[test]
+fn kicad_copper_thickness_is_not_a_weight_in_ounces() {
+    let mut files = demo_files();
+    for (path, data) in &mut files {
+        match path.as_str() {
+            "demo/misc/info" => *data = b"UNITS=MM\nODB_SOURCE=KiCad EDA\n".to_vec(),
+            "demo/steps/pcb/layers/top/attrlist" => {
+                *data = b"UNITS=MM\n.layer_dielectric=0.0350\n.copper_weight=35.0\n".to_vec();
+            }
+            _ => {}
+        }
+    }
+    let board = read_tree(&files).board.unwrap();
+    let top = board
+        .stackup
+        .iter()
+        .find(|e| e.layer == Some(Layer::TOP_COPPER))
+        .unwrap();
+    assert_eq!(top.thickness, 35_000);
+    assert_eq!(board.thickness, 1_500_000 + 35_000 + 2 * 34_798);
+}
+
+#[test]
 fn mask_thickness_and_blind_drill_depth_do_not_replace_a_missing_core() {
     let mut files = demo_files();
     files.retain(|(path, _)| path != "demo/steps/pcb/layers/core/attrlist");

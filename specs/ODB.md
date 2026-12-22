@@ -117,6 +117,8 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   an empty one, `odb.profile.missing` or `odb.profile.empty` warns.
 - **10.2** The stack-up comes from the matrix order and each layer's `attrlist`: `.copper_weight` (ounces, 34.8 µm
   each, 1 without it), `.layer_dielectric`, `.dielectric_constant`, `.loss_tangent`.
+  For `ODB_SOURCE=KiCad EDA`, use a positive `.layer_dielectric` in the layer's units for copper
+  thickness when present. KiCad 11 can put micrometres in the weight field of a metric job.
 - **10.3** It is kept only when there are dielectric layers and all have a thickness; the board thickness is then
   the sum of the copper, dielectric and mask thicknesses. If not, `THICKNESS` of a through drill
   layer's tool table counts, else 1.6 mm.

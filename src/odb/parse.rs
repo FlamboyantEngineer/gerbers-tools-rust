@@ -644,6 +644,7 @@ pub fn features(text: &str, default_units: Units, warnings: &mut Warnings) -> Fe
             "F" | "UNITS" | "U" | "ID" => continue,
             _ if line.starts_with("UNITS") || line.starts_with("ID=") => continue,
             _ => {
+                let tag: String = tag.chars().take(40).collect();
                 warnings.warn(
                     "odb.features.unknown-record",
                     format!("record `{tag}` is not a feature and is skipped"),

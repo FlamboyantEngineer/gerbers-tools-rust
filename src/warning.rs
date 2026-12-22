@@ -16,24 +16,34 @@ pub struct Warning {
     pub message: String,
     /// How many times it occurred (at least 1).
     pub count: usize,
+    /// How many more problems of the same code, with other messages, were not kept.
+    pub others: usize,
 }
 
 impl Warning {
     /// The message with the repeat count, for a diagnostic.
     pub fn text(&self) -> String {
+        let mut text = self.message.clone();
         if self.count > 1 {
-            format!("{} ({} times)", self.message, self.count)
-        } else {
-            self.message.clone()
+            text = format!("{text} ({} times)", self.count);
         }
+        if self.others > 0 {
+            text = format!("{text}; and {} more of this kind", self.others);
+        }
+        text
     }
 }
+
+/// Most different messages kept for one code. A message may quote the file (a D code, a record
+/// tag), so a damaged file could otherwise give one diagnostic per line.
+const MAX_VARIANTS: usize = 8;
 
 /// Collects warnings, merging identical ones.
 #[derive(Debug, Default)]
 pub(crate) struct Warnings {
     list: Vec<Warning>,
-    index: HashMap<(&'static str, String), usize>,
+    /// Where the entries of each code are in `list`, at most [`MAX_VARIANTS`].
+    index: HashMap<&'static str, Vec<usize>>,
 }
 
 impl Warnings {
@@ -60,15 +70,19 @@ impl Warnings {
     }
 
     fn add(&mut self, code: &'static str, severity: Severity, message: String, count: usize) {
-        if let Some(&i) = self.index.get(&(code, message.clone())) {
+        let kept = self.index.entry(code).or_default();
+        if let Some(&i) = kept.iter().find(|&&i| self.list[i].message == message) {
             self.list[i].count = self.list[i].count.saturating_add(count);
+        } else if let Some(&last) = kept.last().filter(|_| kept.len() >= MAX_VARIANTS) {
+            self.list[last].others = self.list[last].others.saturating_add(count);
         } else {
-            self.index.insert((code, message.clone()), self.list.len());
+            kept.push(self.list.len());
             self.list.push(Warning {
                 code,
                 severity,
                 message,
                 count,
+                others: 0,
             });
         }
     }
@@ -180,5 +194,24 @@ mod tests {
         let v = w.into_vec();
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].text(), "a (2 times)");
+    }
+
+    /// G7-11
+    #[test]
+    fn distinct_messages_of_one_code_are_capped() {
+        let mut w = Warnings::default();
+        for k in 0..100 {
+            w.warn("gerber.gerber.x", format!("value {k}"));
+        }
+        w.warn("gerber.gerber.x", "value 7");
+        w.warn("gerber.gerber.y", "other");
+        let v = w.into_vec();
+        assert_eq!(v.len(), MAX_VARIANTS + 1);
+        assert_eq!(v[0].text(), "value 0");
+        assert_eq!(
+            v[MAX_VARIANTS - 1].text(),
+            "value 7 (2 times); and 92 more of this kind"
+        );
+        assert_eq!(v[MAX_VARIANTS].text(), "other");
     }
 }

@@ -2106,6 +2106,15 @@ mod robustness_tests {
         assert_eq!(img.warnings.len(), 1);
         assert_eq!(img.warnings[0].count, 50);
         assert!(img.warnings[0].message.contains("D10"));
+        // A hundred of them are a few lines, not a hundred.
+        let mut text = String::from("%FSLAX24Y24*%%MOMM*%");
+        for d in 10..110 {
+            write!(text, "D{d}*X0Y0D03*").unwrap();
+        }
+        let img = read(&text);
+        assert!(img.warnings.len() < 10, "{:?}", img.warnings);
+        let all: usize = img.warnings.iter().map(|w| w.count + w.others).sum();
+        assert_eq!(all, 100);
     }
 }
 

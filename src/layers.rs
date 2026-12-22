@@ -481,6 +481,11 @@ pub(crate) fn from_name(name: &str) -> Option<Layer> {
     from_extension(ext).or_else(|| from_words(stem))
 }
 
+/// Whether an extension names a layer that is made on the board.
+pub(crate) fn is_board_image_extension(ext: &str) -> bool {
+    from_extension(&ext.to_ascii_lowercase()).is_some_and(is_board_image)
+}
+
 /// Copper, mask, silkscreen, paste, adhesive and assembly layers, as opposed to the
 /// mechanical and outline ones.
 fn is_board_image(layer: Layer) -> bool {

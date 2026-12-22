@@ -46,7 +46,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - name: Format
         working-directory: gerbers-tools-rust
-        run: cargo fmt --all --check
+        run: cargo fmt --check
       - name: Check cleanup behavior on disposable workspaces
         working-directory: gerbers-tools-rust
         run: python3 scripts/test_clean_build.py

@@ -114,7 +114,7 @@
 | `odb.profile.empty` | warning | A profile without an outline |
 | `odb.profile.missing` | warning | No profile |
 | `odb.symbols.recursive` | warning | A symbol that holds itself or nests too deep |
-| `odb.symbols.too-large` | warning | A symbol, or all placed ones, past a limit |
+| `odb.symbols.too-large` | warning | A symbol, or all placed ones with the package outlines, past a limit |
 | `odb.symbols.unknown` | warning | Symbols that are not known |
 | `odb.vias.shape` | warning | Via lands that are not round drawn as circles |
 | `odb.stackup.copper-weight` | note | A metric copper weight that can be ounces or micrometres |
@@ -153,7 +153,7 @@ diagnostic; an archive is refused.
 | Files of an archive | 500 000 | `odb::archive::MAX_ENTRIES` |
 | Depth of ODB++ symbols | 8 | `MAX_SYMBOL_DEPTH` |
 | Pieces and segments of one ODB++ symbol | 100 000 | `MAX_SYMBOL_SEGMENTS` |
-| Pieces and segments of all placed ODB++ symbols | 5 000 000 | `MAX_PLACED_SEGMENTS` |
+| Pieces and segments of all placed ODB++ user symbols and package outlines | 5 000 000 | `MAX_PLACED_SEGMENTS` |
 | Different messages of one code and file | 8 | `MAX_VARIANTS` |
 | Bytes of macro statements evaluated for one image | 50 000 000 | `MAX_MACRO_BYTES` |
 | Vertices of one boolean operation | 2 000 000 | `MAX_HELD_VERTICES` |
@@ -180,3 +180,6 @@ diagnostic; an archive is refused.
   `gerber.drill.limit`. A file is read only up to what the files before it left.
 - **1.3** The limits on aperture geometry are asked before the work is done: vertices before a curve is
   flattened, macro statements before they are evaluated, crossings before areas are combined.
+- **1.4** A record of an ODB++ job is a line, an attribute of a feature or a layer name of `eda/data`. A line, arc, pad,
+  text or barcode counts for two and a component for three, since they take more memory; a name or text of 200
+  bytes or more counts again each time it is copied. A job at this limit takes up to about 4 GB of memory.

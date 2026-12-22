@@ -129,10 +129,18 @@ struct Limits {
 }
 
 /// Most records read from the text files of one job, together: lines, attributes of features
-/// and layer names of `eda/data`. A record takes up to some 150 bytes of memory but can be two
-/// bytes of text that compress to nothing, so the byte limit alone does not bound the memory.
-/// Real boards have well below a million.
+/// and layer names of `eda/data`. A record can be two bytes of text that compress to nothing,
+/// so the byte limit alone does not bound the memory: measured with files of one kind of record
+/// at this limit, a job takes up to 4 GB. Real boards have well below a million.
 const MAX_RECORDS: usize = 10_000_000;
+/// What a feature (but a surface, which has more lines) counts for [`MAX_RECORDS`]: with what
+/// it adds to the board it takes up to 700 bytes, a line of a contour below 200.
+pub(crate) const FEATURE_RECORDS: usize = 2;
+/// What a component counts: it takes some 900 bytes.
+pub(crate) const COMPONENT_RECORDS: usize = 3;
+/// Bytes of a name or text that count as one more record each time it is copied. Real names
+/// are shorter and count nothing.
+const TEXT_PER_RECORD: usize = 200;
 /// Most comparisons, together, that find the island of a hole, the lands and holes of a pin or
 /// via and the negative features over a land. They search by place, so only odd files that
 /// put everything in one place come near this.
@@ -175,6 +183,13 @@ impl Quota {
             self.over.set((true, self.over.get().1));
         }
         left.is_some()
+    }
+
+    /// A copy of a text that many records can name, counted as a record for each
+    /// [`TEXT_PER_RECORD`] bytes; `None` when they are not left.
+    pub(crate) fn copy(&self, text: &str) -> Option<String> {
+        self.records(text.len() / TEXT_PER_RECORD)
+            .then(|| text.to_owned())
     }
 
     /// Takes `n` units of work; false when they are not left.
@@ -518,6 +533,15 @@ mod tests {
         let mut w = Warnings::default();
         let f = parse::features(&top, parse::Units::Mm, &quota, &mut w);
         assert!(f.items.len() <= 51, "{}", f.items.len());
+        // A pad counts for two and a component for three.
+        let quota = Quota::new(100, 0);
+        let pads = "P 0 0 0 P 0 0\n".repeat(100);
+        let f = parse::features(&pads, parse::Units::Mm, &quota, &mut w);
+        assert_eq!(f.items.len(), 50);
+        let quota = Quota::new(99, 0);
+        let parts = "CMP 0 0 0 0 N A B\n".repeat(100);
+        let (parts, _) = parse::components(&parts, parse::Units::Mm, &quota);
+        assert_eq!(parts.len(), 33);
         // One line can hold many attributes and one `LYR` record many layers.
         let quota = Quota::new(100, 0);
         let line = format!("P 0 0 0 P 0 0;{}", "1,".repeat(10_000));
@@ -527,6 +551,58 @@ mod tests {
         let line = format!("LYR {}", "a ".repeat(10_000));
         let eda = parse::eda(&line, parse::Units::Mm, &quota, &mut w);
         assert!(eda.layers.len() < 100);
+    }
+
+    /// What many components share is copied for each: a long name and a large outline do not
+    /// multiply without a bound.
+    #[test]
+    fn what_components_copy_is_bounded() {
+        const N: usize = 3_000;
+        let matrix = "STEP {\nCOL=1\nNAME=PCB\n}\nLAYER {\nROW=1\nTYPE=COMPONENT\n\
+            NAME=COMP_+_TOP\n}\nLAYER {\nROW=2\nTYPE=SIGNAL\nNAME=TOP\n}\n";
+        let read = |name: &str, outline: usize, attribute: &str| {
+            let eda = format!("UNITS=MM\nPKG {name}\n{}", "RC 0 0 1 1\n".repeat(outline));
+            let parts = format!("UNITS=MM\n@0 {attribute}\n&0 {attribute}\n")
+                + &"CMP 0 5 5 0 N J1 X ;0=0\n".repeat(N);
+            let files = [
+                ("matrix/matrix", matrix),
+                ("steps/pcb/layers/top/features", "UNITS=MM\n"),
+                ("steps/pcb/layers/comp_+_top/components", &parts),
+                ("steps/pcb/eda/data", &eda),
+            ];
+            let files = files.map(|(path, text)| OdbFile {
+                path,
+                data: text.as_bytes(),
+            });
+            let limits = Limits {
+                records: 100_000,
+                ..Limits::default()
+            };
+            read_limited("job", &files, &Options::default(), limits).unwrap()
+        };
+        let d = read("SO8", 3, ".a");
+        for code in ["odb.job.too-large", "odb.symbols.too-large"] {
+            assert_eq!(count(&d, code), 0, "{:?}", d.diagnostics);
+        }
+        let board = d.board.unwrap();
+        assert_eq!((board.components.len(), board.graphics.len()), (N, 3 * N));
+        let long = "x".repeat(100_000);
+        for d in [read(&long, 0, ".a"), read("SO8", 0, &long)] {
+            assert_eq!(count(&d, "odb.job.too-large"), 1, "{:?}", d.diagnostics);
+            let parts = d.board.unwrap().components;
+            let copies = parts.iter().filter(|c| c.footprint == long).count();
+            assert!(copies < 250, "{copies}");
+        }
+        // 3 000 times 2 000 rectangles of five would be 30 million.
+        let d = read("SO8", 2_000, ".a");
+        assert_eq!(count(&d, "odb.symbols.too-large"), 1, "{:?}", d.diagnostics);
+        let board = d.board.unwrap();
+        assert_eq!(board.components.len(), N);
+        assert!(
+            board.graphics.len() <= 1_000_000,
+            "{}",
+            board.graphics.len()
+        );
     }
 
     /// GO8-10: holes and lands that all lie in one place end at the work limit, and none of

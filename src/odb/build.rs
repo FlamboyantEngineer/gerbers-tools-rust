@@ -26,8 +26,8 @@ const MAX_SYMBOL_DEPTH: usize = 8;
 /// Most geometry (pieces plus their outline segments) one expanded user symbol may hold:
 /// nesting multiplies the pieces at every level, so a few kilobytes could make millions.
 const MAX_SYMBOL_SEGMENTS: usize = 100_000;
-/// Most geometry (pieces plus their outline segments) the user symbols placed on one board
-/// may add, so that many placements of a large symbol stay bounded too. A standard symbol has
+/// Most geometry (pieces plus their outline segments) the user symbols and package outlines
+/// placed on one board may add, so that many placements of a large one stay bounded too. A standard symbol has
 /// a bounded size, so its placements are linear in the input and not counted.
 const MAX_PLACED_SEGMENTS: usize = 5_000_000;
 /// Line width of the ODB++ standard font at width factor 1: 12 mil.
@@ -282,14 +282,18 @@ impl Symbols<'_, '_> {
         if !self.user.contains(name) {
             return true;
         }
-        let cost = pieces_cost(pieces);
+        self.charge_segments(pieces_cost(pieces))
+    }
+
+    /// Takes geometry that is copied to the board at every place it is used.
+    fn charge_segments(&mut self, cost: usize) -> bool {
         if cost > self.placed_left {
             self.placed_left = 0;
             self.warnings.warn(
                 "odb.symbols.too-large",
                 format!(
-                    "symbols placed on the board add more than {MAX_PLACED_SEGMENTS} pieces and \
-                     segments; the rest are not drawn"
+                    "symbols and package outlines placed on the board add more than \
+                     {MAX_PLACED_SEGMENTS} pieces and segments; the rest are not drawn"
                 ),
             );
             return false;
@@ -1065,7 +1069,15 @@ pub(crate) fn read(
                 package: c.package,
                 toeprints: c.pins.clone(),
             });
-            add_component(&mut board, &eda, c, bottom, units, &mut warnings);
+            add_component(
+                &mut board,
+                &eda,
+                c,
+                bottom,
+                units,
+                &mut symbols,
+                &mut warnings,
+            );
         }
     }
 
@@ -1898,6 +1910,7 @@ fn add_component(
     c: Comp,
     bottom: bool,
     units: Units,
+    symbols: &mut Symbols<'_, '_>,
     warnings: &mut Warnings,
 ) {
     let package = c.package.and_then(|i| eda.packages.get(i));
@@ -1938,7 +1951,9 @@ fn add_component(
     let component = Component {
         designator: c.name,
         value,
-        footprint: package.map(|p| p.name.clone()).unwrap_or_default(),
+        footprint: package
+            .and_then(|p| symbols.job.quota.copy(&p.name))
+            .unwrap_or_default(),
         library: None,
         position: c.at,
         rotation,
@@ -1952,7 +1967,10 @@ fn add_component(
         board_only: false,
     };
     let id = board.components.len();
-    if let Some(p) = package {
+    if let Some(p) = package
+        && !p.outline.is_empty()
+        && symbols.charge_segments(p.outline.iter().map(|c| c.segments.len() + 1).sum())
+    {
         for contour in &p.outline {
             let shape = Shape::Polygon(Polygon::simple(if top_view {
                 contour.mapped(|q| component.local_to_board(Point::new(q.x, -q.y)), false)
@@ -1970,11 +1988,10 @@ fn add_component(
                 keepout: None,
             });
         }
-        if !p.outline.is_empty()
-            && !board
-                .layers
-                .iter()
-                .any(|l| l.layer == Layer::Fabrication(side))
+        if !board
+            .layers
+            .iter()
+            .any(|l| l.layer == Layer::Fabrication(side))
         {
             board.layers.push(LayerInfo {
                 layer: Layer::Fabrication(side),

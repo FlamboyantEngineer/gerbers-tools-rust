@@ -10,7 +10,7 @@ use ecad_model::geometry::{
     BBox, Contour, Coord, NM_PER_MIL, NM_PER_MM, PathSegment, Point, Polygon, signed_area,
 };
 
-use super::Quota;
+use super::{COMPONENT_RECORDS, FEATURE_RECORDS, Quota};
 use crate::warning::{NM_PER_INCH, Warnings, finite, point};
 
 /// The unit system of one file.
@@ -801,6 +801,11 @@ pub fn features(
             }
             _ => {}
         }
+        if matches!(word_iter(line).next(), Some("L" | "P" | "A" | "T" | "B"))
+            && !quota.records(FEATURE_RECORDS - 1)
+        {
+            break;
+        }
         let (head, attrs) = split_attrs(line, quota);
         let w = words(head);
         let Some(&tag) = w.first() else {
@@ -1253,6 +1258,9 @@ pub fn components(text: &str, default_units: Units, quota: &Quota) -> (Vec<Comp>
         let w = words(head);
         match w.first().copied() {
             Some("CMP") => {
+                if !quota.records(COMPONENT_RECORDS - 1) {
+                    break;
+                }
                 let n = |i: usize| num(w.get(i));
                 let (Some(x), Some(y)) = (n(2), n(3)) else {
                     out.push(Comp {
@@ -1281,7 +1289,7 @@ pub fn components(text: &str, default_units: Units, quota: &Quota) -> (Vec<Comp>
                     attributes: attrs
                         .list
                         .iter()
-                        .filter_map(|(i, v)| Some((names.get(i)?.clone(), v.clone())))
+                        .filter_map(|(i, v)| Some((quota.copy(names.get(i)?)?, v.clone())))
                         .collect(),
                     id: attrs.id.clone(),
                     pins: Vec::new(),
@@ -1323,7 +1331,7 @@ pub fn components(text: &str, default_units: Units, quota: &Quota) -> (Vec<Comp>
             if let Some(s) = v.as_deref().and_then(|s| s.parse::<usize>().ok())
                 && let Some(text) = strings.get(&s)
             {
-                *v = Some(text.clone());
+                *v = quota.copy(text);
             }
         }
     }

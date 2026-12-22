@@ -214,7 +214,7 @@ fn tar_entries(bytes: &[u8], mut file: impl FnMut(String, &[u8])) -> Result<(), 
     while at + 512 <= bytes.len() {
         let h = &bytes[at..at + 512];
         if h.iter().all(|&b| b == 0) {
-            break;
+            return Ok(());
         }
         let size = tar_size(&h[124..136]).ok_or_else(|| damaged("tar: bad size field"))?;
         let size = usize::try_from(size).map_err(|_| damaged("tar: entry too large"))?;
@@ -231,7 +231,9 @@ fn tar_entries(bytes: &[u8], mut file: impl FnMut(String, &[u8])) -> Result<(), 
             b'g' => {}
             b'0' | 0 | b'7' => {
                 let mut name = c_string(&h[0..100]);
-                if &h[257..262] == b"ustar" {
+                // Only a POSIX header has a prefix. GNU's magic is `ustar  \0`, and an
+                // incremental GNU archive keeps the access and change times there.
+                if &h[257..263] == b"ustar\0" {
                     let prefix = c_string(&h[345..500]);
                     if !prefix.is_empty() {
                         name = format!("{prefix}/{name}");
@@ -258,6 +260,13 @@ fn tar_entries(bytes: &[u8], mut file: impl FnMut(String, &[u8])) -> Result<(), 
             }
         }
         at = data_start + size.div_ceil(512) * 512;
+    }
+    // Less than a header is left: a file cut inside one, unless it is only padding.
+    if bytes
+        .get(at..)
+        .is_some_and(|rest| rest.iter().any(|&b| b != 0))
+    {
+        return Err(damaged("tar: archive is cut short"));
     }
     Ok(())
 }

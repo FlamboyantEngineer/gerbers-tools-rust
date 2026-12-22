@@ -177,16 +177,19 @@ fn is_test_record(code: &str) -> bool {
     )
 }
 
-/// Whether `text` looks like an IPC-D-356 netlist: its first records are `C` comments, `P`
-/// parameters or three-digit record codes, and at least one is a test or conductor record.
+/// The lines of a file, whatever its line ends: LF, CR LF or CR alone. Empty ones are left out.
+fn lines(text: &str) -> impl Iterator<Item = &str> + Clone {
+    text.split(['\n', '\r'])
+        .map(|l| l.trim_end_matches([' ', '\t']))
+        .filter(|l| !l.is_empty())
+}
+
+/// Whether `text` looks like an IPC-D-356 netlist: its records up to the first test or conductor
+/// record are `C` comments, `P` parameters or three-digit record codes. The first line that is
+/// none of these ends the search, and any number of parameters (`NNAME` aliases) may come first.
 pub fn is_netlist(text: &str) -> bool {
     let text = strip_bom_str(text);
-    for line in text
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.is_empty())
-        .take(200)
-    {
+    for line in lines(text) {
         let b = line.as_bytes();
         if b.starts_with(b"999") {
             break;
@@ -216,15 +219,12 @@ pub fn read(text: &str) -> Netlist {
     let text = strip_bom_str(text);
     let mut warnings = Warnings::default();
     let mut units = None;
+    let mut unknown_units: Vec<&str> = Vec::new();
     let mut aliases: HashMap<String, String> = HashMap::new();
     let mut raw: Vec<Raw> = Vec::new();
     // Lines are read first, then numbers scaled: `UNITS` may come after a record in a
     // hand-edited file, and the standard allows only one.
-    let records = text
-        .lines()
-        .take_while(|l| !l.starts_with("999"))
-        .map(|l| l.trim_end_matches(['\r', ' ', '\t']))
-        .filter(|l| !l.is_empty());
+    let records = lines(text).take_while(|l| !l.starts_with("999"));
     for line in records.clone() {
         if let Some(rest) = line.strip_prefix('P').filter(|r| r.starts_with(' ')) {
             let rest = rest.trim();
@@ -248,10 +248,7 @@ pub fn read(text: &str) -> Netlist {
                     Some(u) => {
                         units.get_or_insert(u);
                     }
-                    None => warnings.warn(
-                        "gerber.netlist.units",
-                        format!("unknown UNITS value `{value}`; inches are assumed"),
-                    ),
+                    None => unknown_units.push(value),
                 }
             } else if key.starts_with("NNAME") && !value.is_empty() {
                 // KiCad 11 writes e.g. "P  NNAMEM0000 <name>" but uses M0000
@@ -267,6 +264,18 @@ pub fn read(text: &str) -> Netlist {
             }
         }
     }
+    // A later record may have named the units.
+    let used = match units {
+        None => "inches are assumed",
+        Some(Units::Millimetre) => "the millimetres of another record are used",
+        Some(Units::Inch | Units::InchRadian) => "the inches of another record are used",
+    };
+    for value in unknown_units {
+        warnings.warn(
+            "gerber.netlist.units",
+            format!("unknown UNITS value `{value}`; {used}"),
+        );
+    }
     let units = units.unwrap_or_else(|| {
         warnings.info(
             "gerber.netlist.units",
@@ -277,6 +286,8 @@ pub fn read(text: &str) -> Netlist {
     let scale = units.nm();
     // Coordinates are modal through continuation records.
     let mut modal = (0i64, 0i64);
+    // Whether the last conductor or outline line ended with the `*` that starts a new path.
+    let mut star = false;
     // Scan again instead of keeping a second vector of every record. A
     // parameter after the program terminator must not affect this netlist.
     for line in records {
@@ -295,13 +306,9 @@ pub fn read(text: &str) -> Netlist {
             continue;
         }
         let code = &line[..3];
-        let field = |from: usize, to: usize| -> &str {
-            line.get(from.min(line.len())..to.min(line.len()))
-                .unwrap_or("")
-                .trim()
-        };
+        let columns = Columns::of(line, is_test_record(code));
         match code {
-            code if is_test_record(code) => match test_point(line, code, scale, units) {
+            code if is_test_record(code) => match test_point(&columns, code, scale, units) {
                 Some(p) => raw.push(Raw::Point(p)),
                 None => warnings.warn(
                     "gerber.netlist.bad-record",
@@ -309,26 +316,22 @@ pub fn read(text: &str) -> Netlist {
                 ),
             },
             "378" | "389" => {
+                let data = columns.from(17);
+                star = data.ends_with('*');
                 let mut paths = Vec::new();
                 modal = (0, 0);
-                let (layer, width) = path_data(
-                    line.get(17..).unwrap_or(""),
-                    true,
-                    code == "389",
-                    scale,
-                    &mut modal,
-                    &mut paths,
-                );
+                let (layer, width) =
+                    path_data(data, true, code == "389", scale, &mut modal, &mut paths);
                 if code == "378" {
                     raw.push(Raw::Conductor(Conductor {
-                        net: Some(field(3, 17).to_owned()),
+                        net: Some(columns.field(3, 17).to_owned()),
                         layer,
                         width,
                         paths,
                     }));
                 } else {
                     raw.push(Raw::Outline(Outline {
-                        kind: field(3, 17).to_owned(),
+                        kind: columns.field(3, 17).to_owned(),
                         paths,
                     }));
                 }
@@ -345,19 +348,16 @@ pub fn read(text: &str) -> Netlist {
                         continue;
                     }
                 };
+                let data = columns.from(17).trim();
+                if data.is_empty() {
+                    continue;
+                }
                 let mut more = Vec::new();
-                path_data(
-                    line.get(17..).unwrap_or(""),
-                    false,
-                    code == "089",
-                    scale,
-                    &mut modal,
-                    &mut more,
-                );
+                path_data(data, false, code == "089", scale, &mut modal, &mut more);
                 // A continuation goes on with the last path unless it starts a new one.
-                let starts_new = line
-                    .get(17..)
-                    .is_some_and(|t| t.trim_start().starts_with('*'));
+                let starts_new = star || data.starts_with('*');
+                // `*` alone, or a field that is no coordinate, starts nothing yet.
+                star = data.ends_with('*') || starts_new && more.is_empty();
                 let mut more = more.into_iter();
                 if !starts_new
                     && let Some(last) = paths.last_mut()
@@ -451,25 +451,110 @@ fn tags(text: &str) -> Vec<Tag> {
     out
 }
 
-fn test_point(line: &str, code: &str, scale: f64, units: Units) -> Option<TestPoint> {
-    let field = |from: usize, to: usize| -> String {
-        line.get(from.min(line.len())..to.min(line.len()))
-            .unwrap_or("")
-            .trim()
-            .to_owned()
+/// Byte offset of a column (from 0): one column is one character, or one byte. Past the end it
+/// is the length.
+fn column(text: &str, n: usize, bytes: bool) -> usize {
+    if bytes || text.is_ascii() {
+        text.floor_char_boundary(n)
+    } else {
+        text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)
+    }
+}
+
+/// A record by its columns. Characters outside ASCII (`µ`, `Ω`, accents) take one column each,
+/// but some writers fill the fields up by the bytes of UTF-8. The blanks of the layout tell.
+struct Columns<'a> {
+    line: &'a str,
+    bytes: bool,
+}
+
+impl<'a> Columns<'a> {
+    fn of(line: &'a str, test_record: bool) -> Self {
+        let fits = |bytes| {
+            let at = |n| line[column(line, n, bytes)..].chars().next();
+            let blank = |n| at(n).is_none_or(|c| c == ' ');
+            if test_record {
+                (17..20).all(blank) && (blank(26) || at(26) == Some('-'))
+            } else {
+                blank(17)
+            }
+        };
+        Self {
+            line,
+            bytes: !line.is_ascii() && !fits(false) && fits(true),
+        }
+    }
+
+    /// The text from a column on.
+    fn from(&self, n: usize) -> &'a str {
+        &self.line[column(self.line, n, self.bytes)..]
+    }
+
+    /// The text in the columns `from..to`, without blanks around it.
+    fn field(&self, from: usize, to: usize) -> &'a str {
+        let text = self.from(from);
+        text[..column(text, to - from, self.bytes)].trim()
+    }
+}
+
+/// Whether the text from column 32 of a test record on is the fixed layout: blanks or `M`, then
+/// a hole or an access field, or nothing. Otherwise a pin longer than its four columns goes on.
+fn is_layout(text: &str) -> bool {
+    let after_m = text.strip_prefix('M').unwrap_or(text);
+    let b = after_m.as_bytes();
+    let hole = |b: &[u8]| {
+        // `D` and four columns, padded with zeros or blanks.
+        b.first() == Some(&b'D')
+            && b.get(1..5).is_some_and(|n| {
+                let digits = n.trim_ascii_start();
+                !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+            })
     };
+    let access =
+        |b: &[u8]| matches!(b, [b'A', a, c, b'X', ..] if a.is_ascii_digit() && c.is_ascii_digit());
+    let plated_access = matches!(b.first(), Some(b'P' | b'U')) && b.get(1..).is_some_and(access);
+    b.first().is_none_or(|&c| c == b' ' || c == b'\t') || hole(b) || access(b) || plated_access
+}
+
+fn test_point(columns: &Columns<'_>, code: &str, scale: f64, units: Units) -> Option<TestPoint> {
     let to_nm = |v: i64| to_coord(v as f64 * scale);
     // A reference designator longer than its six columns pushes the rest along: find the
     // dash that ends it.
-    let offset = match line.as_bytes().get(26) {
-        Some(b'-' | b' ') | None => 0,
-        Some(_) => line
-            .get(26..)
-            .and_then(|t| t.split(' ').next())
+    let from_dash = columns.from(26);
+    let dash = if from_dash.starts_with(['-', ' ']) {
+        0
+    } else {
+        from_dash
+            .split(' ')
+            .next()
             .and_then(|t| t.find('-'))
-            .unwrap_or(0),
+            .unwrap_or(0)
     };
-    let tail = line.get(31 + offset..).unwrap_or("");
+    let refdes = {
+        let start = columns.from(20);
+        start[..start.len() - from_dash.len() + dash].trim()
+    };
+    let mut from_pin = from_dash[dash..].chars();
+    from_pin.next();
+    let from_pin = from_pin.as_str();
+    // Pins can be `+` or `-` (Eagle's polarised capacitors).
+    let (pin, tail) = from_pin.split_at(column(from_pin, 4, columns.bytes));
+    // A pin longer than its four columns goes on to the next blank, if the position is after it.
+    let (pin, tail) = if !pin.is_empty() && !pin.ends_with([' ', '\t']) && !is_layout(tail) {
+        let more = tail.find([' ', '\t']).unwrap_or(tail.len());
+        let has = |letter| {
+            tags(&tail[more..])
+                .iter()
+                .any(|t| t.letter == letter && t.value.is_some())
+        };
+        if has(b'X') && has(b'Y') {
+            (&from_pin[..pin.len() + more], &tail[more..])
+        } else {
+            (pin, tail)
+        }
+    } else {
+        (pin, tail)
+    };
     let midpoint = tail.starts_with('M');
     let tail = if midpoint { &tail[1..] } else { tail };
     let mut hole = None;
@@ -537,10 +622,9 @@ fn test_point(line: &str, code: &str, scale: f64, units: Units) -> Option<TestPo
     let sx = sx.unwrap_or(0);
     Some(TestPoint {
         kind: code.parse().unwrap_or(0),
-        net: Some(field(3, 17)),
-        refdes: field(20, 26 + offset),
-        // Pins can be `+` or `-` (Eagle's polarised capacitors).
-        pin: field(27 + offset, 31 + offset),
+        net: Some(columns.field(3, 17).to_owned()),
+        refdes: refdes.to_owned(),
+        pin: pin.trim().to_owned(),
         midpoint,
         hole,
         access,

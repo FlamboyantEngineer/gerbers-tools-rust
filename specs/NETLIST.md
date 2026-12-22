@@ -6,20 +6,25 @@ connected copper and names it.
 
 ## GT-IPC-1 Records
 
-- **1.1** Records are lines with fixed columns, read up to `999`. `C` lines are comments.
+- **1.1** Records are lines with fixed columns, read up to `999`. `C` lines are comments. A line ends with LF,
+  CR LF or CR. A file is a netlist when only `C`, `P` and numbered records come before its first test or
+  conductor record, however many they are. A column is a character; a line whose fields are filled up by
+  the bytes of UTF-8 is told by its blank columns.
 - **1.2** `P  UNITS`: `CUST 0` or `CUST` 0.0001 inch, `CUST 1` or `SI` 0.001 mm, `CUST 2` 0.0001 inch with angles
   in radians. Without a record: inches, with a note. An unknown or a second, different value gives
-  `gerber.netlist.units`; the first one is used.
+  `gerber.netlist.units`; the first known one is used, and the message says which.
 - **1.3** `P  NNAME<n>` gives the full name for the short one in the net field; KiCad's `NNAMEM0000` for `M0000`
   too. Other parameters are ignored.
 - **1.4** `317`, `307`, `327`, `367` and their `0xx` forms are test points: net (columns 4 to 17), reference (21
   to 26), pin (28 to 31), `M` for a mid-net point (32). Then, by letter and in any column: `D` hole diameter
   with `P` or `U`, `A` access side, `X` `Y` position, a second `X` `Y` size, `R` rotation, `S` mask, and
   `L<a>L<b>` the layers of a blind or buried via. A long reference may push the rest to the right.
+  A pin that fills its columns and goes on, with something other than `M`, `D` and four columns, or `A<nn>X`,
+  goes on to the next blank, if the position comes after it.
 - **1.5** A test point without a position is skipped with `gerber.netlist.bad-record`, as is a line that cannot
   be read and a continuation of nothing. A size without Y takes its X.
 - **1.6** `378` and `078` are conductors: net, layer, width and paths. Coordinates keep the last X or Y; a space
-  goes on, `*` starts a new path.
+  goes on, `*` starts a new path, also at the end of a line for the line that continues it.
 - **1.7** `389` and `089` are outlines, by kind: `BOARD_EDGE`, `PANEL_EDGE`, …
 - **1.8** `099` is skipped; another number gives `gerber.netlist.unknown-record`.
 - **1.9** An empty net name and `N/C` mean no net.

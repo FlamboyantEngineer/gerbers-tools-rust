@@ -47,8 +47,3 @@ Code: `src/groups.rs`. `group_files` finds the boards among many paths; `read_gr
   none of whose files is given.
 - **4.3** `read_group_with_test_points` returns every point of the netlists, at the positions of the file, with
   the net names of the board (GT-NET-6).
-
-## Known gaps
-
-- `F_Silk` and `B_Silk` name a layer (GT-LAYER-3.2) but are not taken off to find the board name, so such a file
-  can end up in a group of its own.

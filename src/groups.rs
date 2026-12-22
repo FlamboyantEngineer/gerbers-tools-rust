@@ -160,6 +160,7 @@ fn board_name_of_layer(path: &str) -> &str {
             | "npth"
             | "drill"
             | "outline"
+            | "profile"
             | "top"
             | "bottom"
             | "roundholes"
@@ -177,8 +178,8 @@ fn board_name_of_layer(path: &str) -> &str {
     match (prev.as_str(), last.as_str()) {
         (
             _,
-            "cu" | "mask" | "paste" | "silks" | "silkscreen" | "fab" | "crtyd" | "courtyard"
-            | "adhes" | "adhesive",
+            "cu" | "mask" | "paste" | "silk" | "silks" | "silkscreen" | "fab" | "crtyd"
+            | "courtyard" | "adhes" | "adhesive",
         ) if layer => base,
         ("edge", "cuts")
         | ("user", "drawings" | "comments" | "eco1" | "eco2")

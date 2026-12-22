@@ -530,3 +530,39 @@ fn fabrication_extensions_are_public_and_do_not_overlap() {
     }
     assert!(!lists.iter().any(|f| f("kicad_pcb") || f("")));
 }
+
+/// GT-GROUP-1.3: every name part that names a layer comes off the board name, so two boards in
+/// one folder stay two groups.
+#[test]
+fn layer_name_parts_are_no_part_of_the_board_name() {
+    for layer in [
+        "F_Cu",
+        "In1_Cu",
+        "B_Mask",
+        "F_Silk",
+        "B_Silk",
+        "F_SilkS",
+        "F_Silkscreen",
+        "B_Paste",
+        "F_Fab",
+        "B_CrtYd",
+        "F_Courtyard",
+        "F_Adhes",
+        "B_Adhesive",
+        "Edge_Cuts",
+        "Margin",
+        "Outline",
+        "Profile",
+        "Dwgs_User",
+        "User_Comments",
+        "User_3",
+    ] {
+        let paths: Vec<String> = ["a", "b"]
+            .iter()
+            .flat_map(|board| [format!("{board}-B_Cu.gbr"), format!("{board}-{layer}.gbr")])
+            .collect();
+        let groups = group_files(&paths, |_| None);
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"], "{layer}");
+    }
+}

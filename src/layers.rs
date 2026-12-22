@@ -81,6 +81,30 @@ pub fn is_gerber_extension(extension: &str) -> bool {
         || numbered("g", false)
 }
 
+/// Whether an extension (without its leading dot) is one that Excellon drill files use, as
+/// gerbview lists them. That includes `txt` (Altium NC drill), a generic extension:
+/// [`crate::group_files`] only takes such a file beside artwork of the same board.
+pub fn is_drill_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "drl" | "xln" | "exc" | "drd" | "txt" | "txt_drl" | "nc" | "tap" | "xnc"
+    )
+}
+
+/// Whether an extension (without its leading dot) is one of an IPC-D-356 netlist: KiCad's
+/// `d356`, Altium's `ipc`, and the generic ones.
+pub fn is_netlist_extension(extension: &str) -> bool {
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "ipc" | "d356" | "356" | "ipc356" | "ipcd356"
+    )
+}
+
+/// Whether an extension (without its leading dot) is that of a Gerber job file (`gbrjob`).
+pub fn is_job_extension(extension: &str) -> bool {
+    extension.eq_ignore_ascii_case("gbrjob")
+}
+
 /// Identifies a file from its contents (X2 attributes first) and then its name.
 pub fn identify(name: &str, text: &str) -> FileKind {
     identify_with(name, text, None)

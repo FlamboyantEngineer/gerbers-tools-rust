@@ -503,3 +503,30 @@ fn job_attaches_gerber_drill_files() {
     let board = read_group(&sources).unwrap().board.unwrap();
     assert_eq!(board.holes.len(), 2);
 }
+
+/// G7-14: the extension lists behind [`group_files`], for callers that classify files.
+#[test]
+fn fabrication_extensions_are_public_and_do_not_overlap() {
+    use gerber_tools::layers::{
+        is_drill_extension, is_gerber_extension, is_job_extension, is_netlist_extension,
+    };
+    let lists = [
+        is_gerber_extension,
+        is_drill_extension,
+        is_netlist_extension,
+        is_job_extension,
+    ];
+    for (extension, list) in [
+        ("GTL", 0),
+        ("gm12", 0),
+        ("DRL", 1),
+        ("txt", 1),
+        ("D356", 2),
+        ("ipc", 2),
+        ("GbrJob", 3),
+    ] {
+        let hits: Vec<usize> = (0..lists.len()).filter(|&i| lists[i](extension)).collect();
+        assert_eq!(hits, [list], "{extension}");
+    }
+    assert!(!lists.iter().any(|f| f("kicad_pcb") || f("")));
+}

@@ -1,88 +1,119 @@
 # Gerber Tools Rust
 
-Reads fabrication outputs into the same `ecad-model` board the KiCad and Altium readers
-produce, so the 2D and 3D viewers show a Gerber set like any other board.
+[![CI](https://github.com/FlamboyantEngineer/gerbers-tools-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/FlamboyantEngineer/gerbers-tools-rust/actions/workflows/ci.yml)
 
-- Gerber RS-274X and X2: format and unit commands, standard and macro apertures (with
-  variables and expressions), block apertures, step and repeat, regions, arcs in single and
-  multi quadrant mode, polarity (clear shapes stay as clear graphics; exposure off inside a
-  macro is resolved within the aperture), mirroring, rotation and scaling of apertures, X2 file
-  and object attributes (layer function, net names, file polarity), also written as
-  `G04 #@!` comments. Draws with obround, polygonal, holed, macro and block apertures
-  and arcs with rectangular apertures show the area swept by the transformed aperture.
-  The reader reports when the sweep budget of macro and block apertures limits a draw to
-  its endpoints.
-  A draw with a zero-size aperture carries no image: its path is stored
-  not stroked (negative `Stroke.width`), never as a hairline.
-- Input is read as bytes: a byte order mark is skipped and nothing outside ASCII can make the
-  reader fail. Expansion is bounded (step and repeat, nested blocks, macro expressions, and the
-  vertices an image and its macro apertures hold), with a diagnostic when a limit is hit.
-  Diagnostics use `gerber.<gerber|drill|layers|netlist>.<name>` codes, one per kind with a
-  count (at most eight per code and file when the messages quote the file).
-- Excellon drill files: units and zero suppression (with the generator's default and a note
-  when undeclared; when such a file's holes fall outside the artwork, the decimal point is
-  moved by one or two places to the reading that fits, with a note), tool tables, plating per tool, repeat codes, slots (`G85`), routed lines and
-  arcs, and the layer pair of blind and buried drill files. A pair read only from an
-  Allegro-style name (`board-1-2.drl`) is kept when the set's copper has both layers, so a
-  date or a revision in a name does not add layers. KiCad suffixes such as
-  `-front-in1` and `-in2-back` supply the pair when attributes are absent. Gerber X2 drill
-  arcs and Excellon routed arcs both become chains of slots. When both files describe
-  the same hole or slot on the same copper span, the Excellon entry takes precedence.
-- Layer identification from X2 `FileFunction`, then KiCad, Protel/Altium, Eagle and OrCAD
-  Layout file names.
-  Altium's descriptive `_Copper_Signal_*` files in `Gerber` can be grouped with matching
-  drill and testpoint files in the sibling `NC Drill` and `Test Points` directories.
-- Gerber job files (`.gbrjob`) with ordered layer functions and companion drills.
-  Call `group_files` to discover sets from workspace-relative paths, then `read_group`
-  with the documents in one group to load its artwork and drills.
-  Use `read_group_with_test_points` to also get the IPC-D-356 points with the
-  same net names as the copper, including resolved KiCad X2 abbreviations.
-- The outline layer is assembled into board outlines and cut-outs; its drawings stay on the
-  board outline layer too. An outline that does not close is reported.
-- IPC-D-356 and IPC-D-356A netlists (`.ipc`, `.d356`, `.356`, or any file that reads as one)
-  give the copper artwork its nets, so net highlighting and the net checks work on a Gerber-only
-  board. The reader joins copper that overlaps or touches on each positive layer (rasterised,
-  so clear items erase), joins layers through plated holes, and seeds the islands with the
-  netlist's pad and via positions (`317`/`327` records, `NNAME` aliases for long names) and
-  conductor vertices (`378`). An island gets a net only when it touches exactly one; more is
-  reported as a short. A netlist that is shifted or mirrored against the artwork is lined up
-  by matching its points to pads and holes, with a note. `BOARD_EDGE` outlines (`389`) supply
-  the board outline when there is no profile layer. `gerber_tools::ipc356::read` gives the
-  records themselves (designators, pins, access side, hole sizes). Negative planes get no nets.
-  Embedded pads can name an inner layer, and plated slots connect lands at their centre.
-  For KiCad artwork with X2 net names, an abbreviated IPC name uses the full X2 spelling
-  when the names correspond one-to-one on the same copper. Without X2, names keep the
-  spelling available in the IPC file.
-- Each copper file gets its own layer; negative planes (`FilePolarity`, `.GP<n>`) are listed
-  in `Board::negative_planes`.
+A Rust library that reads the files a circuit board is made from: Gerber artwork, Excellon drill
+files, IPC-D-356 netlists and ODB++ jobs. It returns one board model with layers, holes, outline and nets,
+the same [`ecad-model`](https://github.com/FlamboyantEngineer/pcb-viewer-rust) board that the
+KiCad and Altium readers of this family produce, and a list of everything it could not read or had to
+guess. It works on bytes in memory, has no unsafe code and also runs in a browser (WebAssembly). It does not write
+files.
 
-- ODB++ jobs (`gerber_tools::odb`): a `.tgz`, `.tar`, `.zip` or an unpacked tree, read from
-  memory only (no file system, so it runs on the web), with feature files compressed by gzip
-  or Unix `compress` (`features.z`). Contents that do not match their gzip or zip checksum are
-  refused, and an archive, like the compressed files of one job together, unpacks to at most
-  1 GiB. The matrix gives the layers in stack order (copper,
-  mask, paste, silkscreen on the side they lie on, drill and rout layers, documents as user
-  layers; misc-context layers are skipped with a note) and negative copper planes. Every
-  feature is read (lines, arcs, pads, surfaces, text) with the standard symbols (round,
-  square, rectangles with rounded or chamfered corners, ovals, donuts, octagons, hexagons,
-  thermals, moiré and more) and user symbols from `symbols/`. `eda/data` gives the nets and
-  says which copper is a component pin (a pad of that component, with its drill), a via (a
-  via spanning its drill layer), a trace (tracks) or a plane (zones). Components come from
-  `comp_+_top`/`comp_+_bot` with their properties, height and package outlines; the board
-  outline from the step profile; plating from the drill tool tables; the stack-up from the
-  layer attributes. Diagnostics use `odb.<area>.<name>` codes.
+<img src="docs/images/board-top.webp" width="587" alt="A round clock board and a USB board in one panel, seen from the top: red top copper, blue bottom copper, yellow silkscreen, drill holes and the board edge">
 
-```rust
-let design = gerber_tools::odb::read_archive("board.tgz", &bytes, &Default::default())?;
+*Ten files, one board: eight Gerber layers and two drill files.*
+
+| | |
+| --- | --- |
+| <img src="docs/images/copper-bottom.webp" width="400" alt="The bottom copper layer of the same panel, alone: ground areas with traces and drill holes"> | <img src="docs/images/net.webp" width="400" alt="One net in full colour on the dimmed panel: a ring of blue traces on the bottom and short red traces to the pads on the top"> |
+| One layer: the bottom copper, seen through the board. | One net. The Gerber files name none; an IPC-D-356 file names one via, and the reader follows the copper through both layers. |
+| <img src="docs/images/macros.webp" width="400" alt="Six aperture macro flashes with captions: a rounded rectangle from variables and arithmetic, a thermal, a moire, a disc with a keyhole made with exposure off, turned polygons, and an arrow from a vector line and an outline"> | <img src="docs/images/odb.webp" width="400" alt="A small ODB++ test board: two pads, a trace to a via, a copper area, a slot, a cut-out, silkscreen text and a green inner plane with clearances"> |
+| Aperture macros, close up. | The ODB++ test job, with a negative plane, components and nets. |
+
+The panel is the clockblock board by Wiley Cousins, LLC, and its three pictures are under
+[CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). [How the pictures are made](docs/images/README.md).
+
+## What it reads
+
+| Format | Read | Not read |
+| --- | --- | --- |
+| Gerber RS-274X | All apertures with macros and blocks, regions, arcs, polarity, step and repeat, mirroring, rotation, scaling | Old image transforms (`%MI`, `%IR`, `%AS`), include files |
+| Gerber X2 | Layer function, polarity, net names, also as `G04 #@!` comments | Pin and component attributes, X3 components |
+| Gerber job (`.gbrjob`) | Files, functions, polarity, layer count, thickness, finish | Material stack-up, design rules |
+| Excellon | Holes, `G85` slots, routes with arcs, repeats and patterns, plating, blind and buried spans, undeclared number formats | Mirrored patterns, cutter compensation, canned cycles |
+| IPC-D-356, IPC-D-356A | Test points, conductors, outlines, long names; gives nets to the copper, also through vias, and lines up a moved or mirrored netlist | Adjacency and test parameters, turned netlists |
+| ODB++ | Folder, `.tgz`, `.tar`, `.zip`; layers, features, standard and own symbols, nets, pads, vias, tracks, zones, components, outline, stack-up | Panels (one step is read), routs as holes, barcodes, own fonts, 3D models |
+| Layer names without X2 | KiCad, Altium, Protel, Eagle, OrCAD Layout, plain words | |
+
+A Gerber set has no pads, tracks or components, only graphics, holes and nets: the files do not say more. An
+ODB++ job does.
+
+## Install
+
+The crate is not on crates.io. It finds the board model in a checkout beside it:
+
+```sh
+git clone https://github.com/FlamboyantEngineer/pcb-viewer-rust
+git clone https://github.com/FlamboyantEngineer/gerbers-tools-rust
 ```
 
-```rust
-let files = vec![gerber_tools::SourceFile { name: "board-F_Cu.gbr", text: &top }, /* ... */];
-let design = gerber_tools::read_set(&files);
+```toml
+[dependencies]
+gerber-tools = { path = "../gerbers-tools-rust" }
+ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
 ```
 
-To serialize a parsed board, depend on `ecad-model` directly with its default
-`serde` feature. The reader leaves that feature off.
+Rust 1.95 or newer. There are no feature flags. Three crates come from crates.io: `i_overlay` (polygon operations),
+`miniz_oxide` (gzip and ZIP) and `serde_json` (job files). To serialise a board, keep the default
+`serde` feature of `ecad-model`; this library does not need it.
+
+## Use
+
+Read the files of one board. Names matter where the files do not say which layer they are.
+
+```rust
+use gerber_tools::{SourceFile, read_set};
+
+let top = "%FSLAX46Y46*%%MOMM*%%ADD10C,1.6*%D10*X5000000Y2000000D03*M02*";
+let drill = "M48\nMETRIC\nT1C0.8\n%\nT1\nX5.0Y2.0\nM30\n";
+let design = read_set(&[
+    SourceFile { name: "board-F_Cu.gbr", text: top },
+    SourceFile { name: "board-PTH.drl", text: drill },
+]);
+for problem in &design.diagnostics {
+    println!("{}: {}", problem.code, problem.message);
+}
+let board = design.board.unwrap();
+assert_eq!((board.graphics.len(), board.holes.len()), (1, 1));
+```
+
+Read an ODB++ job.
+
+```rust,no_run
+use gerber_tools::odb;
+
+let bytes = std::fs::read("board.tgz").unwrap();
+let design = odb::read_archive("board.tgz", &bytes, &odb::Options::default())?;
+let board = design.board.unwrap();
+println!("{} parts, {} nets", board.components.len(), board.nets.len());
+# Ok::<(), String>(())
+```
+
+Find the boards in a folder, with their job files, and read the first.
+
+```rust,no_run
+use std::sync::Arc;
+use gerber_tools::{SourceFile, group_files, read_group};
+
+let paths = ["out/amp-job.gbrjob", "out/amp-F_Cu.gbr", "out/amp-B_Cu.gbr", "out/amp-PTH.drl"]
+    .map(String::from);
+let groups = group_files(&paths, |job| std::fs::read(job).ok().map(Arc::new));
+let texts: Vec<(&str, String)> = groups[0].documents.iter()
+    .map(|path| (path.as_str(), std::fs::read_to_string(path).unwrap()))
+    .collect();
+let files: Vec<_> = texts.iter().map(|(name, text)| SourceFile { name, text }).collect();
+let design = read_group(&files)?;
+# Ok::<(), String>(())
+```
+
+To read one format without a board, see the modules `gerber`, `excellon` and `ipc356`.
+
+## Documentation
+
+- [Specification](specs/README.md): what is accepted, how it maps to the board, defaults, limits, and every
+  [diagnostic code](specs/DIAGNOSTICS.md).
+- API: `cargo doc --no-deps --open`.
+- [CI](.github/workflows/ci.yml) checks format, Clippy, tests, documentation, the WebAssembly build and Rust 1.95.
 
 ## Building
 
@@ -148,3 +179,5 @@ and observed file contents; it contains no code from GPL-licensed ECAD libraries
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
 in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
 without any additional terms or conditions.
+
+Test files and pictures from others are listed with their licences in [THIRD-PARTY.md](THIRD-PARTY.md).

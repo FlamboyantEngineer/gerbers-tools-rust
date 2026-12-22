@@ -51,6 +51,9 @@ const MAX_MACRO_SEGMENTS: usize = 2_000_000;
 const MAX_MACRO_BYTES: usize = 50_000_000;
 /// How many files at their limits the files of one set may cost together.
 const SET_FILES: usize = 4;
+/// Why a file of a set was cut before it reached its own limits.
+pub(crate) const SET_IS_FULL: &str =
+    "the files of the set have too many objects together; the rest is dropped";
 /// Most points one image may sweep for convex aperture pieces (obround, polygon, rectangle
 /// along an arc, octagon macros), counting both end copies of a piece per path segment. Past
 /// it, a convex piece sweeps the hull of its copies at the two ends of the draw, with one
@@ -254,6 +257,28 @@ impl Default for SetBudget {
     fn default() -> Self {
         let file = Limits::default();
         Self(file.with(file, |n, _| n.saturating_mul(SET_FILES)))
+    }
+}
+
+impl SetBudget {
+    /// The default budget of work, for `items` objects and `segments` of geometry.
+    pub(crate) fn holding(items: usize, segments: usize) -> Self {
+        Self(Limits {
+            items,
+            segments,
+            ..Self::default().0
+        })
+    }
+
+    /// Whether no further object fits.
+    pub(crate) fn is_full(&self) -> bool {
+        self.0.items == 0 || self.0.segments == 0
+    }
+
+    /// The objects, the geometry and the bytes of macros left.
+    #[cfg(test)]
+    pub(crate) fn left(&self) -> (usize, usize, usize) {
+        (self.0.items, self.0.segments, self.0.macro_bytes)
     }
 }
 
@@ -880,22 +905,24 @@ impl Plotter {
 
     /// Whether the image has room for an object of `cost`; if not, a warning says so.
     fn has_room(&mut self, cost: usize) -> bool {
+        // A file of a set may have less than its own limit left.
         if self.emitted >= self.max_items {
-            self.warnings.warn(
-                "gerber.gerber.limit",
-                format!("more than {} objects; the rest is dropped", self.max_items),
-            );
+            let message = if self.max_items < MAX_ITEMS {
+                SET_IS_FULL.to_owned()
+            } else {
+                format!("more than {MAX_ITEMS} objects; the rest is dropped")
+            };
+            self.warnings.warn("gerber.gerber.limit", message);
             return false;
         }
         if cost > self.segments_left || self.segments_left == 0 {
             self.segments_left = 0;
-            self.warnings.warn(
-                "gerber.gerber.limit",
-                format!(
-                    "more than {} vertices; the rest is dropped",
-                    self.max_segments
-                ),
-            );
+            let message = if self.max_segments < MAX_SEGMENTS {
+                SET_IS_FULL.to_owned()
+            } else {
+                format!("more than {MAX_SEGMENTS} vertices; the rest is dropped")
+            };
+            self.warnings.warn("gerber.gerber.limit", message);
             return false;
         }
         true
@@ -905,7 +932,6 @@ impl Plotter {
         let item = Item {
             shape,
             width,
-        // A file of a set may have less than its own limit left.
             filled,
             region: false,
             clear: self.clear,
@@ -3226,32 +3252,6 @@ mod round8_tests {
         assert_eq!(left.macro_bytes, 0);
     }
 
-    #[test]
-    fn draws_past_a_sweep_budget_only_cost_what_they_add() {
-        // 300 squares, all in one place.
-        let mut t = format!("{HEAD}%AMA*{}%%ADD10A*%D10*", "21,1,1,1,0,0,0*".repeat(300));
-        for _ in 0..2_000 {
-            t += "X1D01*X0D01*";
-        }
-        t += "M02*";
-        let limits = Limits {
-            convex_sweep_points: 10_000,
-            sweep: Budget::new(100_000),
-            ..Limits::default()
-        };
-        let (img, left) = read_counted(t.as_bytes(), limits);
-        assert_eq!(limits_hit(&img).len(), 2, "{:?}", img.warnings);
-        assert_eq!(left.sweep.vertices, 0);
-        // One body a draw, not 300, each with its path. A straight draw stays exact while the
-        // budget lasts.
-        assert!(img.items.len() >= 4_000, "{}", img.items.len());
-        assert!(img.items.len() <= 8_000, "{}", img.items.len());
-        assert_eq!(img.items.iter().filter(|i| i.path.is_some()).count(), 4_000);
-        for i in &img.items[..20] {
-            assert_eq!(
-                (i.shape.bbox().width(), i.shape.bbox().height()),
-                (1_000_100, 1_000_000)
-            );
     /// A star of `corners` corners and 1 mm radius drawn along half a circle of 50 mm.
     fn star_on_an_arc(corners: u32) -> String {
         let mut t = format!("{HEAD}%AMA*4,1,{corners}");
@@ -3289,6 +3289,32 @@ mod round8_tests {
         assert_eq!(img.items.len(), 2);
     }
 
+    #[test]
+    fn draws_past_a_sweep_budget_only_cost_what_they_add() {
+        // 300 squares, all in one place.
+        let mut t = format!("{HEAD}%AMA*{}%%ADD10A*%D10*", "21,1,1,1,0,0,0*".repeat(300));
+        for _ in 0..2_000 {
+            t += "X1D01*X0D01*";
+        }
+        t += "M02*";
+        let limits = Limits {
+            convex_sweep_points: 10_000,
+            sweep: Budget::new(100_000),
+            ..Limits::default()
+        };
+        let (img, left) = read_counted(t.as_bytes(), limits);
+        assert_eq!(limits_hit(&img).len(), 2, "{:?}", img.warnings);
+        assert_eq!(left.sweep.vertices, 0);
+        // One body a draw, not 300, each with its path. A straight draw stays exact while the
+        // budget lasts.
+        assert!(img.items.len() >= 4_000, "{}", img.items.len());
+        assert!(img.items.len() <= 8_000, "{}", img.items.len());
+        assert_eq!(img.items.iter().filter(|i| i.path.is_some()).count(), 4_000);
+        for i in &img.items[..20] {
+            assert_eq!(
+                (i.shape.bbox().width(), i.shape.bbox().height()),
+                (1_000_100, 1_000_000)
+            );
         }
     }
 

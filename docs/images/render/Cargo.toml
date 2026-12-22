@@ -1,0 +1,15 @@
+[package]
+name = "render-docs-images"
+description = "Draws the pictures of the README"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+gerber-tools = { path = "../../.." }
+ecad-model = { path = "../../../../pcb-viewer-rust/crates/ecad-model" }
+ecad-raster = { path = "../../../../pcb-viewer-rust/crates/ecad-raster" }
+
+# A workspace of its own: the library does not depend on the renderer.
+[workspace]

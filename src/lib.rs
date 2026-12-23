@@ -2185,7 +2185,13 @@ mod golden {
                 .collect();
             let name = parts.join("/");
             let text = std::fs::read_to_string(p).unwrap();
-            let summary = crate::summary::design(&crate::read_file(parts[parts.len() - 1], &text));
+            // The former probe-stack-hash comparison needs no separate Cargo project.
+            let design = crate::read_file(parts[parts.len() - 1], &text);
+            assert!(
+                design.board.as_ref().unwrap().stack_regions.is_empty(),
+                "unexpected stack regions in {name}"
+            );
+            let summary = crate::summary::design(&design);
             got.push((name, crate::summary::hash(&summary), summary));
         }
         let changed: Vec<String> = got

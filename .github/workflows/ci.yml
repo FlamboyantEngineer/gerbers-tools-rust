@@ -72,4 +72,4 @@ jobs:
         working-directory: gerbers-tools-rust
         run: |
           rustup toolchain install 1.95.0 --profile minimal
-          cargo +1.95.0 check --locked
+          RUSTUP_TOOLCHAIN=1.95.0 python3 scripts/clean-build.py check --locked

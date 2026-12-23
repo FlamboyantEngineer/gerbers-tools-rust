@@ -1990,25 +1990,25 @@ fn x2_unescape(text: &str) -> String {
             .flatten()
             .map(|code| (code, len))
     }
+    /// The character code and the length of the escape, or pair of escapes, `s` starts with.
+    fn escape(s: &str) -> Option<(u32, usize)> {
+        let (hi, len) = unit(s)?;
+        if (0xD800..0xDC00).contains(&hi)
+            && let Some((lo, more)) =
+                unit(&s[len..]).filter(|(lo, _)| (0xDC00..0xE000).contains(lo))
+        {
+            let code = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+            return Some((code, len + more));
+        }
+        Some((hi, len))
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('\\') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some((hi, mut used)) = unit(rest) else {
-            out.push('\\');
-            rest = &rest[1..];
-            continue;
-        };
-        let code = if (0xD800..0xDC00).contains(&hi)
-            && let Some((lo, more)) =
-                unit(&rest[used..]).filter(|(lo, _)| (0xDC00..0xE000).contains(lo))
-        {
-            used += more;
-            0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-        } else {
-            hi
-        };
+        // A malformed escape: its backslash is an ordinary character.
+        let (code, used) = escape(rest).unwrap_or((u32::from('\\'), 1));
         match char::from_u32(code) {
             Some(c) if c >= ' ' => out.push(c),
             Some(_) => {}

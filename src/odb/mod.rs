@@ -42,12 +42,14 @@
 
 pub mod archive;
 mod build;
+mod entries;
 pub(crate) mod parse;
 pub(crate) mod symbols;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Seek};
 use std::rc::Rc;
 
 use ecad_model::{Design, SourceFormat};
@@ -92,19 +94,100 @@ fn normalize(path: &str) -> (String, bool) {
 
 /// Whether a list of paths holds an ODB++ job (a `matrix/matrix` file).
 pub fn is_odb_tree<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
-    paths.into_iter().any(|p| {
-        let (n, _) = normalize(p);
-        n == MATRIX || n.ends_with("/matrix/matrix")
-    })
+    paths.into_iter().any(is_matrix)
+}
+
+fn is_matrix(path: &str) -> bool {
+    let (n, _) = normalize(path);
+    n == MATRIX || n.ends_with("/matrix/matrix")
+}
+
+/// The folders of a job. Others, such as `user` and `input`, say nothing about the board.
+const JOB_FOLDERS: [&str; 5] = ["matrix", "misc", "steps", "symbols", "fonts"];
+
+/// The files of one unpacked ODB++ job. [`find_jobs`] makes them; load [`JobFiles::files`] and
+/// give them to [`read_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobFiles {
+    /// The folder of the job, empty when the paths start in it.
+    pub root: String,
+    /// The matrix, which identifies the job. The plain one, if there is a packed one too.
+    pub matrix: String,
+    /// Every file of the job, the matrix included, in the order given.
+    pub files: Vec<String>,
+}
+
+/// The unpacked ODB++ jobs among slash-separated paths, in the order of their folders. Each
+/// folder with a `matrix/matrix` is one; what lies beside its folders is not part of it.
+///
+/// ```
+/// use gerber_tools::odb::find_jobs;
+///
+/// let paths = ["fab/amp/matrix/matrix", "fab/amp/steps/pcb/profile", "fab/amp/readme.txt"];
+/// let jobs = find_jobs(&paths);
+/// assert_eq!(jobs[0].root, "fab/amp");
+/// assert_eq!(jobs[0].files, paths[..2]);
+/// ```
+pub fn find_jobs(paths: &[impl AsRef<str>]) -> Vec<JobFiles> {
+    let paths = || paths.iter().map(AsRef::as_ref);
+    let parent = |path: &str| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+    let mut jobs: BTreeMap<String, JobFiles> = BTreeMap::new();
+    for matrix in paths().filter(|p| is_matrix(p)) {
+        let root = parent(&parent(matrix));
+        // One written with `\` has no folders here.
+        if !is_job_file(&root, matrix) {
+            continue;
+        }
+        let job = jobs.entry(root).or_insert_with_key(|root| JobFiles {
+            root: root.clone(),
+            matrix: matrix.to_owned(),
+            files: Vec::new(),
+        });
+        if normalize(&job.matrix).1 && !normalize(matrix).1 {
+            matrix.clone_into(&mut job.matrix);
+        }
+    }
+    for path in paths() {
+        // Every folder the path lies in may be a job.
+        for root in std::iter::once("").chain(path.match_indices('/').map(|(i, _)| &path[..i])) {
+            if is_job_file(root, path)
+                && let Some(job) = jobs.get_mut(root)
+            {
+                job.files.push(path.to_owned());
+            }
+        }
+    }
+    jobs.into_values().collect()
+}
+
+/// Whether a file belongs to the job in the folder `root` ([`JobFiles::root`]), by its path: it
+/// lies in `matrix`, `misc`, `steps`, `symbols` or `fonts`, in any case of letters. True also for a file that a job does
+/// not have yet, so a program can tell which new files change it.
+pub fn is_job_file(root: &str, path: &str) -> bool {
+    let inside = if root.is_empty() {
+        Some(path)
+    } else {
+        path.strip_prefix(root).and_then(|p| p.strip_prefix('/'))
+    };
+    inside
+        .and_then(|p| p.split_once('/'))
+        .is_some_and(|(dir, _)| {
+            JOB_FOLDERS
+                .iter()
+                .any(|folder| dir.eq_ignore_ascii_case(folder))
+        })
 }
 
 /// Whether a file name looks like an ODB++ archive by its extension: `.tgz`, `.tar.gz`,
-/// `.tar`, `.tar.z`, `.zip`. Ask [`is_job_archive`] to be sure; a Gerber set can be zipped too.
+/// `.tar`, `.tar.z`, `.zip`, or `.odb`, `.odb++` and `.odbpp`, which say nothing of the packing.
+/// Ask [`is_job_archive`] or [`is_job_archive_in`] to be sure; a Gerber set can be zipped too.
 pub fn is_archive_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    [".tgz", ".tar.gz", ".tar", ".zip", ".tar.z"]
-        .iter()
-        .any(|s| n.ends_with(s))
+    [
+        ".tgz", ".tar.gz", ".tar", ".zip", ".tar.z", ".odb", ".odb++", ".odbpp",
+    ]
+    .iter()
+    .any(|s| n.ends_with(s))
 }
 
 /// Whether an archive holds an ODB++ job, from the names of its files
@@ -112,6 +195,27 @@ pub fn is_archive_name(name: &str) -> bool {
 pub fn is_job_archive(name: &str, bytes: &[u8]) -> bool {
     archive::entry_names(name, bytes)
         .is_ok_and(|names| is_odb_tree(names.iter().map(String::as_str)))
+}
+
+/// [`is_job_archive`] for an archive that is not in memory, such as a file. A zip is answered
+/// from its directory and a tar from its headers. A gzip stream has no directory: it is inflated
+/// in a small window until the job shows, and up to [`archive::MAX_UNPACKED`] bytes when it
+/// holds none. Damage after that point, or inside a file, is not noticed.
+///
+/// ```no_run
+/// use gerber_tools::odb;
+///
+/// if odb::is_job_archive_in(std::fs::File::open("board.tgz")?)? {
+///     println!("an ODB++ job");
+/// }
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Those of the reader only.
+pub fn is_job_archive_in(reader: impl Read + Seek) -> std::io::Result<bool> {
+    entries::holds(reader, is_matrix)
 }
 
 /// What reading one job may cost.

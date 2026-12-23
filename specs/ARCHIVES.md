@@ -1,6 +1,6 @@
 # Archives
 
-Code: `src/odb/archive.rs`, public as `odb::archive`. The functions serve ODB++ jobs, and any program that
+Code: `src/odb/archive.rs`, public as `odb::archive`, and `src/odb/entries.rs`. The functions serve ODB++ jobs, and any program that
 wants to look into a packed Gerber set.
 
 ## GT-ARCHIVE-1 Containers
@@ -33,3 +33,16 @@ wants to look into a packed Gerber set.
   error diagnostic `odb.job.too-large`.
 - **3.3** A damaged or unsupported archive (`Error::Archive`), or one past a limit (`TooLarge`), is an error; no
   part of it is returned. A tar cut inside a header is damaged, one without its end blocks is not.
+- **3.4** A long name or pax header of a tar holds at most 1 MiB (`MAX_NAME_RECORD`).
+
+## GT-ARCHIVE-4 Asking for a job
+
+`odb::is_job_archive_in` tells whether an archive holds an ODB++ job from any reader that can seek, such as a file.
+
+- **4.1** A zip is answered from its directory and a tar from its headers. The contents of the files are not read.
+- **4.2** A gzip stream around a tar is inflated in a window of 64 KiB up to the job's matrix, so memory does not grow
+  with the archive. Without a job it is read up to `MAX_UNPACKED`. What is packed and is no tar is left after its
+  first window.
+- **4.3** A `compress` stream, or a ZIP inside gzip, is unpacked in memory, if it has at most 1 GiB.
+- **4.4** An archive that is damaged before its matrix, or past a limit, holds no job. Damage after it, or in the
+  contents of a file, is not noticed. An error is one of the reader.

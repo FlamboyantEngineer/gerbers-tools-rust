@@ -151,6 +151,8 @@ diagnostic; an archive is refused.
 | Pixels searched per layer | 200 000 000 | `MAX_SEARCH_PIXELS` |
 | Bytes of an archive, and of a job's packed files | 1 GiB each | `odb::archive::MAX_UNPACKED` |
 | Files of an archive | 500 000 | `odb::archive::MAX_ENTRIES` |
+| Bytes of a long name or pax header of a tar | 1 MiB | `MAX_NAME_RECORD` |
+| Bytes of a gzip stream held to look for a job | 64 KiB | `WINDOW` |
 | Depth of ODB++ symbols | 8 | `MAX_SYMBOL_DEPTH` |
 | Pieces and segments of one ODB++ symbol | 100 000 | `MAX_SYMBOL_SEGMENTS` |
 | Pieces and segments of all placed ODB++ user symbols and package outlines | 5 000 000 | `MAX_PLACED_SEGMENTS` |

@@ -16,15 +16,16 @@ The first three show a design under CC BY-SA 3.0 and are under that licence them
 To make them again, on Linux with Node (for `npm pack`) and Python with Pillow, from this folder:
 
 ```sh
-work=$(mktemp -d)
-(cd "$work" && npm pack @tracespace/fixtures@4.2.7 && tar xzf tracespace-fixtures-4.2.7.tgz)
-CARGO_TARGET_DIR="$work/target" cargo run --release --locked --manifest-path render/Cargo.toml -- \
-    "$work/package/boards/clockblock" "$work"
-python3 - "$work" <<'PY'
-import sys
+python3 - <<'PY'
+import subprocess, sys, tempfile
 from PIL import Image
-for name in ["board-top", "copper-bottom", "net", "macros", "odb"]:
-    image = Image.open(f"{sys.argv[1]}/{name}.png").convert("RGB")
-    image.save(f"{name}.webp", lossless=True, method=6)
+with tempfile.TemporaryDirectory(prefix="gerber-pictures-") as work:
+    subprocess.run(["npm", "pack", "--ignore-scripts", "@tracespace/fixtures@4.2.7"], cwd=work, check=True)
+    subprocess.run(["tar", "xzf", "tracespace-fixtures-4.2.7.tgz"], cwd=work, check=True)
+    subprocess.run([sys.executable, "../../../scripts/clean-build.py", "run", "--release", "--locked",
+                    "--", f"{work}/package/boards/clockblock", work], cwd="render", check=True)
+    for name in ["board-top", "copper-bottom", "net", "macros", "odb"]:
+        image = Image.open(f"{work}/{name}.png").convert("RGB")
+        image.save(f"{name}.webp", lossless=True, method=6)
 PY
 ```

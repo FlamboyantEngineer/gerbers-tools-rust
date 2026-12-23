@@ -112,10 +112,35 @@ To read one format without a board, see the modules `gerber`, `excellon` and `ip
 
 - [Specification](specs/README.md): what is accepted, how it maps to the board, defaults, limits, and every
   [diagnostic code](specs/DIAGNOSTICS.md).
-- API: `cargo doc --no-deps --open`.
+- API: `python3 scripts/clean-build.py doc --locked --no-deps --open`.
 - [CI](.github/workflows/ci.yml) checks format, Clippy, tests, documentation, the WebAssembly build and Rust 1.95.
 
 ## Building
+
+### Local development
+
+Run `python ../pcb-dev.py --help` from this checkout. With v2 installed beside
+the repositories, use the following commands (`python3` on Linux and WSL).
+
+```sh
+python ../pcb-dev.py preview
+python ../pcb-dev.py gerber check ::: test
+```
+
+The launcher checks disk space and locks the shared `../.pcb-cache` through the
+last stage. It reuses compatible Cargo outputs across invocations and supplies
+`--locked`. Dev builds are incremental and tests are nonincremental. Both use
+`debug = 0`. Set `CARGO_PROFILE_DEV_DEBUG=1` or `CARGO_PROFILE_TEST_DEBUG=1`
+when debugging. Release settings are unchanged. Only PCB Copilot maintains the
+shared cache. If the launcher is absent, explicitly choose the cold workflow
+below. Resolve safety errors before retrying.
+
+Run `test --lib fixture_models_are_unchanged ::: test --test input_integrity`
+to check the layer stacks, golden hashes and malformed jobs in memory. This
+covers the old `probe-stack-hash` check without a scratch Cargo project.
+Keep the original probe source and lockfile in `target/evidence`.
+
+### Cold verification and CI
 
 Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of
 [pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) so Cargo can
@@ -140,7 +165,7 @@ python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: 
 python3 scripts/clean-build.py test --locked --test input_integrity
 ```
 
-Every top-level compilation starts with a clean local `target`. The script takes
+Each cold invocation starts with a clean local `target`. The script takes
 an exclusive lock before cleanup and keeps it through the last stage. Use
 `--preview` to inspect the planned cleanup without modifying files. A literal
 `:::` separates Cargo stages sharing one cleanup. The Clippy and test command

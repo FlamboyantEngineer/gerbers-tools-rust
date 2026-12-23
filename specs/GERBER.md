@@ -10,7 +10,7 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
   at `*`; everything else is words ended by `*`. Line breaks may stand between words, and
   anywhere in an extended command.
 - **1.2** Word letters may be lower case, except in `G04`, `M00` and `M02`. Other bytes outside ASCII in a word are ignored with
-  `gerber.gerber.syntax`. Attribute values are read as UTF-8, invalid bytes replaced.
+  `gerber.gerber.syntax`. Attribute values are read as GT-CORE-1.9 says.
 - **1.3** `M02` and `M00`, also written `M2` and `M0`, end the image; what follows is not read. `M01` does
   nothing. A file that is not empty and ends without them is read as far as it goes, with
   `gerber.gerber.no-end`: nothing else tells that it was cut short.

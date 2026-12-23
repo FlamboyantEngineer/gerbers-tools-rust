@@ -12,6 +12,9 @@
 //! | the same, and the netlist's points with it | [`read_group_with_test_points`] |
 //! | an ODB++ archive or folder | [`odb::read_archive`] or [`odb::read_files`] |
 //!
+//! Files as they are stored, which need not be UTF-8, go to [`read_set_bytes`],
+//! [`read_file_bytes`] and [`read_group_bytes`].
+//!
 //! All give an [`ecad_model::Design`]: the board in `board`, and every problem in `diagnostics`
 //! with a stable code. Only a group or an ODB++ job can fail as a whole, with an [`Error`]. In a
 //! set, each Gerber file becomes the graphics of one board layer, identified from its X2
@@ -82,8 +85,10 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 pub use error::Error;
 pub use warning::Warning;
 
-pub use groups::{GerberGroup, group_files, read_group, read_group_with_test_points};
-pub use layers::{FileKind, identify};
+pub use groups::{
+    GerberGroup, group_files, read_group, read_group_bytes, read_group_with_test_points,
+};
+pub use layers::{FileKind, identify, identify_bytes};
 
 /// The README's examples, compiled as doctests.
 #[cfg(doctest)]
@@ -95,9 +100,28 @@ struct Readme;
 pub struct SourceFile<'a> {
     /// File name, used to identify the layer when the file has no X2 attributes.
     pub name: &'a str,
-    /// File text. The formats are ASCII; decode other bytes with
-    /// [`String::from_utf8_lossy`].
+    /// File text. Give bytes that may not be UTF-8 as [`SourceBytes`]: a replacement character
+    /// can make one net of two.
     pub text: &'a str,
+}
+
+/// One input file as it is stored: its name and bytes. The formats are ASCII; names in them are
+/// read as UTF-8, or as Latin-1 when the file is not valid UTF-8.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceBytes<'a> {
+    /// File name, used to identify the layer when the file has no X2 attributes.
+    pub name: &'a str,
+    /// File contents.
+    pub data: &'a [u8],
+}
+
+impl<'a> From<SourceFile<'a>> for SourceBytes<'a> {
+    fn from(file: SourceFile<'a>) -> Self {
+        Self {
+            name: file.name,
+            data: file.text.as_bytes(),
+        }
+    }
 }
 
 /// What a Gerber job file (`.gbrjob`) says about one of its files.
@@ -135,6 +159,12 @@ pub(crate) struct JobSpecs {
 /// assert!(design.board.unwrap().graphics.is_empty());
 /// ```
 pub fn read_set(files: &[SourceFile<'_>]) -> Design {
+    let files: Vec<_> = files.iter().copied().map(SourceBytes::from).collect();
+    read_set_bytes(&files)
+}
+
+/// [`read_set`] for files as they are stored, without a copy of them as text.
+pub fn read_set_bytes(files: &[SourceBytes<'_>]) -> Design {
     let name = files.first().map_or("gerbers", |f| f.name);
     read_layers(
         name,
@@ -234,7 +264,7 @@ impl DrillLayers {
 
 /// An Excellon file read with an assumed number format.
 struct Guessed<'a> {
-    file: SourceFile<'a>,
+    file: SourceBytes<'a>,
     job_function: Option<&'a str>,
     format: excellon::Format,
     /// Most holes it could give when it was read.
@@ -301,20 +331,20 @@ impl SetBudget {
 
 fn read_layers<'a>(
     name: &str,
-    files: impl IntoIterator<Item = (SourceFile<'a>, Option<&'a JobEntry>)>,
+    files: impl IntoIterator<Item = (SourceBytes<'a>, Option<&'a JobEntry>)>,
     specs: &JobSpecs,
     points: Option<&mut Vec<ipc356::TestPoint>>,
 ) -> Design {
     let files: Vec<_> = files.into_iter().collect();
     let bytes = files
         .iter()
-        .fold(0usize, |n, (f, _)| n.saturating_add(f.text.len()));
+        .fold(0usize, |n, (f, _)| n.saturating_add(f.data.len()));
     read_layers_within(name, files, specs, points, SetBudget::new(bytes))
 }
 
 fn read_layers_within<'a>(
     name: &str,
-    files: Vec<(SourceFile<'a>, Option<&'a JobEntry>)>,
+    files: Vec<(SourceBytes<'a>, Option<&'a JobEntry>)>,
     specs: &JobSpecs,
     points: Option<&mut Vec<ipc356::TestPoint>>,
     mut budget: SetBudget,
@@ -334,16 +364,12 @@ fn read_layers_within<'a>(
     let mut netlists: Vec<(&str, ipc356::Netlist)> = Vec::new();
     for (order, (f, job)) in files.into_iter().enumerate() {
         let job_function = job.and_then(|j| j.function.as_deref());
-        match layers::identify_with(f.name, f.text, job_function) {
+        let text = warning::decode(f.data);
+        match layers::identify_with(f.name, &text, job_function) {
             FileKind::Drill { .. } => {
                 let max_holes = budget.holes;
-                let (d, format, pair_from_name) = excellon::read_with_format(
-                    f.name,
-                    f.text.as_bytes(),
-                    job_function,
-                    None,
-                    max_holes,
-                );
+                let (d, format, pair_from_name) =
+                    excellon::read_with_format(f.name, f.data, job_function, None, max_holes);
                 budget.holes = budget.holes.saturating_sub(d.holes.len());
                 let first = design.diagnostics.len();
                 report(&mut design, f.name, &d.warnings);
@@ -363,7 +389,7 @@ fn read_layers_within<'a>(
                 });
             }
             FileKind::Gerber(_) => {
-                let image = budget.read_gerber(f.text);
+                let image = budget.read_gerber(&text);
                 report(&mut design, f.name, &image.warnings);
                 // The file's own attribute (also as a G04 #@! comment) wins over the job.
                 let function = image
@@ -429,7 +455,7 @@ fn read_layers_within<'a>(
                 });
             }
             FileKind::Netlist => {
-                let n = ipc356::read(f.text);
+                let n = ipc356::read(&text);
                 report(&mut design, f.name, &n.warnings);
                 netlists.push((f.name, n));
             }
@@ -730,7 +756,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
             };
             let (read, _, _) = excellon::read_with_format(
                 g.file.name,
-                g.file.text.as_bytes(),
+                g.file.data,
                 g.job_function,
                 Some(format),
                 g.max_holes,
@@ -1266,7 +1292,12 @@ fn report_into(diagnostics: &mut Vec<Diagnostic>, file: &str, warnings: &[Warnin
 
 /// Reads a single Gerber or drill file as a board with one layer: [`read_set`] with one file.
 pub fn read_file(name: &str, text: &str) -> Design {
-    read_set(&[SourceFile { name, text }])
+    read_file_bytes(name, text.as_bytes())
+}
+
+/// [`read_file`] for a file as it is stored.
+pub fn read_file_bytes(name: &str, data: &[u8]) -> Design {
+    read_set_bytes(&[SourceBytes { name, data }])
 }
 
 #[cfg(test)]
@@ -1975,7 +2006,7 @@ mod budget_tests {
     fn read(files: &[(&str, &str)], budget: SetBudget) -> Design {
         let files = files
             .iter()
-            .map(|&(name, text)| (SourceFile { name, text }, None))
+            .map(|&(name, text)| (SourceFile { name, text }.into(), None))
             .collect();
         read_layers_within("set", files, &JobSpecs::default(), None, budget)
     }

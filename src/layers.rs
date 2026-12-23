@@ -125,6 +125,11 @@ pub fn identify(name: &str, text: &str) -> FileKind {
     identify_with(name, text, None)
 }
 
+/// [`identify`] for the bytes of a file: UTF-8, or Latin-1 when they are not valid UTF-8.
+pub fn identify_bytes(name: &str, bytes: &[u8]) -> FileKind {
+    identify(name, &crate::warning::decode(bytes))
+}
+
 pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) -> FileKind {
     let text = crate::warning::strip_bom_str(text);
     let head = &text[..text.floor_char_boundary(4096)];

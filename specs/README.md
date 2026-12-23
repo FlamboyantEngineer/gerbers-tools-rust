@@ -49,3 +49,6 @@ These hold in every area.
   supported.
 - **GT-CORE-1.8** The crate has no feature flags. To serialise a board, depend on `ecad-model` with
   its default `serde` feature.
+- **GT-CORE-1.9** Files can be given as they are stored (`SourceBytes` and the functions whose names end in
+  `_bytes`). Text is UTF-8, or Latin-1 when the file is not valid UTF-8, so names that differ in one such
+  character stay apart. Nothing copies the whole set.

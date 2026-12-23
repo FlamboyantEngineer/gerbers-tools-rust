@@ -349,12 +349,8 @@ impl<'a> Job<'a> {
 
     /// The text of a file: UTF-8, or Latin-1 when it is not valid UTF-8.
     pub(crate) fn text(&self, rel: &str) -> Option<String> {
-        let bytes = self.bytes(rel)?;
-        let bytes = crate::warning::strip_bom(&bytes);
-        Some(match std::str::from_utf8(bytes) {
-            Ok(s) => s.to_owned(),
-            Err(_) => bytes.iter().map(|&b| char::from(b)).collect(),
-        })
+        self.bytes(rel)
+            .map(|bytes| crate::warning::decode(&bytes).into_owned())
     }
 
     /// Whether a file or folder exists.

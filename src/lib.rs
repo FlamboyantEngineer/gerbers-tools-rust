@@ -9,7 +9,8 @@
 //! | the files of one board | [`read_set`] |
 //! | one file | [`read_file`] |
 //! | a folder with any number of boards, with or without job files (`.gbrjob`) | [`group_files`], then [`read_group`] for one of its groups |
-//! | the same, and the netlist's points with it | [`read_group_with_test_points`] |
+//! | the same, and the component pins its netlist names | [`read_group_with_pins`] |
+//! | the same, and every record of the netlist | [`read_group_with_test_points`] |
 //! | an ODB++ archive or folder | [`odb::read_archive`] or [`odb::read_files`] |
 //!
 //! Files as they are stored, which need not be UTF-8, go to [`read_set_bytes`],
@@ -42,7 +43,8 @@
 //! # Reading one format
 //!
 //! [`gerber`], [`excellon`] and [`ipc356`] read a single file into its own types, without a
-//! board. [`layers`] tells what a file is. [`odb::archive`] unpacks archives in memory. A
+//! board. [`layers`] tells what a file is, and [`role_of_name`] what its name says before it
+//! is opened. [`odb::archive`] unpacks archives in memory. A
 //! [`Warning`] is one problem these report.
 //!
 //! # Conventions
@@ -86,9 +88,11 @@ pub use error::Error;
 pub use warning::Warning;
 
 pub use groups::{
-    GerberGroup, group_files, read_group, read_group_bytes, read_group_with_test_points,
+    GerberGroup, group_files, read_group, read_group_bytes, read_group_with_pins,
+    read_group_with_test_points,
 };
-pub use layers::{FileKind, identify, identify_bytes};
+pub use layers::{FileKind, FileRole, identify, identify_bytes, role_of_name};
+pub use netlist::TestPin;
 
 /// The README's examples, compiled as doctests.
 #[cfg(doctest)]
@@ -329,24 +333,31 @@ impl SetBudget {
     }
 }
 
+/// What the netlists of a set say about pins, for the callers that keep it.
+#[derive(Default)]
+pub(crate) struct NamedPoints {
+    pub(crate) points: Vec<ipc356::TestPoint>,
+    pub(crate) pins: Vec<TestPin>,
+}
+
 fn read_layers<'a>(
     name: &str,
     files: impl IntoIterator<Item = (SourceBytes<'a>, Option<&'a JobEntry>)>,
     specs: &JobSpecs,
-    points: Option<&mut Vec<ipc356::TestPoint>>,
+    named: Option<&mut NamedPoints>,
 ) -> Design {
     let files: Vec<_> = files.into_iter().collect();
     let bytes = files
         .iter()
         .fold(0usize, |n, (f, _)| n.saturating_add(f.data.len()));
-    read_layers_within(name, files, specs, points, SetBudget::new(bytes))
+    read_layers_within(name, files, specs, named, SetBudget::new(bytes))
 }
 
 fn read_layers_within<'a>(
     name: &str,
     files: Vec<(SourceBytes<'a>, Option<&'a JobEntry>)>,
     specs: &JobSpecs,
-    points: Option<&mut Vec<ipc356::TestPoint>>,
+    named: Option<&mut NamedPoints>,
     mut budget: SetBudget,
 ) -> Design {
     let mut design = Design::new(SourceFormat::Gerber, name);
@@ -617,22 +628,26 @@ fn read_layers_within<'a>(
     design.diagnostics.extend(ignored_pairs);
     add_holes(&mut board, &drills);
     assemble_outline(&mut board, &regions, &mut design);
-    let aliases = netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
-    if let Some(points) = points {
+    let assigned = netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
+    if let Some(named) = named {
+        named.pins = assigned.test_pins(&board, &netlists);
         // Only callers keeping the points need names that outlive the netlists.
-        let aliases: std::collections::HashMap<_, _> = aliases
+        let aliases: std::collections::HashMap<_, _> = assigned
+            .aliases
             .into_iter()
             .map(|(name, id)| (name.to_owned(), id))
             .collect();
         for (_, netlist) in netlists {
-            points.extend(netlist.points.into_iter().map(|mut point| {
-                if let Some(name) = &mut point.net
-                    && let Some(&id) = aliases.get(name)
-                {
-                    name.clone_from(&board.nets[id].name);
-                }
-                point
-            }));
+            named
+                .points
+                .extend(netlist.points.into_iter().map(|mut point| {
+                    if let Some(name) = &mut point.net
+                        && let Some(&id) = aliases.get(name)
+                    {
+                        name.clone_from(&board.nets[id].name);
+                    }
+                    point
+                }));
         }
     }
     design.board = Some(board);

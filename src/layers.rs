@@ -2,7 +2,8 @@
 //!
 //! [`identify`] decides from the contents, and for the layer from the X2 `FileFunction`
 //! attribute, then the file name as KiCad, Altium, Protel, Eagle and `OrCAD` write it. The
-//! `is_…_extension` functions only help choose which files to load.
+//! `is_…_extension` functions, and [`role_of_name`] over all of them, only help choose which
+//! files to load.
 
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
@@ -22,6 +23,53 @@ pub enum FileKind {
     Netlist,
     /// None of these.
     Unknown,
+}
+
+/// What the name of a file says it is for, before it is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRole {
+    /// Gerber artwork ([`is_gerber_extension`]).
+    Artwork,
+    /// An Excellon drill file ([`is_drill_extension`]).
+    Drill,
+    /// An IPC-D-356 netlist ([`is_netlist_extension`]).
+    Netlist,
+    /// A Gerber job file ([`is_job_extension`]).
+    Job,
+    /// An archive that may hold an ODB++ job, or a Gerber set
+    /// ([`odb::is_archive_name`](crate::odb::is_archive_name)).
+    Archive,
+    /// The matrix of an unpacked ODB++ job ([`odb::is_odb_tree`](crate::odb::is_odb_tree)).
+    OdbMatrix,
+}
+
+/// Tells from its name what a file of a fabrication set is for; `None` for a name that no
+/// reader of this crate goes by. That includes `txt`, which Altium uses for drill files and
+/// everyone else for text: the [groups](crate::group_files) say which of these are drill files.
+///
+/// ```
+/// use gerber_tools::{FileRole, role_of_name};
+///
+/// assert_eq!(role_of_name("fab/amp-F_Cu.gbr"), Some(FileRole::Artwork));
+/// assert_eq!(role_of_name("fab/amp-PTH.DRL"), Some(FileRole::Drill));
+/// assert_eq!(role_of_name("fab/readme.txt"), None);
+/// ```
+pub fn role_of_name(path: &str) -> Option<FileRole> {
+    if crate::odb::is_odb_tree([path]) {
+        return Some(FileRole::OdbMatrix);
+    }
+    if crate::odb::is_archive_name(path) {
+        return Some(FileRole::Archive);
+    }
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match file.rsplit_once('.')?.1 {
+        e if e.eq_ignore_ascii_case("txt") => None,
+        e if is_gerber_extension(e) => Some(FileRole::Artwork),
+        e if is_drill_extension(e) => Some(FileRole::Drill),
+        e if is_netlist_extension(e) => Some(FileRole::Netlist),
+        e if is_job_extension(e) => Some(FileRole::Job),
+        _ => None,
+    }
 }
 
 /// Whether an extension (without its leading dot) identifies Gerber artwork.

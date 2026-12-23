@@ -1,7 +1,7 @@
 //! Group fabrication files by manifest and board name, without opening artwork.
 
 use crate::{
-    Error, SourceBytes, SourceFile,
+    Error, NamedPoints, SourceBytes, SourceFile,
     layers::{
         NAME_SEPARATORS as SEP, altium_layer, from_words, is_board_image_extension,
         is_drill_extension, is_gerber_extension, is_job_extension, is_netlist_extension,
@@ -716,14 +716,44 @@ fn stored<'a>(files: &[SourceFile<'a>]) -> Vec<SourceBytes<'a>> {
 pub fn read_group_with_test_points(
     files: &[SourceFile<'_>],
 ) -> Result<(Design, Vec<crate::ipc356::TestPoint>), Error> {
-    let mut points = Vec::new();
-    let design = read_group_into(&stored(files), Some(&mut points))?;
-    Ok((design, points))
+    let mut named = NamedPoints::default();
+    let design = read_group_into(&stored(files), Some(&mut named))?;
+    Ok((design, named.points))
+}
+
+/// [`read_group_bytes`], and the component pins that the IPC-D-356 netlists of the group name:
+/// one for each net of a pin, vias left out.
+///
+/// ```
+/// use gerber_tools::{SourceBytes, read_group_with_pins};
+///
+/// let copper = b"%FSLAX46Y46*%%MOMM*%%ADD10C,1*%D10*X1000000Y1000000D03*M02*";
+/// let netlist = b"P  UNITS CUST 1\n\
+///     327GND              U1    -1          A01X+001000Y+001000\n999\n";
+/// let (design, pins) = read_group_with_pins(&[
+///     SourceBytes { name: "amp.gtl", data: copper },
+///     SourceBytes { name: "amp.ipc", data: netlist },
+/// ])?;
+/// assert_eq!((pins[0].designator.as_str(), pins[0].number.as_str()), ("U1", "1"));
+/// let board = design.board.unwrap();
+/// assert_eq!(pins[0].net.map(|net| board.nets[net].name.as_str()), Some("GND"));
+/// # Ok::<(), gerber_tools::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`read_group`].
+pub fn read_group_with_pins(
+    files: &[SourceBytes<'_>],
+) -> Result<(Design, Vec<crate::TestPin>), Error> {
+    let mut named = NamedPoints::default();
+    let design = read_group_into(files, Some(&mut named))?;
+    Ok((design, named.pins))
 }
 
 fn read_group_into(
     files: &[SourceBytes<'_>],
-    points: Option<&mut Vec<crate::ipc356::TestPoint>>,
+    named: Option<&mut NamedPoints>,
 ) -> Result<Design, Error> {
     let Some(first) = files.first() else {
         return Err(Error::NoFiles);
@@ -746,7 +776,7 @@ fn read_group_into(
             name,
             layers,
             &crate::JobSpecs::default(),
-            points,
+            named,
         ));
     }
     let sources = Sources::new(files.iter().map(|f| f.name));
@@ -766,5 +796,5 @@ fn read_group_into(
         };
         (layer, job.functions.get(path))
     });
-    Ok(crate::read_layers(name, layers, &job.specs, points))
+    Ok(crate::read_layers(name, layers, &job.specs, named))
 }

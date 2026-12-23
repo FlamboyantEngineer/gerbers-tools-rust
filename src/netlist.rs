@@ -21,9 +21,9 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use ecad_model::board::{Board, Graphic, NetInterner};
+use ecad_model::board::{Board, Graphic, NetId, NetInterner};
 use ecad_model::geometry::{BBox, Contour, Coord, PathSegment, Shape};
-use ecad_model::layer::{Layer, LayerSpan};
+use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::{Diagnostic, Point, outline};
 
 use crate::ipc356::{Netlist, TestPoint};
@@ -206,16 +206,90 @@ impl Stack<'_> {
     }
 }
 
+/// A pin of a component that a fabrication netlist names, on the board. Artwork has no
+/// components, so this is all that a Gerber set tells about them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestPin {
+    /// Reference designator of the component.
+    pub designator: String,
+    /// Pin or pad number.
+    pub number: String,
+    /// Its net, an index of [`Board::nets`].
+    pub net: Option<NetId>,
+    /// Where it is, in the coordinates of the board: a netlist with another origin is moved as
+    /// its nets are.
+    pub position: Point,
+    /// The side it can be touched from; `None` for both (a through hole) or for neither.
+    pub side: Option<Side>,
+}
+
+/// How the netlists of a set lie on the board, from [`assign`].
+#[derive(Default)]
+pub(crate) struct Assigned<'a> {
+    /// The IPC names that were unambiguously reconciled to X2 nets.
+    pub(crate) aliases: HashMap<&'a str, NetId>,
+    /// One for each netlist.
+    transforms: Vec<Transform>,
+}
+
+impl Assigned<'_> {
+    /// The component pins of the netlists [`assign`] was given: one for each net of a pin, where
+    /// its first point is. Vias, which writers call `VIA`, are not pins.
+    pub(crate) fn test_pins(&self, board: &Board, netlists: &[(&str, Netlist)]) -> Vec<TestPin> {
+        let nets = NetInterner::new(board);
+        let count = board.copper_layer_count.max(1);
+        let mut seen = HashSet::new();
+        let mut pins = Vec::new();
+        for ((_, netlist), transform) in netlists.iter().zip(&self.transforms) {
+            let physical = has_physical_access(netlist, count);
+            for p in &netlist.points {
+                if p.refdes.is_empty() || p.pin.is_empty() || p.refdes.eq_ignore_ascii_case("VIA") {
+                    continue;
+                }
+                let net = p
+                    .net
+                    .as_deref()
+                    .and_then(|name| self.aliases.get(name).copied().or_else(|| nets.get(name)));
+                if !seen.insert((p.refdes.as_str(), p.pin.as_str(), net)) {
+                    continue;
+                }
+                pins.push(TestPin {
+                    designator: p.refdes.clone(),
+                    number: p.pin.clone(),
+                    net,
+                    position: transform.apply(p.position),
+                    side: match p.access {
+                        Some(1) => Some(Side::Top),
+                        Some(2) if !physical => Some(Side::Bottom),
+                        Some(n) if n == count => Some(Side::Bottom),
+                        _ => None,
+                    },
+                });
+            }
+        }
+        pins
+    }
+}
+
+/// Whether a netlist counts layers through the stack. Some writers use A02 for the back
+/// regardless of stack size. Only in-range surface accesses establish physical numbering: a
+/// buried via or tooling hole is not evidence about SMD numbering.
+fn has_physical_access(netlist: &Netlist, count: u8) -> bool {
+    netlist.points.iter().any(|p| {
+        p.kind % 100 == 27 && !unplated(p) && p.access.is_some_and(|a| a > 2 && a <= count)
+    })
+}
+
 /// Assigns the nets of `netlists` to the copper graphics of `board` and adds the netlist's
-/// diagnostics. Return the IPC names that were unambiguously reconciled to X2 nets.
+/// diagnostics.
 pub(crate) fn assign<'a>(
     board: &mut Board,
     netlists: &'a [(&str, Netlist)],
     kicad: bool,
     diagnostics: &mut Vec<Diagnostic>,
-) -> HashMap<&'a str, usize> {
+) -> Assigned<'a> {
     if netlists.is_empty() {
-        return HashMap::new();
+        return Assigned::default();
     }
     let file = netlists
         .iter()
@@ -265,12 +339,7 @@ pub(crate) fn assign<'a>(
     // The seeds of each point.
     let mut ranges = Vec::new();
     for ((_, netlist), transform) in netlists.iter().zip(&transforms) {
-        // Some writers use A02 for the back regardless of stack size. Only
-        // in-range surface accesses in this file establish physical numbering.
-        // A buried via or tooling hole is not evidence about SMD numbering.
-        let physical_access = netlist.points.iter().any(|p| {
-            p.kind % 100 == 27 && !unplated(p) && p.access.is_some_and(|a| a > 2 && a <= count)
-        });
+        let physical_access = has_physical_access(netlist, count);
         for p in netlist.points.iter().filter(|p| electrical(p)) {
             let Some(net) = p.net.as_deref() else {
                 continue;
@@ -608,7 +677,10 @@ pub(crate) fn assign<'a>(
         ));
     }
     outline_from_netlist(board, netlists, &transforms, &file, diagnostics);
-    aliases
+    Assigned {
+        aliases,
+        transforms,
+    }
 }
 
 fn add_net(nets: &mut HashMap<usize, Vec<usize>>, root: usize, net: usize) {

@@ -24,3 +24,11 @@
 Keep `probe-stack-hash` checks in the in-memory golden tests. Preserve original probe sources and hashes.
 Compare each plot as it is parsed. Retain only bounded mismatch diagnostics
 through the end of the run. Do not write new summaries over fixture files.
+
+## Local storage
+
+Local launcher v2.2 runs incremental dev and test builds without debugging symbols.
+Use `python ../pcb-dev.py gerber --full-debug test` for breakpoints.
+Inspect `python ../pcb-dev.py storage` or `python ../pcb-dev.py doctor` for cache
+pressure. Keep the managed lease through all consumers. Use the normal launcher
+for linked checkouts. Reserve private cold builds for explicit verification or CI.

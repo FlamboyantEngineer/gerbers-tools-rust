@@ -1,19 +1,22 @@
 //! Group fabrication files by manifest and board name, without opening artwork.
 
 use crate::{
-    Error, NamedPoints, SourceBytes, SourceFile,
+    Error, SetBudget, SetReader, SourceBytes, SourceFile,
     layers::{
         NAME_SEPARATORS as SEP, altium_layer, from_words, is_board_image_extension,
         is_drill_extension, is_gerber_extension, is_job_extension, is_netlist_extension,
     },
+    source::{Lent, with_file},
 };
-use ecad_model::{Design, Layer};
+use ecad_model::files::{Loaded, SourceFiles, Tracked};
+use ecad_model::{Design, Diagnostic, Layer};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// One board's ordered fabrication sources, relative to the workspace root. [`group_files`]
-/// makes them; load [`GerberGroup::documents`] in order and give them to [`read_group`].
+/// makes them; give one to [`open_group`], or load [`GerberGroup::documents`] in order and give
+/// them to [`read_group_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GerberGroup {
     /// Manifest or first loose layer.
@@ -744,85 +747,138 @@ fn stored<'a>(files: &[SourceFile<'a>]) -> Vec<SourceBytes<'a>> {
 pub fn read_group_with_test_points(
     files: &[SourceFile<'_>],
 ) -> Result<(Design, Vec<crate::ipc356::TestPoint>), Error> {
-    let mut named = NamedPoints::default();
-    let design = read_group_into(&stored(files), Some(&mut named))?;
-    Ok((design, named.points))
+    let mut points = Vec::new();
+    let design = read_group_into(&stored(files), Some(&mut points))?;
+    Ok((design, points))
 }
 
-/// [`read_group_bytes`], and the component pins that the IPC-D-356 netlists of the group name:
-/// one for each net of a pin, vias left out.
+/// Reads one [`GerberGroup`] from a source of files. Its documents are read one after another,
+/// and none is kept, so a large set takes no more memory than its largest file.
+///
+/// A document that is missing or cannot be read is left out with an error diagnostic.
 ///
 /// ```
-/// use gerber_tools::{SourceBytes, read_group_with_pins};
+/// use std::collections::BTreeMap;
+/// use gerber_tools::{group_files, open_group};
 ///
-/// let copper = b"%FSLAX46Y46*%%MOMM*%%ADD10C,1*%D10*X1000000Y1000000D03*M02*";
-/// let netlist = b"P  UNITS CUST 1\n\
-///     327GND              U1    -1          A01X+001000Y+001000\n999\n";
-/// let (design, pins) = read_group_with_pins(&[
-///     SourceBytes { name: "amp.gtl", data: copper },
-///     SourceBytes { name: "amp.ipc", data: netlist },
-/// ])?;
-/// assert_eq!((pins[0].designator.as_str(), pins[0].number.as_str()), ("U1", "1"));
-/// let board = design.board.unwrap();
-/// assert_eq!(pins[0].net.map(|net| board.nets[net].name.as_str()), Some("GND"));
+/// let mut files = BTreeMap::from([
+///     ("fab/amp.gtl".to_owned(), b"%FSLAX46Y46*%%MOMM*%M02*".to_vec()),
+///     ("fab/amp.gbl".to_owned(), b"%FSLAX46Y46*%%MOMM*%M02*".to_vec()),
+/// ]);
+/// let paths: Vec<String> = files.keys().cloned().collect();
+/// let groups = group_files(&paths, |_| None);
+/// let opened = open_group(&groups[0], &mut files)?;
+/// assert_eq!(opened.read, paths);
+/// assert_eq!(opened.design.board.unwrap().copper_layer_count, 2);
 /// # Ok::<(), gerber_tools::Error>(())
 /// ```
 ///
 /// # Errors
 ///
-/// As [`read_group`].
-pub fn read_group_with_pins(
-    files: &[SourceBytes<'_>],
-) -> Result<(Design, Vec<crate::TestPin>), Error> {
-    let mut named = NamedPoints::default();
-    let design = read_group_into(files, Some(&mut named))?;
-    Ok((design, named.pins))
+/// As [`read_group`], and when the job file or every document is missing or cannot be read.
+pub fn open_group(group: &GerberGroup, source: &mut dyn SourceFiles) -> Result<Loaded, Error> {
+    let mut source = Tracked::new(Lent(source));
+    let paths: Vec<&str> = group.documents.iter().map(String::as_str).collect();
+    let plan = match paths.first() {
+        Some(first) if is_job(first) => {
+            with_file(&mut source, first, |job| plan(&paths, job)).map_err(Error::Unreadable)?
+        }
+        _ => plan(&paths, &[]),
+    }?;
+    let mut set = SetReader::new(plan.name, SetBudget::default());
+    let mut failed = Vec::new();
+    for file in &plan.files {
+        let read = with_file(&mut source, paths[file.at], |data| {
+            set.budget.allow(data.len());
+            set.add(file.name, data, file.job.as_ref());
+        });
+        failed.extend(read.err());
+    }
+    if failed.len() == plan.files.len() {
+        return Err(Error::Unreadable(failed.join("\n")));
+    }
+    let mut design = set.finish(&plan.specs, None);
+    let unreadable = |text| Diagnostic::error("gerber.layers.unreadable-file", text);
+    design
+        .diagnostics
+        .extend(failed.into_iter().map(unreadable));
+    Ok(source.loaded(design))
+}
+
+/// One file of a [`Plan`].
+struct Planned<'a> {
+    /// The name that identifies it and stands in messages.
+    name: &'a str,
+    /// Its place in the group.
+    at: usize,
+    /// What the job file says about it.
+    job: Option<crate::JobEntry>,
+}
+
+/// What of a group is read, in order.
+struct Plan<'a> {
+    name: &'a str,
+    files: Vec<Planned<'a>>,
+    specs: crate::JobSpecs,
+}
+
+/// Plans the reading of the documents `paths`. `first` is what the first one holds; only a job
+/// file is looked into.
+fn plan<'a>(paths: &[&'a str], first: &[u8]) -> Result<Plan<'a>, Error> {
+    let Some(&head) = paths.first() else {
+        return Err(Error::NoFiles);
+    };
+    if paths[1..].iter().any(|p| is_job(p)) {
+        return Err(Error::MisplacedJob);
+    }
+    let name = file_name(head);
+    if !is_job(head) {
+        let files = paths.iter().enumerate().map(|(at, path)| Planned {
+            name: file_name(path),
+            at,
+            job: None,
+        });
+        return Ok(Plan {
+            name,
+            files: files.collect(),
+            specs: crate::JobSpecs::default(),
+        });
+    }
+    let sources = Sources::new(paths.iter().copied());
+    let mut job = manifest(head, first, &sources)?;
+    let unlisted = sources
+        .paths
+        .iter()
+        .copied()
+        .filter(|p| !job.functions.contains_key(p) && sources.directory(p) == folder(head));
+    let found = Companions::new(unlisted).of_job(&sources, head, &job.paths, true);
+    job.paths.extend(found);
+    let places: BTreeMap<_, _> = paths.iter().enumerate().map(|(at, &p)| (p, at)).collect();
+    let base = head.strip_suffix(name).unwrap_or("");
+    let files = job.paths.iter().map(|&path| Planned {
+        name: path.strip_prefix(base).unwrap_or(path),
+        at: places[path],
+        job: job.functions.remove(path),
+    });
+    Ok(Plan {
+        name,
+        files: files.collect(),
+        specs: job.specs,
+    })
 }
 
 fn read_group_into(
     files: &[SourceBytes<'_>],
-    named: Option<&mut NamedPoints>,
+    points: Option<&mut Vec<crate::ipc356::TestPoint>>,
 ) -> Result<Design, Error> {
-    let Some(first) = files.first() else {
-        return Err(Error::NoFiles);
-    };
-    if files[1..].iter().any(|f| is_job(f.name)) {
-        return Err(Error::MisplacedJob);
-    }
-    let name = file_name(first.name);
-    if !is_job(first.name) {
-        let layers = files.iter().map(|f| {
-            (
-                SourceBytes {
-                    name: file_name(f.name),
-                    data: f.data,
-                },
-                None,
-            )
-        });
-        return Ok(crate::read_layers(
-            name,
-            layers,
-            &crate::JobSpecs::default(),
-            named,
-        ));
-    }
-    let sources = Sources::new(files.iter().map(|f| f.name));
-    let mut job = manifest(first.name, first.data, &sources)?;
-    let unlisted =
-        sources.paths.iter().copied().filter(|p| {
-            !job.functions.contains_key(p) && sources.directory(p) == folder(first.name)
-        });
-    let found = Companions::new(unlisted).of_job(&sources, first.name, &job.paths, true);
-    job.paths.extend(found);
-    let contents: BTreeMap<_, _> = files.iter().map(|f| (f.name, f.data)).collect();
-    let base = first.name.strip_suffix(name).unwrap_or("");
-    let layers = job.paths.into_iter().map(|path| {
+    let paths: Vec<&str> = files.iter().map(|f| f.name).collect();
+    let plan = plan(&paths, files.first().map_or(&[], |f| f.data))?;
+    let layers = plan.files.iter().map(|file| {
         let layer = SourceBytes {
-            name: path.strip_prefix(base).unwrap_or(path),
-            data: contents[path],
+            name: file.name,
+            data: files[file.at].data,
         };
-        (layer, job.functions.get(path))
+        (layer, file.job.as_ref())
     });
-    Ok(crate::read_layers(name, layers, &job.specs, named))
+    Ok(crate::read_layers(plan.name, layers, &plan.specs, points))
 }

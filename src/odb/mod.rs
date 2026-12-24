@@ -4,7 +4,8 @@
 //! A job is a directory tree (`matrix/matrix`, `misc/info`, `steps/<step>/...`,
 //! `symbols/<name>/features`, `fonts/standard`), usually shipped as a `.tgz` or `.zip`. Give
 //! [`read_archive`] the archive bytes, or [`read_files`] the files of an unpacked tree; both
-//! work on memory only, so they run in a browser too.
+//! work on memory only, so they run in a browser too. [`open_job`] and [`open_archive`] take the
+//! files from a source instead.
 //!
 //! What the board gets:
 //!
@@ -52,10 +53,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek};
 use std::rc::Rc;
 
+use ecad_model::files::{Loaded, SourceFiles, Tracked};
 use ecad_model::{Design, SourceFormat};
 
 use crate::Error;
 use crate::aperture::Budget;
+use crate::source::{Lent, with_file};
 use crate::warning::Warnings;
 
 /// One file of an unpacked ODB++ tree.
@@ -105,8 +108,8 @@ fn is_matrix(path: &str) -> bool {
 /// The folders of a job. Others, such as `user` and `input`, say nothing about the board.
 const JOB_FOLDERS: [&str; 5] = ["matrix", "misc", "steps", "symbols", "fonts"];
 
-/// The files of one unpacked ODB++ job. [`find_jobs`] makes them; load [`JobFiles::files`] and
-/// give them to [`read_files`].
+/// The files of one unpacked ODB++ job. [`find_jobs`] makes them; give one to
+/// [`open_job`], or load [`JobFiles::files`] and give them to [`read_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobFiles {
     /// The folder of the job, empty when the paths start in it.
@@ -340,28 +343,48 @@ impl Default for Quota {
     }
 }
 
+/// Where the contents of a file are.
+#[derive(Clone, Copy)]
+enum Contents<'a> {
+    /// In memory.
+    Held(&'a [u8]),
+    /// In the source of the job, at this path.
+    At(&'a str),
+}
+
 /// The files of one job, keyed by their path under the job root.
 pub(crate) struct Job<'a> {
     limits: Limits,
-    /// Sorted, so that the files of a folder are found without a search.
-    files: BTreeMap<String, (&'a [u8], bool)>,
+    /// Sorted, so that the files of a folder are found without a search. The flag tells one
+    /// named as compressed.
+    files: BTreeMap<String, (Contents<'a>, bool)>,
+    /// What gives the files that are not in memory. Each is read when it is needed.
+    source: Option<RefCell<&'a mut dyn SourceFiles>>,
     /// What reading may still cost.
     pub(crate) quota: Quota,
     /// Bytes the compressed files may still unpack to.
     unpack_left: Cell<usize>,
     /// The texts of [`Job::shared_text`].
     shared: RefCell<HashMap<String, Option<Rc<str>>>>,
-    /// Files that could not be unpacked.
+    /// Files that could not be read or unpacked.
     warnings: RefCell<Warnings>,
 }
 
 impl<'a> Job<'a> {
     fn new(files: &[OdbFile<'a>], limits: Limits) -> Result<Self, Error> {
-        let normalized: Vec<(String, bool, &'a [u8])> = files
-            .iter()
-            .map(|f| {
-                let (p, packed) = normalize(f.path);
-                (p, packed, f.data)
+        let files = files.iter().map(|f| (f.path, Contents::Held(f.data)));
+        Self::of(files, None, limits)
+    }
+
+    fn of(
+        files: impl Iterator<Item = (&'a str, Contents<'a>)>,
+        source: Option<&'a mut dyn SourceFiles>,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        let normalized: Vec<(String, bool, Contents<'a>)> = files
+            .map(|(path, contents)| {
+                let (p, packed) = normalize(path);
+                (p, packed, contents)
             })
             .collect();
         let root = normalized
@@ -377,8 +400,8 @@ impl<'a> Job<'a> {
             })
             .min_by_key(String::len)
             .ok_or(Error::NotAJob)?;
-        let mut map: BTreeMap<String, (&'a [u8], bool)> = BTreeMap::new();
-        for (p, packed, data) in normalized {
+        let mut map: BTreeMap<String, (Contents<'a>, bool)> = BTreeMap::new();
+        for (p, packed, contents) in normalized {
             let Some(rel) = p.strip_prefix(&root) else {
                 continue;
             };
@@ -386,13 +409,14 @@ impl<'a> Job<'a> {
             match map.get(rel) {
                 Some((_, false)) if packed => {}
                 _ => {
-                    map.insert(rel.to_owned(), (data, packed));
+                    map.insert(rel.to_owned(), (contents, packed));
                 }
             }
         }
         Ok(Self {
             limits,
             files: map,
+            source: source.map(RefCell::new),
             quota: Quota::new(limits.records, limits.work),
             unpack_left: Cell::new(limits.unpacked),
             shared: RefCell::default(),
@@ -400,10 +424,10 @@ impl<'a> Job<'a> {
         })
     }
 
-    /// The bytes of a file, unpacked when compressed. A file that cannot be unpacked, or that
-    /// goes past what the job may unpack to, reads as missing, with a diagnostic.
-    pub(crate) fn bytes(&self, rel: &str) -> Option<Cow<'a, [u8]>> {
-        let &(data, _) = self.files.get(rel)?;
+    /// The bytes of a file whose contents are `data`, unpacked when compressed. One that cannot
+    /// be unpacked, or that goes past what the job may unpack to, reads as missing, with a
+    /// diagnostic.
+    fn unpacked<'d>(&self, rel: &str, data: &'d [u8]) -> Option<Cow<'d, [u8]>> {
         if !matches!(
             archive::sniff(data),
             archive::Container::Gzip | archive::Container::Compress
@@ -451,10 +475,25 @@ impl<'a> Job<'a> {
         text
     }
 
-    /// The text of a file: UTF-8, or Latin-1 when it is not valid UTF-8.
+    /// The text of a file: UTF-8, or Latin-1 when it is not valid UTF-8. A file that cannot be
+    /// read or unpacked reads as missing, with a diagnostic.
     pub(crate) fn text(&self, rel: &str) -> Option<String> {
-        self.bytes(rel)
-            .map(|bytes| crate::warning::decode(&bytes).into_owned())
+        let decoded = |data: &[u8]| {
+            self.unpacked(rel, data)
+                .map(|bytes| crate::warning::decode(&bytes).into_owned())
+        };
+        match (self.files.get(rel)?.0, &self.source) {
+            (Contents::Held(data), _) => decoded(data),
+            (Contents::At(path), Some(source)) => {
+                with_file(&mut **source.borrow_mut(), path, decoded).unwrap_or_else(|why| {
+                    self.warnings
+                        .borrow_mut()
+                        .error("odb.job.unreadable-file", why);
+                    None
+                })
+            }
+            (Contents::At(_), None) => None,
+        }
     }
 
     /// Whether a file or folder exists.
@@ -498,9 +537,12 @@ fn read_limited(
     options: &Options,
     limits: Limits,
 ) -> Result<Design, Error> {
-    let job = Job::new(files, limits)?;
+    read_job(name, &Job::new(files, limits)?, options)
+}
+
+fn read_job(name: &str, job: &Job<'_>, options: &Options) -> Result<Design, Error> {
     let mut design = Design::new(SourceFormat::OdbPlusPlus, name);
-    build::read(&job, options, &mut design)?;
+    build::read(job, options, &mut design)?;
     let mut warnings = job.warnings.take();
     job.quota.report(&job.limits, &mut warnings);
     crate::report(&mut design, "job", &warnings.into_vec());
@@ -529,6 +571,66 @@ pub fn read_archive(name: &str, bytes: &[u8], options: &Options) -> Result<Desig
         .map(|(p, d)| OdbFile { path: p, data: d })
         .collect();
     read_files(name, &files, options)
+}
+
+/// Reads an unpacked job, found with [`find_jobs`], from a source of files. `name` is the name
+/// the design gets. Only the files that the board needs are read, one after another, and none
+/// is kept.
+///
+/// A file that is missing or cannot be read is left out with an error diagnostic.
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use gerber_tools::odb::{Options, find_jobs, open_job};
+///
+/// let matrix = b"STEP {\n COL=1\n NAME=pcb\n}\n".to_vec();
+/// let mut files = BTreeMap::from([
+///     ("fab/amp/matrix/matrix".to_owned(), matrix),
+///     ("fab/amp/steps/pcb/notes".to_owned(), Vec::new()),
+/// ]);
+/// let paths: Vec<String> = files.keys().cloned().collect();
+/// let opened = open_job("amp", &find_jobs(&paths)[0], &mut files, &Options::default())?;
+/// assert_eq!(opened.read, paths[..1]);
+/// # Ok::<(), gerber_tools::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`read_files`], and when the matrix is missing or cannot be read.
+pub fn open_job(
+    name: &str,
+    job: &JobFiles,
+    source: &mut dyn SourceFiles,
+    options: &Options,
+) -> Result<Loaded, Error> {
+    let mut source = Tracked::new(Lent(source));
+    // Without its matrix there is no job: the caller learns why it cannot be read.
+    with_file(&mut source, &job.matrix, |_| ()).map_err(Error::Unreadable)?;
+    let files = job.files.iter().map(|p| (p.as_str(), Contents::At(p)));
+    let design = {
+        let job = Job::of(files, Some(&mut source), Limits::default())?;
+        read_job(name, &job, options)?
+    };
+    Ok(source.loaded(design))
+}
+
+/// Reads an ODB++ archive from a source of files. The design gets the file name of `path`.
+///
+/// # Errors
+///
+/// As [`read_archive`], and when the archive is missing or cannot be read.
+pub fn open_archive(
+    path: &str,
+    source: &mut dyn SourceFiles,
+    options: &Options,
+) -> Result<Loaded, Error> {
+    let mut source = Tracked::new(Lent(source));
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let design = with_file(&mut source, path, |bytes| {
+        read_archive(name, bytes, options)
+    })
+    .map_err(Error::Unreadable)??;
+    Ok(source.loaded(design))
 }
 
 #[cfg(test)]

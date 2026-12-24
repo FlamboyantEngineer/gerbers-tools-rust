@@ -280,6 +280,12 @@ impl SetBudget {
         })
     }
 
+    /// Adds room for as many objects, each with one segment.
+    pub(crate) fn allow(&mut self, objects: usize) {
+        self.0.items = self.0.items.saturating_add(objects);
+        self.0.segments = self.0.segments.saturating_add(objects);
+    }
+
     /// Whether no further object fits.
     pub(crate) fn is_full(&self) -> bool {
         self.0.items == 0 || self.0.segments == 0

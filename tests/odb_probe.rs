@@ -1,6 +1,8 @@
 //! Finding ODB++ jobs without reading them: archives on disk and unpacked folders
 //! (specs/ARCHIVES.md, GT-ARCHIVE-4, and specs/ODB.md, GT-ODB-1).
 
+use gerber_tools::Error;
+use gerber_tools::odb::archive::unpack;
 use gerber_tools::odb::{
     find_jobs, is_archive_name, is_job_archive, is_job_archive_in, is_job_file,
 };
@@ -127,6 +129,33 @@ fn a_large_tar_is_told_from_its_headers() {
     assert!(job && read < 100_000, "{job} after {read} bytes");
 }
 
+/// GT-ARCHIVE-3.4: a name record of 1 MiB is read, a longer one refuses the archive.
+#[test]
+fn a_name_record_of_a_tar_holds_at_most_a_mebibyte() {
+    let path = "job/matrix/matrix";
+    let named = |kind: u8, size: usize| {
+        let mut record = match kind {
+            b'L' => path.as_bytes().to_vec(),
+            _ => format!("26 path={path}\n").into_bytes(),
+        };
+        record.resize(size, 0);
+        let mut archive = tar(&[("record", &record), ("short", b"x")]);
+        archive[156] = kind;
+        archive
+    };
+    for kind in *b"Lx" {
+        let fits = named(kind, MIB);
+        let files = unpack("a.tar", &fits).unwrap();
+        assert_eq!(files, [(path.to_owned(), b"x".to_vec())]);
+        assert!(probe(&fits).0);
+
+        let long = named(kind, MIB + 1);
+        let error = unpack("a.tar", &long).unwrap_err();
+        assert!(matches!(error, Error::TooLarge(_)), "{error:?}");
+        assert!(!probe(&long).0);
+    }
+}
+
 /// GT-ARCHIVE-4.2
 #[test]
 fn a_gzip_stream_is_read_until_the_job_shows() {
@@ -244,7 +273,7 @@ fn every_matrix_is_a_job_with_the_files_of_its_folders() {
         .map(|j| (j.root.as_str(), j.files.len()))
         .collect();
     assert_eq!(roots, [("", 2), ("old", 1)]);
-    assert!(find_jobs(&["amp/matrix.txt", "matrix"]).is_empty());
+    assert_eq!(find_jobs(&["amp/matrix.txt", "matrix"]), []);
 
     assert!(is_job_file("amp", "amp/steps/pcb/layers/new/features"));
     assert!(!is_job_file("amp", "amp2/steps/pcb/profile"));

@@ -21,7 +21,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use ecad_model::board::{Board, Graphic, NetId, NetInterner};
+use ecad_model::board::{self, Board, Graphic, NetId, NetInterner};
 use ecad_model::geometry::{BBox, Contour, Coord, PathSegment, Shape};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::{Diagnostic, Point, outline};
@@ -206,23 +206,6 @@ impl Stack<'_> {
     }
 }
 
-/// A pin of a component that a fabrication netlist names, on the board. Artwork has no
-/// components, so this is all that a Gerber set tells about them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TestPin {
-    /// Reference designator of the component.
-    pub designator: String,
-    /// Pin or pad number.
-    pub number: String,
-    /// Its net, an index of [`Board::nets`].
-    pub net: Option<NetId>,
-    /// Where it is, in the coordinates of the board: a netlist with another origin is moved as
-    /// its nets are.
-    pub position: Point,
-    /// The side it can be touched from; `None` for both (a through hole) or for neither.
-    pub side: Option<Side>,
-}
-
 /// How the netlists of a set lie on the board, from [`assign`].
 #[derive(Default)]
 pub(crate) struct Assigned<'a> {
@@ -235,7 +218,11 @@ pub(crate) struct Assigned<'a> {
 impl Assigned<'_> {
     /// The component pins of the netlists [`assign`] was given: one for each net of a pin, where
     /// its first point is. Vias, which writers call `VIA`, are not pins.
-    pub(crate) fn test_pins(&self, board: &Board, netlists: &[(&str, Netlist)]) -> Vec<TestPin> {
+    pub(crate) fn test_points(
+        &self,
+        board: &Board,
+        netlists: &[(&str, Netlist)],
+    ) -> Vec<board::TestPoint> {
         let nets = NetInterner::new(board);
         let count = board.copper_layer_count.max(1);
         let mut seen = HashSet::new();
@@ -253,9 +240,9 @@ impl Assigned<'_> {
                 if !seen.insert((p.refdes.as_str(), p.pin.as_str(), net)) {
                     continue;
                 }
-                pins.push(TestPin {
+                pins.push(board::TestPoint {
                     designator: p.refdes.clone(),
-                    number: p.pin.clone(),
+                    pin: p.pin.clone(),
                     net,
                     position: transform.apply(p.position),
                     side: match p.access {

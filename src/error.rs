@@ -41,6 +41,10 @@ pub enum Error {
     Archive(String),
     /// An archive or compressed file with more bytes or files than allowed. Holds the message.
     TooLarge(String),
+    /// A file that [`open_group`](crate::open_group), [`odb::open_job`](crate::odb::open_job) or
+    /// [`odb::open_archive`](crate::odb::open_archive) cannot do without is missing or cannot be
+    /// read. Holds the message, which names the file.
+    Unreadable(String),
 }
 
 impl fmt::Display for Error {
@@ -55,7 +59,10 @@ impl fmt::Display for Error {
                 "the job has no step `{wanted}`; it has {}",
                 available.join(", ")
             ),
-            Self::Manifest(text) | Self::Archive(text) | Self::TooLarge(text) => f.write_str(text),
+            Self::Manifest(text)
+            | Self::Archive(text)
+            | Self::TooLarge(text)
+            | Self::Unreadable(text) => f.write_str(text),
         }
     }
 }

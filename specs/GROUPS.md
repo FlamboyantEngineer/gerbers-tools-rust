@@ -1,7 +1,7 @@
 # Groups and job files
 
 Code: `src/groups.rs`. `group_files` finds the boards among many paths; `read_group` reads one of them;
-`read_group_with_pins` also returns the component pins of its netlists, `read_group_with_test_points` their records.
+`open_group` takes its files from a source, and `read_group_with_test_points` also returns the records of its netlists.
 
 ## GT-GROUP-1 Paths
 
@@ -48,7 +48,12 @@ Code: `src/groups.rs`. `group_files` finds the boards among many paths; `read_gr
   polarity it gives, after the files' own attributes (GT-LAYER-2.1). Without a job file the documents are
   read as a set.
 - **4.2** Errors: no documents (`Error::NoFiles`); a job file that is not first (`MisplacedJob`); a job that is
-  not JSON, has no `FilesAttributes` list, or none of whose files is given (`Manifest`).
+  not JSON, has no `FilesAttributes` list, or none of whose files is given (`Manifest`). `open_group` also has those of 4.5.
 - **4.3** `read_group_with_test_points` returns every point of the netlists, at the positions of the file, with
   the net names of the board (GT-NET-6).
-- **4.4** `read_group_with_pins` returns the pins of the netlists (GT-NET-8).
+- **4.4** `open_group` reads the documents from an `ecad_model::files::SourceFiles`, one after another, and keeps none of
+  them, except a drill file that does not declare its format. The design is that of `read_group_bytes`. With it come the
+  documents that were read and those that were missing or unreadable.
+- **4.5** There, a document that is missing or cannot be read is left out with the error
+  `gerber.layers.unreadable-file`, which says why. When it is the job file, or when no document can be read, the
+  group is an error (`Unreadable`).

@@ -2,7 +2,8 @@
 
 Code: `src/odb/mod.rs` (the job), `parse.rs` (files), `symbols.rs` (standard symbols), `build.rs` (the
 board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb::is_job_archive`,
-`odb::is_job_archive_in`, `odb::is_odb_tree`, `odb::find_jobs`, `odb::is_job_file`. Archives are in [ARCHIVES.md](ARCHIVES.md).
+`odb::is_job_archive_in`, `odb::is_odb_tree`, `odb::find_jobs`, `odb::is_job_file`, `odb::open_job`,
+`odb::open_archive`. Archives are in [ARCHIVES.md](ARCHIVES.md).
 
 ## GT-ODB-1 The job
 
@@ -21,6 +22,10 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   letters. Other files beside them are not part of the job. `is_job_file` asks the same of one path.
 - **1.7** `is_archive_name` goes by the extension: `tgz`, `tar.gz`, `tar`, `tar.z`, `zip`, `odb`, `odb++` or `odbpp`.
   The contents decide.
+- **1.8** `open_job` reads an unpacked job from an `ecad_model::files::SourceFiles`: only the files the board needs, one
+  after another. A file that is missing or cannot be read counts as missing, with the error
+  `odb.job.unreadable-file`, which says why; when it is the matrix, the job is an error (`Unreadable`).
+  `open_archive` does the same for an archive.
 
 ## GT-ODB-2 Step
 

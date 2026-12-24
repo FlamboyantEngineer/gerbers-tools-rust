@@ -93,16 +93,14 @@ Find the boards in a folder, with their job files, and read the first.
 
 ```rust,no_run
 use std::sync::Arc;
-use gerber_tools::{SourceBytes, group_files, read_group_bytes};
+use gerber_tools::{group_files, open_group};
 
 let paths = ["out/amp-job.gbrjob", "out/amp-F_Cu.gbr", "out/amp-B_Cu.gbr", "out/amp-PTH.drl"]
     .map(String::from);
 let groups = group_files(&paths, |job| std::fs::read(job).ok().map(Arc::new));
-let stored: Vec<(&str, Vec<u8>)> = groups[0].documents.iter()
-    .map(|path| (path.as_str(), std::fs::read(path).unwrap()))
-    .collect();
-let files: Vec<_> = stored.iter().map(|(name, data)| SourceBytes { name, data }).collect();
-let design = read_group_bytes(&files)?;
+let opened = open_group(&groups[0], &mut |path: &str| std::fs::read(path).map(Some))?;
+let board = opened.design.board.unwrap();
+println!("{} copper layers from {} files", board.copper_layer_count, opened.read.len());
 # Ok::<(), gerber_tools::Error>(())
 ```
 

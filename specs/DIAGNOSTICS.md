@@ -6,7 +6,8 @@
   step. Codes are `gerber.<gerber|drill|layers|netlist>.<name>` and `odb.<area>.<name>`; they are stable, the
   messages are not.
 - **1.2** Note is `Severity::Info`: the input was read as intended, or a guess was made and named. A warning
-  means something is missing or may be wrong. Only `odb.job.too-large` is an error.
+  means something is missing or may be wrong. Errors are `odb.job.too-large`,
+  `odb.job.unreadable-file` and `gerber.layers.unreadable-file`.
 - **1.3** Equal messages of one file merge into one with a count. At most 8 different messages of one code are
   kept for a file; the last one counts the rest (`Warning::others`).
 - **1.4** Text quoted from a file is cut at 40 characters where it can be long.
@@ -67,6 +68,7 @@
 | `gerber.layers.positive-mask` | warning | A mask that shows the material drawn as openings |
 | `gerber.layers.unidentified` | note | Artwork kept on a user layer |
 | `gerber.layers.unknown-file` | note | A file that is none of the formats, or a job file outside a group, left out |
+| `gerber.layers.unreadable-file` | error | A file of a group that is missing or cannot be read left out |
 | `gerber.layers.flat-outline` | warning | Closed drawings of the profile without an area left out |
 
 ## GT-DIAG-5 Netlists
@@ -124,6 +126,7 @@
 | `odb.drill.span` | warning | A drill layer whose ends name no copper, read as through |
 | `odb.eda.reference` | warning | References of `eda/data` to what does not exist, or to a feature of another net |
 | `odb.features.negative-text` | warning | Negative text not drawn |
+| `odb.job.unreadable-file` | error | A file of an unpacked job that is missing or cannot be read |
 | `odb.job.too-much-work` | warning | Matching by place past its limit; the rest stays unmatched |
 | `odb.layers.missing` | warning or note | A copper row (warning), or a mask or drill row, without a features file |
 | `odb.layers.negative-land` | warning | Lands cut by a negative feature but drawn whole |

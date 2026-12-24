@@ -33,7 +33,8 @@ wants to look into a packed Gerber set.
   error diagnostic `odb.job.too-large`.
 - **3.3** A damaged or unsupported archive (`Error::Archive`), or one past a limit (`TooLarge`), is an error; no
   part of it is returned. A tar cut inside a header is damaged, one without its end blocks is not.
-- **3.4** A long name or pax header of a tar holds at most 1 MiB (`MAX_NAME_RECORD`).
+- **3.4** A long name or pax header of a tar holds at most 1 MiB (`MAX_NAME_RECORD`). An archive with a
+  longer one is refused (`TooLarge`).
 
 ## GT-ARCHIVE-4 Asking for a job
 

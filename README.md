@@ -127,9 +127,10 @@ python ../pcb-dev.py gerber check ::: test
 
 The launcher checks disk space and locks the shared `../.pcb-cache` through the
 last stage. It reuses compatible Cargo outputs across invocations and supplies
-`--locked`. Dev builds are incremental and tests are nonincremental. Both use
-`debug = 0`. Set `CARGO_PROFILE_DEV_DEBUG=1` or `CARGO_PROFILE_TEST_DEBUG=1`
-when debugging. Release settings are unchanged. Only PCB Copilot maintains the
+`--locked`. Launcher v2.2 makes both dev and test builds incremental with
+`debug = 0`. Use `python ../pcb-dev.py gerber --full-debug test` for breakpoints.
+Inspect storage with `python ../pcb-dev.py storage`.
+Release settings are unchanged. Only PCB Copilot maintains the
 shared cache. If the launcher is absent, explicitly choose the cold workflow
 below. Resolve safety errors before retrying.
 

@@ -138,6 +138,11 @@ to check the layer stacks, golden hashes and malformed jobs in memory. This
 covers the old `probe-stack-hash` check without a scratch Cargo project.
 Keep the original probe source and lockfile in `target/evidence`.
 
+The golden test compares one plot at a time. It keeps at most 600 characters
+of each mismatched summary for inspection. Both successful and failed probes
+leave the fixture set and expected hashes untouched. Run
+`python ../pcb-dev.py gerber --preview test` to check the managed paths first.
+
 ### Cold verification and CI
 
 Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of

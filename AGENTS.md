@@ -22,3 +22,5 @@
 - Keep fabrication archives, Gerber files, drills, layer stack definitions, reference plots and expected hashes in `tests/fixtures` read-only. Generate job manifests in memory and discard temporary data after failures as well as successful reads.
 
 Keep `probe-stack-hash` checks in the in-memory golden tests. Preserve original probe sources and hashes.
+Compare each plot as it is parsed. Retain only bounded mismatch diagnostics
+through the end of the run. Do not write new summaries over fixture files.

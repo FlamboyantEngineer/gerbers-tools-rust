@@ -99,8 +99,16 @@ connected copper and names it.
 - **7.1** When the set gives no board outline, the netlist's `BOARD_EDGE` paths are it, if they close, with the
   note `gerber.netlist.outline`. Parts that do not close are left out with a warning of the same code.
 
+## GT-NET-8 Component pins
+
+- **8.1** A point with a reference and a pin is a pin of a component (`TestPin`), unless its reference is `VIA` in any
+  case of letters. Its net is one of `Board::nets`, by the full name (GT-NET-6), or none.
+- **8.2** A pin comes once for each of its nets, at its first point, in the order of the files.
+- **8.3** Its position is moved and mirrored as GT-NET-2 lines up its netlist. Its side is the top for access 1 and the
+  bottom for the last layer, or for access 2 as in GT-NET-1.3. Any other access gives no side.
+
 ## Known gaps
 
-- Designators and pins are returned by `ipc356::read` and `read_group_with_test_points`; the board gets no
-  components or pads from them.
+- Designators and pins are returned by `ipc356::read`, `read_group_with_pins` and `read_group_with_test_points`; the
+  board gets no components or pads from them.
 - Adjacency data (`379`) and resistance or tolerance parameters are not read.

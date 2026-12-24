@@ -1,7 +1,7 @@
 # Groups and job files
 
 Code: `src/groups.rs`. `group_files` finds the boards among many paths; `read_group` reads one of them;
-`read_group_with_test_points` also returns its IPC-D-356 points.
+`read_group_with_pins` also returns the component pins of its netlists, `read_group_with_test_points` their records.
 
 ## GT-GROUP-1 Paths
 
@@ -31,7 +31,7 @@ Code: `src/groups.rs`. `group_files` finds the boards among many paths; `read_gr
 
 ## GT-GROUP-3 Job files
 
-- **3.1** A `.gbrjob` file is JSON. Read are `FilesAttributes[].Path`, `FileFunction` (a string or a list of
+- **3.1** A `.gbrjob` file is JSON, in UTF-8 or Latin-1 (GT-CORE-1.9). Read are `FilesAttributes[].Path`, `FileFunction` (a string or a list of
   strings), `FilePolarity`, and `GeneralSpecs.LayerNumber`, `BoardThickness` (mm, above 0 and below 1000)
   and `Finish`. The rest is ignored, `MaterialStackup` and `DesignRules` too.
 - **3.2** A `Path` is taken from the job's folder; `..` works inside the given files. An absolute path, or
@@ -51,3 +51,4 @@ Code: `src/groups.rs`. `group_files` finds the boards among many paths; `read_gr
   not JSON, has no `FilesAttributes` list, or none of whose files is given (`Manifest`).
 - **4.3** `read_group_with_test_points` returns every point of the netlists, at the positions of the file, with
   the net names of the board (GT-NET-6).
+- **4.4** `read_group_with_pins` returns the pins of the netlists (GT-NET-8).

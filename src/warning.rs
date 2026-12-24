@@ -4,6 +4,7 @@
 //! diagnostic of the design, with the file name in front of [`Warning::text`]. All codes are in
 //! the [specification](https://github.com/FlamboyantEngineer/gerbers-tools-rust/blob/main/specs/DIAGNOSTICS.md).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use ecad_model::Severity;
@@ -129,6 +130,16 @@ pub(crate) fn point(x: f64, y: f64) -> ecad_model::Point {
 /// Strips a UTF-8 byte order mark.
 pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+/// The text of a file without its byte order mark: UTF-8, or Latin-1 when it is not valid UTF-8,
+/// so that two names never become one through a replacement character.
+pub(crate) fn decode(bytes: &[u8]) -> Cow<'_, str> {
+    let bytes = strip_bom(bytes);
+    std::str::from_utf8(bytes).map_or_else(
+        |_| bytes.iter().map(|&b| char::from(b)).collect(),
+        Cow::Borrowed,
+    )
 }
 
 /// [`strip_bom`] for decoded text.

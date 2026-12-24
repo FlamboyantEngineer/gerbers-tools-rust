@@ -11,6 +11,7 @@
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
+use super::entries;
 use crate::Error;
 
 /// Most bytes one job may unpack to, in total.
@@ -39,32 +40,9 @@ pub fn sniff(bytes: &[u8]) -> Container {
         [0x1F, 0x8B, ..] => Container::Gzip,
         [0x1F, 0x9D, ..] => Container::Compress,
         [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] => Container::Zip,
-        _ if is_tar(bytes) => Container::Tar,
+        _ if entries::is_tar(bytes) => Container::Tar,
         _ => Container::Plain,
     }
-}
-
-fn is_tar(bytes: &[u8]) -> bool {
-    if bytes.len() < 512 {
-        return false;
-    }
-    if &bytes[257..262] == b"ustar" {
-        return true;
-    }
-    // Old (v7) tar has no magic: check the header checksum.
-    let stored = octal(&bytes[148..156]);
-    let sum: u64 = bytes[..512]
-        .iter()
-        .enumerate()
-        .map(|(i, &b)| {
-            if (148..156).contains(&i) {
-                32
-            } else {
-                u64::from(b)
-            }
-        })
-        .sum();
-    stored == Some(sum) && bytes[0] != 0
 }
 
 /// Undoes one layer of gzip or `compress`; other bytes are returned as they are. The members of
@@ -152,11 +130,9 @@ pub fn entry_names(name: &str, bytes: &[u8]) -> Result<Vec<String>, Error> {
                 _ => names.push(strip_compressed_suffix(name).to_owned()),
             }
         }
-        Container::Zip => zip_entries(bytes, |e| {
-            names.push(e.name);
-            Ok(())
-        })?,
-        Container::Tar => tar_entries(bytes, |name, _| names.push(name))?,
+        Container::Zip | Container::Tar => {
+            names.extend(entries::list(bytes)?.into_iter().map(|e| e.name));
+        }
         Container::Plain => names.push(name.to_owned()),
     }
     Ok(names)
@@ -171,114 +147,18 @@ fn strip_compressed_suffix(name: &str) -> &str {
     name
 }
 
-fn octal(field: &[u8]) -> Option<u64> {
-    let text = std::str::from_utf8(field).ok()?;
-    let digits = text.trim_matches(|c: char| c == '\0' || c == ' ');
-    if digits.is_empty() {
-        return Some(0);
-    }
-    u64::from_str_radix(digits, 8).ok()
-}
-
-/// A tar size field: octal text, or GNU base-256 when the top bit is set.
-fn tar_size(field: &[u8]) -> Option<u64> {
-    if field.first().is_some_and(|b| b & 0x80 != 0) {
-        let mut v: u64 = u64::from(field[0] & 0x7F);
-        for &b in &field[1..] {
-            v = v.checked_mul(256)?.checked_add(u64::from(b))?;
-        }
-        Some(v)
-    } else {
-        octal(field)
-    }
-}
-
-fn c_string(field: &[u8]) -> String {
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    String::from_utf8_lossy(&field[..end]).into_owned()
-}
-
 fn untar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
-    let mut out = Vec::new();
-    tar_entries(bytes, |name, data| out.push((name, data.to_vec())))?;
-    Ok(out)
-}
-
-/// Gives `file` the name and contents of every file of a tar.
-fn tar_entries(bytes: &[u8], mut file: impl FnMut(String, &[u8])) -> Result<(), Error> {
-    let mut count = 0usize;
-    let mut total = 0usize;
-    let mut at = 0usize;
-    let mut long_name: Option<String> = None;
-    let mut pax_path: Option<String> = None;
-    while at + 512 <= bytes.len() {
-        let h = &bytes[at..at + 512];
-        if h.iter().all(|&b| b == 0) {
-            return Ok(());
-        }
-        let size = tar_size(&h[124..136]).ok_or_else(|| damaged("tar: bad size field"))?;
-        let size = usize::try_from(size).map_err(|_| damaged("tar: entry too large"))?;
-        let data_start = at + 512;
-        let data_end = data_start
-            .checked_add(size)
-            .filter(|&e| e <= bytes.len())
-            .ok_or_else(|| damaged("tar: archive is cut short"))?;
-        let data = &bytes[data_start..data_end];
-        let kind = h[156];
-        match kind {
-            b'L' => long_name = Some(c_string(data)),
-            b'x' => pax_path = pax_record(data, "path"),
-            b'g' => {}
-            b'0' | 0 | b'7' => {
-                let mut name = c_string(&h[0..100]);
-                // Only a POSIX header has a prefix. GNU's magic is `ustar  \0`, and an
-                // incremental GNU archive keeps the access and change times there.
-                if &h[257..263] == b"ustar\0" {
-                    let prefix = c_string(&h[345..500]);
-                    if !prefix.is_empty() {
-                        name = format!("{prefix}/{name}");
-                    }
-                }
-                let name = pax_path.take().or(long_name.take()).unwrap_or(name);
-                total = total.saturating_add(size);
-                if total > MAX_UNPACKED {
-                    return Err(Error::TooLarge(format!(
-                        "archive unpacks to more than {MAX_UNPACKED} bytes"
-                    )));
-                }
-                if count >= MAX_ENTRIES {
-                    return Err(Error::TooLarge(format!(
-                        "archive holds more than {MAX_ENTRIES} files"
-                    )));
-                }
-                count += 1;
-                file(name, data);
-            }
-            _ => {
-                long_name = None;
-                pax_path = None;
-            }
-        }
-        at = data_start + size.div_ceil(512) * 512;
-    }
-    // Less than a header is left: a file cut inside one, unless it is only padding.
-    if bytes
-        .get(at..)
-        .is_some_and(|rest| rest.iter().any(|&b| b != 0))
-    {
-        return Err(damaged("tar: archive is cut short"));
-    }
-    Ok(())
-}
-
-/// The value of `key` in a pax extended header (`"<len> key=value\n"` records).
-fn pax_record(data: &[u8], key: &str) -> Option<String> {
-    let text = String::from_utf8_lossy(data);
-    text.lines().find_map(|line| {
-        let (_, rest) = line.split_once(' ')?;
-        let (k, v) = rest.split_once('=')?;
-        (k == key).then(|| v.to_owned())
-    })
+    let entries = entries::list(bytes)?;
+    entries
+        .into_iter()
+        .map(|e| {
+            let data = bytes
+                .get(e.at..)
+                .and_then(|tail| tail.get(..e.size))
+                .ok_or_else(|| damaged("tar: archive is cut short"))?;
+            Ok((e.name, data.to_vec()))
+        })
+        .collect()
 }
 
 fn le16(b: &[u8], at: usize) -> Option<usize> {
@@ -291,110 +171,53 @@ fn le32(b: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?)).ok()
 }
 
-/// One file of a zip, as its central directory lists it.
-struct ZipEntry {
-    name: String,
-    method: usize,
-    crc: usize,
-    packed: usize,
-    size: usize,
-    /// Where its local header is.
-    local: usize,
-}
-
-/// Gives `file` every file of a zip's central directory (at most 65 535, the format's limit).
-fn zip_entries(
-    bytes: &[u8],
-    mut file: impl FnMut(ZipEntry) -> Result<(), Error>,
-) -> Result<(), Error> {
-    // The end of central directory record is in the last 64 KiB + 22 bytes.
-    let floor = bytes.len().saturating_sub(65_557);
-    let eocd = (floor..bytes.len().saturating_sub(21))
-        .rev()
-        .find(|&i| bytes[i..].starts_with(b"PK\x05\x06"))
-        .ok_or_else(|| damaged("zip: no central directory"))?;
-    let count = le16(bytes, eocd + 10).ok_or_else(|| damaged("zip: cut short"))?;
-    let mut at = le32(bytes, eocd + 16).ok_or_else(|| damaged("zip: cut short"))?;
-    if count == 0xFFFF || at == 0xFFFF_FFFF {
-        return Err(damaged("zip: ZIP64 archives are not supported"));
-    }
-    for _ in 0..count {
-        let bad = || damaged("zip: damaged central directory");
-        if !bytes
-            .get(at..)
-            .is_some_and(|b| b.starts_with(b"PK\x01\x02"))
-        {
-            return Err(bad());
-        }
-        let name_len = le16(bytes, at + 28).ok_or_else(bad)?;
-        let extra_len = le16(bytes, at + 30).ok_or_else(bad)?;
-        let comment_len = le16(bytes, at + 32).ok_or_else(bad)?;
-        let name = bytes.get(at + 46..at + 46 + name_len).ok_or_else(bad)?;
-        let entry = ZipEntry {
-            name: String::from_utf8_lossy(name).replace('\\', "/"),
-            method: le16(bytes, at + 10).ok_or_else(bad)?,
-            crc: le32(bytes, at + 16).ok_or_else(bad)?,
-            packed: le32(bytes, at + 20).ok_or_else(bad)?,
-            size: le32(bytes, at + 24).ok_or_else(bad)?,
-            local: le32(bytes, at + 42).ok_or_else(bad)?,
-        };
-        at += 46 + name_len + extra_len + comment_len;
-        if entry.name.ends_with('/') {
-            continue;
-        }
-        if entry.packed == 0xFFFF_FFFF || entry.size == 0xFFFF_FFFF {
-            return Err(damaged("zip: ZIP64 archives are not supported"));
-        }
-        file(entry)?;
-    }
-    Ok(())
-}
-
 fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
     let mut out = Vec::new();
     let mut total = 0usize;
-    zip_entries(bytes, |e| {
-        let name = e.name;
+    for (entry, packing) in entries::list(bytes)?
+        .into_iter()
+        .filter_map(|mut e| e.zip.take().map(|packing| (e, packing)))
+    {
+        let name = entry.name;
         let bad = || damaged(format!("zip: damaged entry {name}"));
         if !bytes
-            .get(e.local..)
+            .get(entry.at..)
             .is_some_and(|b| b.starts_with(b"PK\x03\x04"))
         {
             return Err(bad());
         }
-        let start = e.local
+        let start = entry.at
             + 30
-            + le16(bytes, e.local + 26).ok_or_else(bad)?
-            + le16(bytes, e.local + 28).ok_or_else(bad)?;
+            + le16(bytes, entry.at + 26).ok_or_else(bad)?
+            + le16(bytes, entry.at + 28).ok_or_else(bad)?;
         let raw = bytes
             .get(start..)
-            .and_then(|tail| tail.get(..e.packed))
+            .and_then(|tail| tail.get(..packing.size))
             .ok_or_else(bad)?;
-        total = total.saturating_add(e.size);
+        total = total.saturating_add(entry.size);
         if total > MAX_UNPACKED {
             return Err(Error::TooLarge(format!(
                 "archive unpacks to more than {MAX_UNPACKED} bytes"
             )));
         }
-        let data = match e.method {
+        let data = match packing.method {
             0 => raw.to_vec(),
             8 => {
                 let mut out = Inflated::default();
-                out.member(raw, e.size)
-                    .map_err(|f| damaged(format!("zip: {name}: {}", f.text(e.size))))?;
+                out.member(raw, entry.size)
+                    .map_err(|f| damaged(format!("zip: {name}: {}", f.text(entry.size))))?;
                 out.finish()
             }
             m => return Err(damaged(format!("zip: {name} uses compression method {m}"))),
         };
-        if data.len() != e.size {
+        if data.len() != entry.size {
             return Err(bad());
         }
-        if crc32(&data) as usize != e.crc {
+        if crc32(&data) as usize != packing.crc {
             return Err(damaged(format!("zip: {name} does not match its checksum")));
         }
         out.push((name, data));
-        Ok(())
-    })?;
+    }
     Ok(out)
 }
 
@@ -458,7 +281,14 @@ fn gunzip(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Fault> {
     let mut out = Inflated::default();
     let mut rest = bytes;
     loop {
-        let body = gzip_body(rest)?;
+        let mut body = rest;
+        entries::gzip_header(&mut body).map_err(|e| {
+            Fault::Damaged(if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                "gzip: header cut short"
+            } else {
+                "gzip: not a gzip member with a deflate stream"
+            })
+        })?;
         let start = out.len;
         let used = out.member(body, limit)?;
         let trailer = (le32(body, used), le32(body, used + 4));
@@ -475,34 +305,6 @@ fn gunzip(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Fault> {
             return Ok(out.finish());
         }
     }
-}
-
-/// The DEFLATE data after a gzip member's header.
-fn gzip_body(bytes: &[u8]) -> Result<&[u8], Fault> {
-    let short = Fault::Damaged("gzip: header cut short");
-    let &[0x1F, 0x8B, method, flags, ..] = bytes else {
-        return Err(Fault::Damaged("gzip: not a gzip member"));
-    };
-    if method != 8 || flags & 0xE0 != 0 {
-        return Err(Fault::Damaged("gzip: not a deflate stream"));
-    }
-    let mut at = 10usize;
-    if flags & 4 != 0 {
-        at += 2 + le16(bytes, at).ok_or(short)?;
-    }
-    for bit in [8u8, 16] {
-        if flags & bit != 0 {
-            let end = bytes
-                .get(at..)
-                .and_then(|b| b.iter().position(|&c| c == 0))
-                .ok_or(short)?;
-            at += end + 1;
-        }
-    }
-    if flags & 2 != 0 {
-        at += 2;
-    }
-    bytes.get(at..).ok_or(short)
 }
 
 const fn crc_table() -> [u32; 256] {

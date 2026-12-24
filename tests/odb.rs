@@ -485,12 +485,16 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     gz
 }
 
-/// Whether `bytes` is told to be a job, and the names agree with what unpacking gives.
+/// Whether `bytes` is told to be a job, from memory and from a reader alike, and the names agree
+/// with what unpacking gives.
 fn is_job(name: &str, bytes: &[u8]) -> bool {
     let unpacked = odb::archive::unpack(name, bytes).unwrap();
     let names: Vec<String> = unpacked.into_iter().map(|e| e.0).collect();
     assert_eq!(odb::archive::entry_names(name, bytes).unwrap(), names);
-    odb::is_job_archive(name, bytes)
+    let job = odb::is_job_archive(name, bytes);
+    let from_reader = odb::is_job_archive_in(std::io::Cursor::new(bytes)).unwrap();
+    assert_eq!(from_reader, job);
+    job
 }
 
 #[test]

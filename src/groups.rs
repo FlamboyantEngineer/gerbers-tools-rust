@@ -1,7 +1,7 @@
 //! Group fabrication files by manifest and board name, without opening artwork.
 
 use crate::{
-    Error, SourceFile,
+    Error, NamedPoints, SourceBytes, SourceFile,
     layers::{
         NAME_SEPARATORS as SEP, altium_layer, from_words, is_board_image_extension,
         is_drill_extension, is_gerber_extension, is_job_extension, is_netlist_extension,
@@ -407,7 +407,7 @@ struct Manifest<'a> {
 }
 
 fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manifest<'a>, Error> {
-    let value: Value = serde_json::from_slice(crate::warning::strip_bom(bytes))
+    let value: Value = serde_json::from_str(&crate::warning::decode(bytes))
         .map_err(|_| Error::Manifest(format!("{job} must contain valid JSON")))?;
     let entries = value
         .get("FilesAttributes")
@@ -718,7 +718,20 @@ pub fn group_files(
 /// Returns an error for no files, a second job, malformed JSON, or a job none of whose layers
 /// is among the files.
 pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, Error> {
+    read_group_into(&stored(files), None)
+}
+
+/// [`read_group`] for files as they are stored, without a copy of them as text.
+///
+/// # Errors
+///
+/// As [`read_group`].
+pub fn read_group_bytes(files: &[SourceBytes<'_>]) -> Result<Design, Error> {
     read_group_into(files, None)
+}
+
+fn stored<'a>(files: &[SourceFile<'a>]) -> Vec<SourceBytes<'a>> {
+    files.iter().copied().map(SourceBytes::from).collect()
 }
 
 /// Reads a group and returns the IPC-D-356 test points used for this board.
@@ -731,14 +744,44 @@ pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, Error> {
 pub fn read_group_with_test_points(
     files: &[SourceFile<'_>],
 ) -> Result<(Design, Vec<crate::ipc356::TestPoint>), Error> {
-    let mut points = Vec::new();
-    let design = read_group_into(files, Some(&mut points))?;
-    Ok((design, points))
+    let mut named = NamedPoints::default();
+    let design = read_group_into(&stored(files), Some(&mut named))?;
+    Ok((design, named.points))
+}
+
+/// [`read_group_bytes`], and the component pins that the IPC-D-356 netlists of the group name:
+/// one for each net of a pin, vias left out.
+///
+/// ```
+/// use gerber_tools::{SourceBytes, read_group_with_pins};
+///
+/// let copper = b"%FSLAX46Y46*%%MOMM*%%ADD10C,1*%D10*X1000000Y1000000D03*M02*";
+/// let netlist = b"P  UNITS CUST 1\n\
+///     327GND              U1    -1          A01X+001000Y+001000\n999\n";
+/// let (design, pins) = read_group_with_pins(&[
+///     SourceBytes { name: "amp.gtl", data: copper },
+///     SourceBytes { name: "amp.ipc", data: netlist },
+/// ])?;
+/// assert_eq!((pins[0].designator.as_str(), pins[0].number.as_str()), ("U1", "1"));
+/// let board = design.board.unwrap();
+/// assert_eq!(pins[0].net.map(|net| board.nets[net].name.as_str()), Some("GND"));
+/// # Ok::<(), gerber_tools::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`read_group`].
+pub fn read_group_with_pins(
+    files: &[SourceBytes<'_>],
+) -> Result<(Design, Vec<crate::TestPin>), Error> {
+    let mut named = NamedPoints::default();
+    let design = read_group_into(files, Some(&mut named))?;
+    Ok((design, named.pins))
 }
 
 fn read_group_into(
-    files: &[SourceFile<'_>],
-    points: Option<&mut Vec<crate::ipc356::TestPoint>>,
+    files: &[SourceBytes<'_>],
+    named: Option<&mut NamedPoints>,
 ) -> Result<Design, Error> {
     let Some(first) = files.first() else {
         return Err(Error::NoFiles);
@@ -750,9 +793,9 @@ fn read_group_into(
     if !is_job(first.name) {
         let layers = files.iter().map(|f| {
             (
-                SourceFile {
+                SourceBytes {
                     name: file_name(f.name),
-                    text: f.text,
+                    data: f.data,
                 },
                 None,
             )
@@ -761,25 +804,25 @@ fn read_group_into(
             name,
             layers,
             &crate::JobSpecs::default(),
-            points,
+            named,
         ));
     }
     let sources = Sources::new(files.iter().map(|f| f.name));
-    let mut job = manifest(first.name, first.text.as_bytes(), &sources)?;
+    let mut job = manifest(first.name, first.data, &sources)?;
     let unlisted =
         sources.paths.iter().copied().filter(|p| {
             !job.functions.contains_key(p) && sources.directory(p) == folder(first.name)
         });
     let found = Companions::new(unlisted).of_job(&sources, first.name, &job.paths, true);
     job.paths.extend(found);
-    let texts: BTreeMap<_, _> = files.iter().map(|f| (f.name, f.text)).collect();
+    let contents: BTreeMap<_, _> = files.iter().map(|f| (f.name, f.data)).collect();
     let base = first.name.strip_suffix(name).unwrap_or("");
     let layers = job.paths.into_iter().map(|path| {
-        let layer = SourceFile {
+        let layer = SourceBytes {
             name: path.strip_prefix(base).unwrap_or(path),
-            text: texts[path],
+            data: contents[path],
         };
         (layer, job.functions.get(path))
     });
-    Ok(crate::read_layers(name, layers, &job.specs, points))
+    Ok(crate::read_layers(name, layers, &job.specs, named))
 }

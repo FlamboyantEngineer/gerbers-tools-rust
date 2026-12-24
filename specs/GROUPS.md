@@ -12,8 +12,8 @@ Code: `src/groups.rs`. `group_files` finds the boards among many paths; `read_gr
   opens nothing else.
 - **1.3** The board name of a file is its name without the part that names a layer (also in words, as
   `copper_top` or `solder_mask_bottom`, GT-LAYER-3.5), plating, a drill layer
-  pair, `-job`, or Altium's `Fabrication Testpoint Report for`. Case does not matter. A drill file whose
-  whole name is that of some artwork keeps its digits (`amp_1_2.drl`).
+  pair, KiCad's name of a layer of closed vias (`-filling-front-back`, `-plugging-front`),
+  `-job`, or Altium's `Fabrication Testpoint Report for`. Case does not matter. A drill file whose whole name is that of some artwork keeps its digits (`amp_1_2.drl`).
   The parts of a drill name come off one by one (`amp-RoundHoles-Plated`, `amp-PTH-1-2`) until artwork in the
   folder has the name. A file named after its layer only (`copper_top.gbr`, `profile.gbr`, `drill_1_16.xln`) has no
   board name.

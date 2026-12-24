@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use ecad_model::board::{
     Board, BoardText, Component, Drill, Graphic, Hole, NetId, NetInterner, Pad, PadCopper, PadKind,
-    PadShape, TextRole, Track, Via, ViaMask, Zone,
+    PadShape, TextRole, Track, Via, ViaMask, ViaProtection, Zone,
 };
 use ecad_model::geometry::{
     BBox, Contour, Coord, Point, Polygon, Shape, Size, Stroke, Text, TextMetrics, TextStyle,
@@ -19,6 +19,7 @@ use super::symbols::Std;
 use super::{Job, Quota};
 use crate::Error;
 use crate::aperture::{Budget, Exposed, Piece, convex_hull, pieces_cost, stadium};
+use crate::protection::{self, Mark, Marks};
 use crate::warning::Warnings;
 
 /// Deepest nesting of user symbols inside user symbols.
@@ -1268,6 +1269,7 @@ pub(crate) fn read(
     let mut via_lands: HashMap<usize, (Option<NetId>, Vec<Land>)> = HashMap::new();
     let mut late_copper: Vec<String> = Vec::new();
     let mut uncut_lands = 0usize;
+    let mut marks: Vec<(&str, Marks)> = Vec::new();
     for l in &mlayers {
         let Some(layer) = l.layer else {
             continue;
@@ -1280,6 +1282,24 @@ pub(crate) fn read(
         };
         let f = &f;
         feature_counts.insert(&l.key, f.items.len());
+        if l.class == Class::Other
+            && let Some(mark) = Mark::from_layer_name(&l.key)
+        {
+            let place = |item: &Feature| match &item.kind {
+                Kind::Pad { at, .. } if !item.negative => Some(*at),
+                _ => None,
+            };
+            let named = mark.is_through() && l.start.is_some();
+            marks.push((
+                l.name.as_str(),
+                Marks {
+                    mark,
+                    span: named
+                        .then(|| span_of(l, &mlayers, &rows, &mut warnings).unwrap_or_default()),
+                    places: f.items.iter().filter_map(place).collect(),
+                },
+            ));
+        }
         let copper = l.class == Class::Copper && !l.negative;
         let layer_tags = tags.get(l.key.as_str());
         // A negative feature erases only what comes before it in the file. Tracks and zones
@@ -1519,6 +1539,16 @@ pub(crate) fn read(
     }
     for h in free_holes {
         board.holes.push(hole_of(&h));
+    }
+    for (name, layer) in &marks {
+        let missed = protection::apply(layer, &mut board);
+        if missed > 0 {
+            diag(
+                design,
+                "odb.vias.no-hole-to-protect",
+                format!("layer {name}: {missed} mark(s) of protected vias are at no plated hole"),
+            );
+        }
     }
 
     read_profile(job, &sdir, job_units, &mut board, design);
@@ -2261,6 +2291,7 @@ fn hole_of(h: &Drilled) -> Hole {
         position,
         drill: drill_of(h, position, 0.0),
         span: h.span,
+        protection: ViaProtection::default(),
     }
 }
 
@@ -2308,6 +2339,7 @@ fn add_vias(
             net,
             mask: [ViaMask::Covered; 2],
             layer_diameters,
+            protection: ViaProtection::default(),
         });
     }
     for (i, l) in lands.iter().enumerate() {

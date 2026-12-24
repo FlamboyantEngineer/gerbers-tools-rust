@@ -21,7 +21,9 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use ecad_model::board::ViaProtection;
 use ecad_model::geometry::{Coord, NM_PER_MIL, NM_PER_MM, Point};
+use ecad_model::layer::Side;
 
 use crate::layers;
 use crate::warning::{self, COORD_LIMIT, NM_PER_INCH, Warning, Warnings, to_coord};
@@ -45,6 +47,8 @@ pub struct Drilled {
     pub diameter: Coord,
     /// Whether the hole wall is plated, when the file says (per tool, else for the file).
     pub plated: Option<bool>,
+    /// What closes the hole, for a via whose tool says so (`TA.AperFunction,…,ViaDrill,VII`).
+    pub protection: ViaProtection,
 }
 
 /// The result of reading one drill file.
@@ -181,6 +185,9 @@ struct Reader {
     tool: u32,
     /// Sticky plating for the tools defined next (`;TYPE=…`, `TA.AperFunction`).
     current_type: Option<bool>,
+    /// Sticky via protection for the tools defined next (`TA.AperFunction`).
+    current_protection: ViaProtection,
+    tool_protection: HashMap<u32, ViaProtection>,
     file_function: Option<String>,
     pos: Point,
     incremental: bool,
@@ -416,6 +423,8 @@ impl Reader {
             comment_sizes: HashMap::new(),
             tool: 0,
             current_type: None,
+            current_protection: ViaProtection::default(),
+            tool_protection: HashMap::new(),
             file_function: None,
             pos: Point::ZERO,
             incremental: false,
@@ -605,8 +614,13 @@ impl Reader {
                 self.file_function = Some(f.trim().to_owned());
             } else if let Some(f) = a.strip_prefix("TA.APERFUNCTION,") {
                 self.current_type = layers::plating_from_function(f);
+                // A one-sided type does not name its side, which is then taken to be the top.
+                self.current_protection = layers::via_type_from_function(f)
+                    .map(|kind| ViaProtection::from_ipc4761(kind, Side::Top))
+                    .unwrap_or_default();
             } else if a.starts_with("TD") {
                 self.current_type = None;
+                self.current_protection = ViaProtection::default();
             }
             return;
         }
@@ -808,6 +822,7 @@ impl Reader {
             let value = value[..end].trim_end_matches(',').replace(',', ".");
             let dia = warning::finite(&value).map_or(0, |v| to_coord(v * self.to_nm()));
             self.tools.insert(n, dia);
+            self.tool_protection.insert(n, self.current_protection);
             if let Some(t) = self.current_type {
                 self.tool_plated.insert(n, t);
             } else {
@@ -950,6 +965,11 @@ impl Reader {
             end,
             diameter,
             plated,
+            protection: self
+                .tool_protection
+                .get(&self.tool)
+                .copied()
+                .unwrap_or_default(),
         });
     }
 

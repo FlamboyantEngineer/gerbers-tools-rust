@@ -4,6 +4,7 @@
 //! attribute, then the file name as KiCad, Altium, Protel, Eagle and `OrCAD` write it. The
 //! `is_…_extension` functions only help choose which files to load.
 
+use ecad_model::board::Ipc4761;
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
 use crate::excellon;
@@ -199,6 +200,14 @@ pub(crate) fn plating_from_function(function: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// The via protection in an aperture function such as `Plated,PTH,ViaDrill,VII` or
+/// `ViaDrill,V`; `None` without one, and for a hole that is no via.
+pub(crate) fn via_type_from_function(function: &str) -> Option<Ipc4761> {
+    let mut fields = function.split([',', '*']).map(str::trim);
+    fields.find(|f| f.eq_ignore_ascii_case("viadrill"))?;
+    Ipc4761::from_name(fields.next()?)
 }
 
 /// Whether a `FileFunction` value is that of a drill file (not of a drill map).

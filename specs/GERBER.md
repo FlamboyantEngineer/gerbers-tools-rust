@@ -102,8 +102,8 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
   `%TD*%`. An empty name and `N/C` mean no net. Only the first name of a list is used.
 - **9.3** `\uXXXX` and `\UXXXXXXXX` escapes are decoded, UTF-16 pairs included; control characters are dropped and a
   malformed escape stays as written.
-- **9.4** Aperture attributes (`TA`) and the object attributes `.P` and `.C` (pins and components) are
-  ignored: a Gerber set has no components and no pads.
+- **9.4** Aperture attributes (`TA`), other than the via type of a drill file (GT-DRILL-5.3), and the object
+  attributes `.P` and `.C` (pins and components) are ignored: a Gerber set has no components and no pads.
 
 ## GT-GERBER-10 Deprecated image commands
 

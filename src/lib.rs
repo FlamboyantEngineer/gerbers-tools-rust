@@ -69,15 +69,17 @@ pub mod ipc356;
 pub mod layers;
 mod netlist;
 pub mod odb;
+mod protection;
 #[cfg(test)]
 mod summary;
 pub mod warning;
 
-use ecad_model::board::{Board, Drill, Graphic, Hole, NetInterner};
+use ecad_model::board::{Board, Drill, Graphic, Hole, NetInterner, ViaProtection};
 use ecad_model::geometry::{BBox, Contour, Coord, PathSegment, Point, Shape, Stroke};
 use ecad_model::layer::{Layer, LayerInfo, LayerSpan};
 use ecad_model::outline;
 use ecad_model::{Design, Diagnostic, SourceFormat};
+use protection::{Mark, Marks};
 
 pub use error::Error;
 pub use warning::Warning;
@@ -160,6 +162,8 @@ struct Artwork<'a> {
     /// A non-copper image whose polarity is not drawn as the file means it.
     polarity_warning: Option<(&'static str, &'static str)>,
     function: Option<String>,
+    /// Set for a layer that marks protected vias.
+    mark: Option<Mark>,
     image: gerber::Image,
 }
 
@@ -376,13 +380,20 @@ fn read_layers_within<'a>(
                     .get("FilePolarity")
                     .and_then(|v| v.first().cloned())
                     .or_else(|| job.and_then(|j| j.polarity.clone()));
+                let mark = function.as_deref().and_then(Mark::from_file_function);
+                let mut next_user = || {
+                    let l = Layer::User(user);
+                    user = user.saturating_add(1);
+                    l
+                };
                 let layer = function
                     .as_deref()
                     .and_then(layers::from_file_function)
+                    // The name of a layer of marks may hold a side, but no layer.
+                    .or_else(|| mark.map(|_| next_user()))
                     .or_else(|| layers::from_name(f.name))
                     .unwrap_or_else(|| {
-                        let l = Layer::User(user);
-                        user = user.saturating_add(1);
+                        let l = next_user();
                         design.diagnostics.push(Diagnostic::info(
                             "gerber.layers.unidentified",
                             format!(
@@ -425,6 +436,7 @@ fn read_layers_within<'a>(
                     negative,
                     polarity_warning,
                     function,
+                    mark,
                     image,
                 });
             }
@@ -472,6 +484,7 @@ fn read_layers_within<'a>(
     // Only infer KiCad abbreviations when every X2 copper name used for
     // connectivity comes from KiCad. Mixed exports can otherwise hide shorts.
     let mut kicad = true;
+    let mut marks: Vec<(&str, Marks)> = Vec::new();
     for art in &mut artwork {
         let layer = art.layer;
         if layer != Layer::Drill
@@ -493,6 +506,20 @@ fn read_layers_within<'a>(
                 .push(Diagnostic::warning(code, format!("{}: {text}", art.name)));
         }
         let items = std::mem::take(&mut art.image.items);
+        if let Some(mark) = art.mark {
+            let dark = items.iter().filter(|it| it.filled && !it.clear);
+            marks.push((
+                art.name,
+                Marks {
+                    mark,
+                    span: mark
+                        .is_through()
+                        .then(|| layers::kicad_drill_span(art.name))
+                        .flatten(),
+                    places: dark.map(|it| it.shape.bbox().center()).collect(),
+                },
+            ));
+        }
         let items = if layer == Layer::Drill
             && let Some(function) = art.function.as_deref()
             && layers::is_drill_function(function)
@@ -590,6 +617,15 @@ fn read_layers_within<'a>(
     refit_guessed_formats(&board, &mut drills, &mut design);
     design.diagnostics.extend(ignored_pairs);
     add_holes(&mut board, &drills);
+    for (file, layer) in &marks {
+        let missed = protection::apply(layer, &mut board);
+        if missed > 0 {
+            design.diagnostics.push(Diagnostic::warning(
+                "gerber.layers.no-hole-to-protect",
+                format!("{file}: {missed} mark(s) of protected vias are at no plated hole"),
+            ));
+        }
+    }
     assemble_outline(&mut board, &regions, &mut design);
     let aliases = netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
     if let Some(points) = points {
@@ -901,6 +937,11 @@ fn gerber_holes(
             rest.push(it);
             continue;
         }
+        // As in an Excellon file, a one-sided type is taken to mean the top.
+        let protection = it
+            .protection
+            .map(|kind| ViaProtection::from_ipc4761(kind, ecad_model::layer::Side::Top))
+            .unwrap_or_default();
         if it.filled
             && let Some((start, end, diameter)) = stadium_axis(&it.shape)
             && diameter <= excellon::MAX_DIAMETER
@@ -910,6 +951,7 @@ fn gerber_holes(
                 end,
                 diameter,
                 plated,
+                protection,
             });
             continue;
         }
@@ -922,6 +964,7 @@ fn gerber_holes(
                     end: center,
                     diameter: radius * 2,
                     plated,
+                    protection,
                 });
             }
             Shape::Line { start, end } if !it.filled && it.width > 0 => {
@@ -930,6 +973,7 @@ fn gerber_holes(
                     end,
                     diameter: it.width,
                     plated,
+                    protection,
                 });
             }
             Shape::Arc {
@@ -956,6 +1000,7 @@ fn gerber_holes(
                     end: pair[1],
                     diameter: it.width,
                     plated,
+                    protection,
                 }));
             }
             _ => {
@@ -1005,6 +1050,8 @@ struct IndexedHole<'a> {
     /// Whether matching Gerber holes are plated, and whether some are not.
     plated: bool,
     non_plated: bool,
+    /// What closes the hole in the Gerber files.
+    protection: ViaProtection,
 }
 
 /// The span, then the start, the end and the diameter in steps of [`HoleIndex::CELL`].
@@ -1037,6 +1084,7 @@ impl<'a> HoleIndex<'a> {
                 hole,
                 plated: false,
                 non_plated: false,
+                protection: ViaProtection::default(),
             });
         }
     }
@@ -1105,6 +1153,9 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
                 for k in excellon.find(span, h) {
                     excellon.entries[k].plated |= h.plated == Some(true);
                     excellon.entries[k].non_plated |= h.plated == Some(false);
+                    if !h.protection.is_none() {
+                        excellon.entries[k].protection = h.protection;
+                    }
                 }
             }
         }
@@ -1113,7 +1164,8 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
         let span = d.layers.span(count);
         for h in &d.holes {
             // An Excellon hole finds itself, and with it what the Gerber files say.
-            let duplicate = if excellon.entries.is_empty() || !d.from_gerber && h.plated.is_some() {
+            let complete = h.plated.is_some() && !h.protection.is_none();
+            let duplicate = if excellon.entries.is_empty() || !d.from_gerber && complete {
                 None
             } else {
                 excellon
@@ -1144,6 +1196,10 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
                     ..Drill::default()
                 },
                 span,
+                protection: match duplicate {
+                    Some(m) if h.protection.is_none() => m.protection,
+                    _ => h.protection,
+                },
             });
         }
     }

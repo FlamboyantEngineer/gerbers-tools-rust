@@ -42,7 +42,8 @@ Code: `src/layers.rs` (identification) and `src/lib.rs` (`read_set`, `read_file`
 | `Plated`, `NonPlated`, `MixedPlating`, `Drillmap` | drill |
 
 - **2.3** The side is `Top`, `Bot` or `Bottom` in any field; without one, the top.
-- **2.4** Other functions (`Vcut`, `Viafill`, `Other`, …) name no layer.
+- **2.4** Other functions (`Vcut`, `Viafill`, `Other`, …) name no layer. Those of closed vias (GT-LAYER-8) get a user
+  layer of their own without a note.
 
 ## GT-LAYER-3 Layer from the file name
 
@@ -118,3 +119,13 @@ Folders and case do not matter. The first rule that fits decides.
 - **7.3** Strokes that do not close give `gerber.layers.open-outline`. If a closed contour covers the whole
   drawing, or they cover at least half its box together, the closed contours are the outline. If not, the box of the drawing
   is the outline and the closed contours are cut-outs. A box without an area is no outline: 7.2 goes on.
+
+## GT-LAYER-8 Closed vias
+
+- **8.1** A file whose function is `Viafill`, or KiCad's `Other,Filling`, `Other,Capping`, `Other,Plugging-Front|Back`
+  or `Other,Covering-Front|Back`, marks the vias that are filled, capped, plugged or covered. Each plated hole
+  within 3 µm in X and in Y of the centre of one of its dark filled objects gets that in `Hole::protection`.
+- **8.2** `Other,Tenting-Front|Back` changes nothing: the solder mask shows it.
+- **8.3** A layer pair in the name of a filling or capping file (`-filling-front-in1`, GT-DRILL-6.2) limits it to the
+  holes with that span. A mark on one side counts only for holes that reach the side.
+- **8.4** Marks at no such hole give one `gerber.layers.no-hole-to-protect` for the file.

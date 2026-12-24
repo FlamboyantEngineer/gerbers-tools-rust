@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use ecad_model::board::Ipc4761;
 use ecad_model::geometry::{
     Contour, Coord, NM_PER_MM, PathSegment, Point, Polygon, Shape, signed_area,
 };
@@ -33,6 +34,7 @@ use crate::aperture::{
     self, Aperture, Area, Budget, Exposed, Hole, MAX_HELD_VERTICES, Macro, MacroBudget, Piece,
     contours_cost, convex_hull, flat_len_all, stadium,
 };
+use crate::layers;
 use crate::warning::{self, COORD_LIMIT, NM_PER_INCH, Warning, Warnings, finite, to_coord};
 
 /// Most objects one image may hold, counting step-and-repeat copies and aperture block
@@ -92,6 +94,9 @@ pub struct Item {
     pub clear: bool,
     /// Net name from an `.N` object attribute. Items of one net share the string.
     pub net: Option<Rc<str>>,
+    /// The via protection type of a via hole, from the `.AperFunction` attribute
+    /// (`ViaDrill,VII`) of the aperture that made it.
+    pub protection: Option<Ipc4761>,
     /// The drawn centre line or arc of a filled body that an aperture other than a solid
     /// circle swept, set on the first such body of a draw: the path the board profile is
     /// built from.
@@ -109,6 +114,7 @@ impl Item {
             region: self.region,
             clear: self.clear,
             net: self.net.clone(),
+            protection: self.protection,
             path: self.path.as_ref().map(map),
         }
     }
@@ -159,6 +165,10 @@ struct Plotter {
     multi_quadrant: bool,
     aperture: Option<i32>,
     apertures: HashMap<i32, Aperture>,
+    /// The via protection of the apertures defined with one.
+    via_types: HashMap<i32, Ipc4761>,
+    /// The one of the apertures defined next.
+    via_function: Option<Ipc4761>,
     /// The flashed shapes of each aperture, all dark, worked out at its first flash. Redefining
     /// an aperture drops its entry.
     flashes: HashMap<i32, Rc<[Shape]>>,
@@ -360,6 +370,8 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
         multi_quadrant: true,
         aperture: None,
         apertures: HashMap::new(),
+        via_types: HashMap::new(),
+        via_function: None,
         flashes: HashMap::new(),
         swept: HashMap::new(),
         bodies: HashMap::new(),
@@ -593,6 +605,14 @@ impl Plotter {
                 if rest.is_empty() || rest == ".N" {
                     self.net = None;
                 }
+                if rest.is_empty() || rest == ".AperFunction" {
+                    self.via_function = None;
+                }
+            }
+            "TA" => {
+                if let Some(function) = rest.strip_prefix(".AperFunction") {
+                    self.via_function = layers::via_type_from_function(function);
+                }
             }
             "IP" => self.image_negative = rest.starts_with("NEG"),
             "SF" => {
@@ -619,7 +639,7 @@ impl Plotter {
                     );
                 }
             }
-            "TA" | "IN" | "LN" => {}
+            "IN" | "LN" => {}
             _ => self.unsupported(cmd),
         }
     }
@@ -772,6 +792,14 @@ impl Plotter {
             );
         }
         self.apertures.insert(d, ap);
+        if let Some(kind) = self.via_function {
+            self.via_types.insert(d, kind);
+        }
+    }
+
+    /// The via protection type of the selected aperture.
+    fn via_type(&self) -> Option<Ipc4761> {
+        self.via_types.get(&self.aperture?).copied()
     }
 
     fn macro_limit(&mut self) {
@@ -802,6 +830,7 @@ impl Plotter {
 
     fn forget_aperture(&mut self, d: i32) {
         self.apertures.remove(&d);
+        self.via_types.remove(&d);
         self.flashes.remove(&d);
         self.swept.remove(&d);
         self.bodies.remove(&d);
@@ -936,6 +965,7 @@ impl Plotter {
             region: false,
             clear: self.clear,
             net: self.net.clone(),
+            protection: self.via_type(),
             path: None,
         };
         self.push_item(item);
@@ -1258,6 +1288,7 @@ impl Plotter {
                         region: false,
                         clear: self.clear,
                         net: self.net.clone(),
+                        protection: self.via_type(),
                         path: Some(Shape::Line {
                             start: from,
                             end: to,
@@ -1364,6 +1395,7 @@ impl Plotter {
                 region: false,
                 clear: self.clear,
                 net: self.net.clone(),
+                protection: self.via_type(),
                 path: None,
             };
             if !self.push_item(item) {
@@ -1441,6 +1473,7 @@ impl Plotter {
             region: false,
             clear: self.clear,
             net: self.net.clone(),
+            protection: self.via_type(),
             path: drawn_path.take(),
         })
     }
@@ -1651,6 +1684,7 @@ impl Plotter {
                 region: true,
                 clear: self.clear,
                 net: self.net.clone(),
+                protection: self.via_type(),
                 path: None,
             };
             if !self.push_item(item) {
@@ -1714,6 +1748,7 @@ impl Plotter {
                 region: false,
                 clear: self.clear,
                 net: self.net.clone(),
+                protection: self.via_type(),
                 path: None,
             };
             if !self.push_item(item) {

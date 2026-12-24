@@ -64,6 +64,31 @@ fn strip_layer_pair(name: &str) -> &str {
         .map_or(name, |(base, _)| base)
 }
 
+/// `stem` without the end that KiCad gives the files about closed vias: `-filling-front-back`,
+/// `-capping-in1-in2`, `-plugging-front`, `-covering-back` or `-tenting-front`. `None` when it
+/// has no such end.
+fn strip_via_work(stem: &str) -> Option<&str> {
+    let works = |name: &str, known: &[&str]| -> Option<usize> {
+        let (head, last) = name.rsplit_once(SEP).unwrap_or(("", name));
+        known
+            .iter()
+            .any(|k| last.eq_ignore_ascii_case(k))
+            .then_some(head.len())
+    };
+    let pair = strip_layer_pair(stem);
+    let end = if pair.len() < stem.len() {
+        works(pair, &["filling", "capping"])
+    } else {
+        None
+    };
+    let end = end.or_else(|| {
+        let (name, side) = stem.rsplit_once(SEP)?;
+        let sided = side.eq_ignore_ascii_case("front") || side.eq_ignore_ascii_case("back");
+        works(name, &["plugging", "covering", "tenting"]).filter(|_| sided)
+    })?;
+    stem.get(..end)
+}
+
 /// Whether `path` is a drill file or a drill map: an Excellon extension, or Gerber artwork
 /// named like KiCad's Gerber drill files (`-drl.gbr`) and drill maps (`-drl_map.gbr`).
 fn is_drill_like(path: &str) -> bool {
@@ -177,6 +202,9 @@ fn board_name_of_layer(path: &str) -> &str {
     let is_layer = !is_job(path) && !is_netlist(path);
     if is_layer && from_words(stem).is_some() {
         return "";
+    }
+    if is_layer && let Some(board) = strip_via_work(stem) {
+        return board;
     }
     let Some((head, last)) = stem.rsplit_once(SEP).filter(|(s, _)| !s.is_empty()) else {
         let generic = matches!(

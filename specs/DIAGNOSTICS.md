@@ -61,6 +61,7 @@
 | `gerber.layers.duplicate-layer` | warning | Two files draw one layer |
 | `gerber.layers.layer-order` | warning | The order of the inner layers is a guess |
 | `gerber.layers.negative-image` | warning | A negative image drawn as positive |
+| `gerber.layers.no-hole-to-protect` | warning | Marks of filled, capped, plugged or covered vias at no plated hole |
 | `gerber.layers.open-outline` | warning | The board outline does not close |
 | `gerber.layers.outline-from-mechanical` | note | The outline comes from mechanical layer 1 |
 | `gerber.layers.positive-mask` | warning | A mask that shows the material drawn as openings |
@@ -116,6 +117,7 @@
 | `odb.symbols.recursive` | warning | A symbol that holds itself or nests too deep |
 | `odb.symbols.too-large` | warning | A symbol, or all placed ones with the package outlines, past a limit |
 | `odb.symbols.unknown` | warning | Symbols that are not known |
+| `odb.vias.no-hole-to-protect` | warning | Marks of filled, capped, plugged or covered vias at no plated hole |
 | `odb.vias.shape` | warning | Via lands that are not round drawn as circles |
 | `odb.stackup.copper-weight` | note | A metric copper weight that can be ounces or micrometres |
 | `odb.stackup.partial` | note | Copper layers that touch: the stack-up is left out |

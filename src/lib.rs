@@ -2312,7 +2312,7 @@ mod golden {
         let mut paths = Vec::new();
         files(root, &mut paths);
         paths.sort();
-        let mut got = Vec::new();
+        let mut changed = Vec::new();
         for p in &paths {
             let parts: Vec<_> = p
                 .strip_prefix(root)
@@ -2329,26 +2329,20 @@ mod golden {
                 "unexpected stack regions in {name}"
             );
             let summary = crate::summary::design(&design);
-            got.push((name, crate::summary::hash(&summary), summary));
-        }
-        let changed: Vec<String> = got
-            .iter()
-            .filter(|(name, hash, _)| {
-                !EXPECTED
-                    .iter()
-                    .any(|(n, h)| *n == name.as_str() && h == hash)
-            })
-            .map(|(name, hash, summary)| {
+            let hash = crate::summary::hash(&summary);
+            // Keep diagnostics for mismatches only. Each complete plot and its
+            // summary can be released before the next probe, even on failure.
+            if !EXPECTED.contains(&(name.as_str(), hash)) {
                 let head: String = summary.chars().take(600).collect();
-                format!("(\"{name}\", {hash:#018x}),\n{head}")
-            })
-            .collect();
+                changed.push(format!("(\"{name}\", {hash:#018x}),\n{head}"));
+            }
+        }
         assert!(
             changed.is_empty(),
             "fixtures read differently:\n{}",
             changed.join("\n")
         );
-        assert_eq!(got.len(), EXPECTED.len(), "a fixture is missing");
+        assert_eq!(paths.len(), EXPECTED.len(), "a fixture is missing");
     }
 
     /// The hash of each fixture's summary.

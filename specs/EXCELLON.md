@@ -77,6 +77,9 @@ holes and slots, plating, layer pair, warnings.
   `NPTH…`, `nonplated…`, `unplated…`, or `non` or `not` before `PTH` or `plated…`). A name with both kinds says
   nothing.
 - **5.2** A hole nothing says anything about counts as plated on the board.
+- **5.3** A tool (in a Gerber drill file, an aperture) with the function `ViaDrill,<type>`, such as `Plated,PTH,ViaDrill,VII`,
+  makes vias closed as that IPC-4761 type says (`Hole::protection`). A one-sided type is taken to be on the top,
+  since the file does not name the side.
 
 ## GT-DRILL-6 Layer pair
 
@@ -98,10 +101,11 @@ holes and slots, plating, layer pair, warnings.
   same hole in an Excellon file, else 5.2.
 - **7.3** A hole in both an Excellon and a Gerber drill file (same span, ends within 3 µm in X and in Y,
   diameter within 4 µm, either direction) counts once, from the Excellon file. When that file does not say
-  whether it is plated, the Gerber file does; plated wins when Gerber files disagree.
+  whether it is plated, the Gerber file does; plated wins when Gerber files disagree. The same goes
+  for its via type.
 
 ## Known gaps
 
-- Aperture functions (`TA.AperFunction`) of a Gerber drill file with the function `MixedPlating` are not read, so
-  they do not tell plated holes from others.
+- Aperture functions (`TA.AperFunction`) of a Gerber drill file with the function `MixedPlating` are read for
+  the via type only, so they do not tell plated holes from others.
 - Depths, feeds and speeds are ignored.

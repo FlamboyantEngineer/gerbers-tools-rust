@@ -101,6 +101,10 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   stay graphics with the net. A slot of a via is a slot without a net, with the note `odb.vias.slot`.
 - **7.5** Round lines and arcs on positive copper become tracks, surfaces with a net become filled zones,
   everything else graphics.
+- **7.6** KiCad's `DOCUMENT` layers `filling_<top>-<bottom>`, `capping_<top>-<bottom>`, `plugging_front|back` and
+  `covering_front|back` hold a pad at each via that is closed that way. It is set as the `protection` of the via or
+  plated hole there (within 3 µm); the first two only on those with the span of the layer. Pads at none give
+  `odb.vias.no-hole-to-protect`. The layers are drawn too.
 
 ## GT-ODB-8 Drills
 
@@ -151,3 +155,4 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 
 - Not read: `netlists/`, `bom`, `extents`, `wheels`, `forms`, `flows`, the job's fonts, and symbol attributes.
 - Panels are not expanded, routs are not holes, barcodes, negative text and resizing are not drawn.
+- Of closed vias, only KiCad's layer names are known, not how other programs write them.

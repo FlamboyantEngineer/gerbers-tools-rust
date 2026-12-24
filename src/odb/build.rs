@@ -1993,17 +1993,13 @@ fn add_component(
         footprint: package
             .and_then(|p| symbols.job.quota.copy(&p.name))
             .unwrap_or_default(),
-        library: None,
         position: c.at,
         rotation,
         side,
         properties,
-        models: Vec::new(),
         height,
-        exclude_from_bom: false,
-        do_not_populate: false,
         uid: c.id,
-        board_only: false,
+        ..Component::default()
     };
     let id = board.components.len();
     if let Some(p) = package

@@ -214,6 +214,11 @@ enum Raw {
     Outline(Outline),
 }
 
+/// [`read`] for the bytes of a file: UTF-8, or Latin-1 when they are not valid UTF-8.
+pub fn read_bytes(bytes: &[u8]) -> Netlist {
+    read(&crate::warning::decode(bytes))
+}
+
 /// Reads a netlist. Never fails: unreadable records are skipped with a warning.
 pub fn read(text: &str) -> Netlist {
     let text = strip_bom_str(text);

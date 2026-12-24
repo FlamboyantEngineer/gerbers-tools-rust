@@ -2,7 +2,8 @@
 
 Code: `src/odb/mod.rs` (the job), `parse.rs` (files), `symbols.rs` (standard symbols), `build.rs` (the
 board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb::is_job_archive`,
-`odb::is_odb_tree`. Archives are in [ARCHIVES.md](ARCHIVES.md).
+`odb::is_job_archive_in`, `odb::is_odb_tree`, `odb::find_jobs`, `odb::is_job_file`, `odb::open_job`,
+`odb::open_archive`. Archives are in [ARCHIVES.md](ARCHIVES.md).
 
 ## GT-ODB-1 The job
 
@@ -16,6 +17,15 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   a step asked for that does not exist (`MissingStep`), and those of the archive (GT-ARCHIVE-3.3). A design that is returned always has a board.
 - **1.5** `misc/info` gives the version (`ODB_VERSION_MAJOR.MINOR`), the generator (`SAVE_APP`, else
   `ODB_SOURCE`) and the default `UNITS`. No version is refused.
+- **1.6** `find_jobs` lists the unpacked jobs among paths with `/`: one for each folder that holds a `matrix/matrix`,
+  plain or packed, with the files in its folders `matrix`, `misc`, `steps`, `symbols` and `fonts`, in any case of
+  letters. Other files beside them are not part of the job. `is_job_file` asks the same of one path.
+- **1.7** `is_archive_name` goes by the extension: `tgz`, `tar.gz`, `tar`, `tar.z`, `zip`, `odb`, `odb++` or `odbpp`.
+  The contents decide.
+- **1.8** `open_job` reads an unpacked job from an `ecad_model::files::SourceFiles`: only the files the board needs, one
+  after another. A file that is missing or cannot be read counts as missing, with the error
+  `odb.job.unreadable-file`, which says why; when it is the matrix, the job is an error (`Unreadable`).
+  `open_archive` does the same for an archive.
 
 ## GT-ODB-2 Step
 

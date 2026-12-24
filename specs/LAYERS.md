@@ -21,6 +21,9 @@ Code: `src/layers.rs` (identification) and `src/lib.rs` (`read_set`, `read_file`
 - **1.6** Extensions alone never decide what a file is. `is_gerber_extension`, `is_drill_extension`,
   `is_netlist_extension` and `is_job_extension` help a program choose files to load; `txt` counts as a drill
   extension.
+- **1.7** `role_of_name` puts them together, with the names of archives and of an ODB++ matrix (GT-ODB-1), and tells
+  what a file is for from its path. It says nothing of a `txt` file: only the artwork beside it tells
+  (GT-GROUP-1.2).
 
 ## GT-LAYER-2 Layer from the file function
 

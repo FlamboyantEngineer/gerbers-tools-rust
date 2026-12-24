@@ -533,7 +533,7 @@ fn crowded_subnets_and_tables_stay_linear() {
     let d = read(FOUR, &[("layers/drill/features", &(names + &pads))]);
     assert_eq!(board(&d).holes.len(), N);
     let took = start.elapsed();
-    assert!(took < Duration::from_secs(60), "{took:?}");
+    assert!(took < Duration::from_mins(1), "{took:?}");
 }
 
 /// GO8-10: finding the step looks at each file a few times, not once per step.

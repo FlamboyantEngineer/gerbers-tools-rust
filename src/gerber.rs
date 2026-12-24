@@ -241,8 +241,8 @@ pub fn read(text: &str) -> Image {
 }
 
 /// Parses and plots a Gerber file given as bytes. The format is ASCII; a UTF-8 byte order mark
-/// is skipped, attribute values are decoded as UTF-8 (invalid sequences replaced), and other
-/// bytes outside ASCII are ignored with a warning.
+/// is skipped, attribute values are read as UTF-8, or as Latin-1 when the file is not valid UTF-8,
+/// and other bytes outside ASCII are ignored with a warning.
 pub fn read_bytes(bytes: &[u8]) -> Image {
     read_limited(bytes, Limits::default())
 }
@@ -278,6 +278,12 @@ impl SetBudget {
             segments,
             ..Self::default().0
         })
+    }
+
+    /// Adds room for as many objects, each with one segment.
+    pub(crate) fn allow(&mut self, objects: usize) {
+        self.0.items = self.0.items.saturating_add(objects);
+        self.0.segments = self.0.segments.saturating_add(objects);
     }
 
     /// Whether no further object fits.
@@ -398,7 +404,8 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
         warnings: Warnings::default(),
         out: Image::default(),
     };
-    let bytes = warning::strip_bom(bytes);
+    let text = warning::decode(bytes);
+    let bytes = text.as_bytes();
     let ended = p.run(bytes);
     p.finish_step_repeat();
     if !ended && !bytes.trim_ascii().is_empty() {

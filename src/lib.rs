@@ -9,8 +9,12 @@
 //! | the files of one board | [`read_set`] |
 //! | one file | [`read_file`] |
 //! | a folder with any number of boards, with or without job files (`.gbrjob`) | [`group_files`], then [`read_group`] for one of its groups |
-//! | the same, and the netlist's points with it | [`read_group_with_test_points`] |
-//! | an ODB++ archive or folder | [`odb::read_archive`] or [`odb::read_files`] |
+//! | the same, with the files read one by one from a disk or a map | [`open_group`] |
+//! | the same, and every record of the netlist | [`read_group_with_test_points`] |
+//! | an ODB++ archive or folder | [`odb::read_archive`] or [`odb::read_files`], [`odb::open_job`] for a [source of files](ecad_model::files::SourceFiles) |
+//!
+//! Files as they are stored, which need not be UTF-8, go to [`read_set_bytes`],
+//! [`read_file_bytes`] and [`read_group_bytes`].
 //!
 //! All give an [`ecad_model::Design`]: the board in `board`, and every problem in `diagnostics`
 //! with a stable code. Only a group or an ODB++ job can fail as a whole, with an [`Error`]. In a
@@ -39,7 +43,8 @@
 //! # Reading one format
 //!
 //! [`gerber`], [`excellon`] and [`ipc356`] read a single file into its own types, without a
-//! board. [`layers`] tells what a file is. [`odb::archive`] unpacks archives in memory. A
+//! board. [`layers`] tells what a file is, and [`role_of_name`] what its name says before it
+//! is opened. [`odb::archive`] unpacks archives in memory. A
 //! [`Warning`] is one problem these report.
 //!
 //! # Conventions
@@ -70,6 +75,7 @@ pub mod layers;
 mod netlist;
 pub mod odb;
 mod protection;
+mod source;
 #[cfg(test)]
 mod summary;
 pub mod warning;
@@ -84,8 +90,10 @@ use protection::{Mark, Marks};
 pub use error::Error;
 pub use warning::Warning;
 
-pub use groups::{GerberGroup, group_files, read_group, read_group_with_test_points};
-pub use layers::{FileKind, identify};
+pub use groups::{
+    GerberGroup, group_files, open_group, read_group, read_group_bytes, read_group_with_test_points,
+};
+pub use layers::{FileKind, FileRole, identify, identify_bytes, role_of_name};
 
 /// The README's examples, compiled as doctests.
 #[cfg(doctest)]
@@ -97,9 +105,28 @@ struct Readme;
 pub struct SourceFile<'a> {
     /// File name, used to identify the layer when the file has no X2 attributes.
     pub name: &'a str,
-    /// File text. The formats are ASCII; decode other bytes with
-    /// [`String::from_utf8_lossy`].
+    /// File text. Give bytes that may not be UTF-8 as [`SourceBytes`]: a replacement character
+    /// can make one net of two.
     pub text: &'a str,
+}
+
+/// One input file as it is stored: its name and bytes. The formats are ASCII; names in them are
+/// read as UTF-8, or as Latin-1 when the file is not valid UTF-8.
+#[derive(Debug, Clone, Copy)]
+pub struct SourceBytes<'a> {
+    /// File name, used to identify the layer when the file has no X2 attributes.
+    pub name: &'a str,
+    /// File contents.
+    pub data: &'a [u8],
+}
+
+impl<'a> From<SourceFile<'a>> for SourceBytes<'a> {
+    fn from(file: SourceFile<'a>) -> Self {
+        Self {
+            name: file.name,
+            data: file.text.as_bytes(),
+        }
+    }
 }
 
 /// What a Gerber job file (`.gbrjob`) says about one of its files.
@@ -137,6 +164,12 @@ pub(crate) struct JobSpecs {
 /// assert!(design.board.unwrap().graphics.is_empty());
 /// ```
 pub fn read_set(files: &[SourceFile<'_>]) -> Design {
+    let files: Vec<_> = files.iter().copied().map(SourceBytes::from).collect();
+    read_set_bytes(&files)
+}
+
+/// [`read_set`] for files as they are stored, without a copy of them as text.
+pub fn read_set_bytes(files: &[SourceBytes<'_>]) -> Design {
     let name = files.first().map_or("gerbers", |f| f.name);
     read_layers(
         name,
@@ -238,7 +271,9 @@ impl DrillLayers {
 
 /// An Excellon file read with an assumed number format.
 struct Guessed<'a> {
-    file: SourceFile<'a>,
+    name: &'a str,
+    /// A copy, because the set does not keep the bytes of its files.
+    data: Vec<u8>,
     job_function: Option<&'a str>,
     format: excellon::Format,
     /// Most holes it could give when it was read.
@@ -259,24 +294,27 @@ const MAX_SET_SEGMENTS: usize = gerber::MAX_SEGMENTS;
 /// The shortest plotted object in a file (`X1*`, repeating the last operation).
 const BYTES_PER_OBJECT: usize = 3;
 
-/// What the files of a set may still add to the board, and the work they may still take.
+/// What the files of a set may still add to the board, and the work they may still take. Call
+/// [`SetBudget::allow`] for its files.
 #[derive(Debug, Clone)]
 struct SetBudget {
     images: gerber::SetBudget,
     holes: usize,
 }
 
-impl SetBudget {
-    /// The budget for files of `bytes` bytes together. A set without repeats always fits.
-    fn new(bytes: usize) -> Self {
-        let written = bytes / BYTES_PER_OBJECT;
+impl Default for SetBudget {
+    fn default() -> Self {
         Self {
-            images: gerber::SetBudget::holding(
-                MAX_SET_ITEMS.saturating_add(written),
-                MAX_SET_SEGMENTS.saturating_add(written),
-            ),
+            images: gerber::SetBudget::holding(MAX_SET_ITEMS, MAX_SET_SEGMENTS),
             holes: MAX_SET_HOLES,
         }
+    }
+}
+
+impl SetBudget {
+    /// Adds what files of `bytes` bytes can hold without repeats, so that these always fit.
+    fn allow(&mut self, bytes: usize) {
+        self.images.allow(bytes / BYTES_PER_OBJECT);
     }
 
     /// Reads a Gerber file up to what the set has left, with one warning for the rest. Once
@@ -305,70 +343,85 @@ impl SetBudget {
 
 fn read_layers<'a>(
     name: &str,
-    files: impl IntoIterator<Item = (SourceFile<'a>, Option<&'a JobEntry>)>,
+    files: impl IntoIterator<Item = (SourceBytes<'a>, Option<&'a JobEntry>)>,
     specs: &JobSpecs,
     points: Option<&mut Vec<ipc356::TestPoint>>,
 ) -> Design {
     let files: Vec<_> = files.into_iter().collect();
     let bytes = files
         .iter()
-        .fold(0usize, |n, (f, _)| n.saturating_add(f.text.len()));
-    read_layers_within(name, files, specs, points, SetBudget::new(bytes))
+        .fold(0usize, |n, (f, _)| n.saturating_add(f.data.len()));
+    let mut budget = SetBudget::default();
+    budget.allow(bytes);
+    let mut set = SetReader::new(name, budget);
+    for (f, job) in files {
+        set.add(f.name, f.data, job);
+    }
+    set.finish(specs, points)
 }
 
-fn read_layers_within<'a>(
-    name: &str,
-    files: Vec<(SourceFile<'a>, Option<&'a JobEntry>)>,
-    specs: &JobSpecs,
-    points: Option<&mut Vec<ipc356::TestPoint>>,
-    mut budget: SetBudget,
-) -> Design {
-    let mut design = Design::new(SourceFormat::Gerber, name);
-    let mut board = Board {
-        thickness: specs
-            .thickness
-            .unwrap_or(ecad_model::layer::DEFAULT_BOARD_THICKNESS),
-        finish: specs.finish.clone(),
-        ..Board::default()
-    };
-    let mut user = FIRST_FREE_USER_LAYER;
-    let mut artwork: Vec<Artwork<'a>> = Vec::new();
-    let mut drills: Vec<Drills> = Vec::new();
-    let mut drill_files: Vec<(usize, &str)> = Vec::new();
-    let mut netlists: Vec<(&str, ipc356::Netlist)> = Vec::new();
-    for (order, (f, job)) in files.into_iter().enumerate() {
+/// Reads the files of a set one after another, and then makes the board. A file is not needed
+/// once it was added.
+struct SetReader<'a> {
+    design: Design,
+    budget: SetBudget,
+    /// Files added so far.
+    files: usize,
+    /// The next free user layer.
+    user: u8,
+    artwork: Vec<Artwork<'a>>,
+    drills: Vec<Drills<'a>>,
+    drill_files: Vec<(usize, &'a str)>,
+    netlists: Vec<(&'a str, ipc356::Netlist)>,
+}
+
+impl<'a> SetReader<'a> {
+    fn new(name: &str, budget: SetBudget) -> Self {
+        Self {
+            design: Design::new(SourceFormat::Gerber, name),
+            budget,
+            files: 0,
+            user: FIRST_FREE_USER_LAYER,
+            artwork: Vec::new(),
+            drills: Vec::new(),
+            drill_files: Vec::new(),
+            netlists: Vec::new(),
+        }
+    }
+
+    /// Adds a file. `name` identifies its layer when nothing in it does.
+    fn add(&mut self, name: &'a str, data: &[u8], job: Option<&'a JobEntry>) {
+        let order = self.files;
+        self.files += 1;
         let job_function = job.and_then(|j| j.function.as_deref());
-        match layers::identify_with(f.name, f.text, job_function) {
+        let text = warning::decode(data);
+        match layers::identify_with(name, &text, job_function) {
             FileKind::Drill { .. } => {
-                let max_holes = budget.holes;
-                let (d, format, pair_from_name) = excellon::read_with_format(
-                    f.name,
-                    f.text.as_bytes(),
-                    job_function,
-                    None,
-                    max_holes,
-                );
-                budget.holes = budget.holes.saturating_sub(d.holes.len());
-                let first = design.diagnostics.len();
-                report(&mut design, f.name, &d.warnings);
-                drill_files.push((order, f.name));
-                drills.push(Drills {
+                let max_holes = self.budget.holes;
+                let (d, format, pair_from_name) =
+                    excellon::read_with_format(name, data, job_function, None, max_holes);
+                self.budget.holes = self.budget.holes.saturating_sub(d.holes.len());
+                let first = self.design.diagnostics.len();
+                report(&mut self.design, name, &d.warnings);
+                self.drill_files.push((order, name));
+                self.drills.push(Drills {
                     holes: d.holes,
-                    layers: DrillLayers::new(d.layers, pair_from_name, f.name),
-                    name: f.name,
+                    layers: DrillLayers::new(d.layers, pair_from_name, name),
+                    name,
                     from_gerber: false,
                     guessed: format.map(|format| Guessed {
-                        file: f,
+                        name,
+                        data: data.to_vec(),
                         job_function,
                         format,
                         max_holes,
-                        diagnostics: first..design.diagnostics.len(),
+                        diagnostics: first..self.design.diagnostics.len(),
                     }),
                 });
             }
             FileKind::Gerber(_) => {
-                let image = budget.read_gerber(f.text);
-                report(&mut design, f.name, &image.warnings);
+                let image = self.budget.read_gerber(&text);
+                report(&mut self.design, name, &image.warnings);
                 // The file's own attribute (also as a G04 #@! comment) wins over the job.
                 let function = image
                     .file_attributes
@@ -382,8 +435,8 @@ fn read_layers_within<'a>(
                     .or_else(|| job.and_then(|j| j.polarity.clone()));
                 let mark = function.as_deref().and_then(Mark::from_file_function);
                 let mut next_user = || {
-                    let l = Layer::User(user);
-                    user = user.saturating_add(1);
+                    let l = Layer::User(self.user);
+                    self.user = self.user.saturating_add(1);
                     l
                 };
                 let layer = function
@@ -391,20 +444,19 @@ fn read_layers_within<'a>(
                     .and_then(layers::from_file_function)
                     // The name of a layer of marks may hold a side, but no layer.
                     .or_else(|| mark.map(|_| next_user()))
-                    .or_else(|| layers::from_name(f.name))
+                    .or_else(|| layers::from_name(name))
                     .unwrap_or_else(|| {
                         let l = next_user();
-                        design.diagnostics.push(Diagnostic::info(
+                        self.design.diagnostics.push(Diagnostic::info(
                             "gerber.layers.unidentified",
                             format!(
-                                "{}: no FileFunction attribute and no known layer name; kept as \
-                                 a user layer",
-                                f.name
+                                "{name}: no FileFunction attribute and no known layer name; kept \
+                                 as a user layer"
                             ),
                         ));
                         l
                     });
-                let plane = layers::is_plane_name(f.name);
+                let plane = layers::is_plane_name(name);
                 // The file's own polarity wins over a `.GP<n>` name.
                 let explicit = polarity.map(|p| p.eq_ignore_ascii_case("negative"));
                 let negative = image.image_negative || explicit.unwrap_or(plane);
@@ -428,9 +480,9 @@ fn read_layers_within<'a>(
                 } else {
                     None
                 };
-                artwork.push(Artwork {
+                self.artwork.push(Artwork {
                     order,
-                    name: f.name,
+                    name,
                     layer,
                     plane,
                     negative,
@@ -441,212 +493,234 @@ fn read_layers_within<'a>(
                 });
             }
             FileKind::Netlist => {
-                let n = ipc356::read(f.text);
-                report(&mut design, f.name, &n.warnings);
-                netlists.push((f.name, n));
+                let n = ipc356::read(&text);
+                report(&mut self.design, name, &n.warnings);
+                self.netlists.push((name, n));
             }
             FileKind::Unknown => {
-                let extension = f.name.rsplit_once('.').map_or("", |(_, e)| e);
-                design.diagnostics.push(Diagnostic::info(
+                let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
+                self.design.diagnostics.push(Diagnostic::info(
                     "gerber.layers.unknown-file",
                     if layers::is_job_extension(extension) {
                         format!(
-                            "{} is a job file, which counts only as the first file of a group; \
-                             left out",
-                            f.name
+                            "{name} is a job file, which counts only as the first file of a \
+                             group; left out"
                         )
                     } else {
                         format!(
-                            "{} is not a Gerber file, drill file or IPC-D-356 netlist; left out",
-                            f.name
+                            "{name} is not a Gerber file, drill file or IPC-D-356 netlist; left \
+                             out"
                         )
                     },
                 ));
             }
         }
     }
-    number_inner_layers(&mut artwork, &mut design);
-    let mut listed: Vec<(usize, Layer, &str)> = artwork
-        .iter()
-        .map(|a| (a.order, a.layer, a.name))
-        .chain(drill_files.iter().map(|&(o, n)| (o, Layer::Drill, n)))
-        .collect();
-    listed.sort_by_key(|l| l.0);
-    for (_, layer, name) in listed {
-        push_layer(&mut board, layer, name);
-    }
 
-    let mut interner = NetInterner::new(&board);
-    // Dark regions of the layers the outline comes from (a profile may be written as a region),
-    // and the drawn paths of the bodies that non-circular apertures swept there.
-    let mut regions: Vec<(Layer, Shape)> = Vec::new();
-    let mut claimed: Vec<(Layer, &str)> = Vec::new();
-    // Only infer KiCad abbreviations when every X2 copper name used for
-    // connectivity comes from KiCad. Mixed exports can otherwise hide shorts.
-    let mut kicad = true;
-    let mut marks: Vec<(&str, Marks)> = Vec::new();
-    for art in &mut artwork {
-        let layer = art.layer;
-        if layer != Layer::Drill
-            && let Some((_, first)) = claimed.iter().find(|(l, _)| *l == layer)
-        {
-            design.diagnostics.push(Diagnostic::warning(
-                "gerber.layers.duplicate-layer",
-                format!("{} and {first} both draw layer {layer:?}", art.name),
-            ));
-        } else {
-            claimed.push((layer, art.name));
-        }
-        if art.negative && layer.is_copper() && !board.negative_planes.contains(&layer) {
-            board.negative_planes.push(layer);
-        }
-        if let Some((code, text)) = art.polarity_warning {
-            design
-                .diagnostics
-                .push(Diagnostic::warning(code, format!("{}: {text}", art.name)));
-        }
-        let items = std::mem::take(&mut art.image.items);
-        if let Some(mark) = art.mark {
-            let dark = items.iter().filter(|it| it.filled && !it.clear);
-            marks.push((
-                art.name,
-                Marks {
-                    mark,
-                    span: mark
-                        .is_through()
-                        .then(|| layers::kicad_drill_span(art.name))
-                        .flatten(),
-                    places: dark.map(|it| it.shape.bbox().center()).collect(),
-                },
-            ));
-        }
-        let items = if layer == Layer::Drill
-            && let Some(function) = art.function.as_deref()
-            && layers::is_drill_function(function)
-        {
-            let plated = layers::plating_from_function(function)
-                .or_else(|| layers::plating_from_name(art.name));
-            let max_holes = budget.holes.min(excellon::MAX_HOLES);
-            let (holes, rest) = gerber_holes(items, plated, max_holes, &mut design, art.name);
-            budget.holes = budget.holes.saturating_sub(holes.len());
-            drills.push(Drills {
-                holes,
-                layers: DrillLayers::new(
-                    layers::layer_pair_from_function(function),
-                    false,
-                    art.name,
-                ),
-                name: art.name,
-                from_gerber: true,
-                guessed: None,
-            });
-            rest
-        } else {
-            items
+    /// The board of the files. `points` gets the records of the netlists, with the net names of
+    /// the board.
+    fn finish(self, specs: &JobSpecs, points: Option<&mut Vec<ipc356::TestPoint>>) -> Design {
+        let Self {
+            mut design,
+            mut budget,
+            mut artwork,
+            mut drills,
+            drill_files,
+            netlists,
+            ..
+        } = self;
+        let mut board = Board {
+            thickness: specs
+                .thickness
+                .unwrap_or(ecad_model::layer::DEFAULT_BOARD_THICKNESS),
+            finish: specs.finish.clone(),
+            ..Board::default()
         };
-        let named_copper = layer.is_copper() && !art.negative;
-        let from_kicad = art
-            .image
-            .file_attributes
-            .get("GenerationSoftware")
-            .and_then(|v| v.first())
-            .is_some_and(|vendor| vendor.eq_ignore_ascii_case("KiCad"));
-        for it in items {
-            if !it.clear && matches!(layer, Layer::BoardOutline | Layer::Mechanical(1)) {
-                if it.region {
-                    regions.push((layer, it.shape.clone()));
-                } else if let Some(path) = &it.path {
-                    // The centre path of a body that a non-circular aperture swept.
-                    regions.push((layer, path.clone()));
-                }
-            }
-            let net = it
-                .net
-                .as_deref()
-                .and_then(|n| interner.intern(&mut board, n));
-            if named_copper && !from_kicad && !it.clear && net.is_some() {
-                kicad = false;
-            }
-            board.graphics.push(Graphic {
-                layer,
-                shape: it.shape,
-                stroke: Stroke {
-                    width: it.width,
-                    ..Stroke::default()
-                },
-                filled: it.filled,
-                component: None,
-                net,
-                clear: it.clear,
-                keepout: None,
-            });
-        }
-    }
-
-    let max_inner = artwork
-        .iter()
-        .filter_map(|a| match a.layer {
-            Layer::Copper(n) if n != 0 && n != u8::MAX => Some(n),
-            _ => None,
-        })
-        .max();
-    let has = |l: Layer| artwork.iter().any(|a| a.layer == l);
-    let artwork_count = match max_inner {
-        Some(n) => n.saturating_add(2),
-        // `copper_layers()` of a one-layer board is the top only, so a bottom copper file
-        // needs two.
-        None if has(Layer::BOTTOM_COPPER) => 2,
-        None => u8::from(has(Layer::TOP_COPPER)),
-    };
-    let bottom_count = artwork
-        .iter()
-        .filter(|a| a.layer == Layer::BOTTOM_COPPER)
-        .filter_map(|a| a.function.as_deref().and_then(layers::copper_level))
-        .max()
-        .unwrap_or(0);
-    let drill_count = drills
-        .iter()
-        .map(|d| d.layers.minimum_count())
-        .max()
-        .unwrap_or(0);
-    board.copper_layer_count = artwork_count
-        .max(bottom_count)
-        .max(specs.layer_count.unwrap_or(0))
-        .max(drill_count);
-    let ignored_pairs = confirm_name_pairs(&mut drills, board.copper_layer_count);
-    refit_guessed_formats(&board, &mut drills, &mut design);
-    design.diagnostics.extend(ignored_pairs);
-    add_holes(&mut board, &drills);
-    for (file, layer) in &marks {
-        let missed = protection::apply(layer, &mut board);
-        if missed > 0 {
-            design.diagnostics.push(Diagnostic::warning(
-                "gerber.layers.no-hole-to-protect",
-                format!("{file}: {missed} mark(s) of protected vias are at no plated hole"),
-            ));
-        }
-    }
-    assemble_outline(&mut board, &regions, &mut design);
-    let aliases = netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
-    if let Some(points) = points {
-        // Only callers keeping the points need names that outlive the netlists.
-        let aliases: std::collections::HashMap<_, _> = aliases
-            .into_iter()
-            .map(|(name, id)| (name.to_owned(), id))
+        number_inner_layers(&mut artwork, &mut design);
+        let mut listed: Vec<(usize, Layer, &str)> = artwork
+            .iter()
+            .map(|a| (a.order, a.layer, a.name))
+            .chain(drill_files.iter().map(|&(o, n)| (o, Layer::Drill, n)))
             .collect();
-        for (_, netlist) in netlists {
-            points.extend(netlist.points.into_iter().map(|mut point| {
-                if let Some(name) = &mut point.net
-                    && let Some(&id) = aliases.get(name)
-                {
-                    name.clone_from(&board.nets[id].name);
-                }
-                point
-            }));
+        listed.sort_by_key(|l| l.0);
+        for (_, layer, name) in listed {
+            push_layer(&mut board, layer, name);
         }
+
+        let mut interner = NetInterner::new(&board);
+        // Dark regions of the layers the outline comes from (a profile may be written as a region),
+        // and the drawn paths of the bodies that non-circular apertures swept there.
+        let mut regions: Vec<(Layer, Shape)> = Vec::new();
+        let mut claimed: Vec<(Layer, &str)> = Vec::new();
+        // Only infer KiCad abbreviations when every X2 copper name used for
+        // connectivity comes from KiCad. Mixed exports can otherwise hide shorts.
+        let mut kicad = true;
+        let mut marks: Vec<(&str, Marks)> = Vec::new();
+        for art in &mut artwork {
+            let layer = art.layer;
+            if layer != Layer::Drill
+                && let Some((_, first)) = claimed.iter().find(|(l, _)| *l == layer)
+            {
+                design.diagnostics.push(Diagnostic::warning(
+                    "gerber.layers.duplicate-layer",
+                    format!("{} and {first} both draw layer {layer:?}", art.name),
+                ));
+            } else {
+                claimed.push((layer, art.name));
+            }
+            if art.negative && layer.is_copper() && !board.negative_planes.contains(&layer) {
+                board.negative_planes.push(layer);
+            }
+            if let Some((code, text)) = art.polarity_warning {
+                design
+                    .diagnostics
+                    .push(Diagnostic::warning(code, format!("{}: {text}", art.name)));
+            }
+            let items = std::mem::take(&mut art.image.items);
+            if let Some(mark) = art.mark {
+                let dark = items.iter().filter(|it| it.filled && !it.clear);
+                marks.push((
+                    art.name,
+                    Marks {
+                        mark,
+                        span: mark
+                            .is_through()
+                            .then(|| layers::kicad_drill_span(art.name))
+                            .flatten(),
+                        places: dark.map(|it| it.shape.bbox().center()).collect(),
+                    },
+                ));
+            }
+            let items = if layer == Layer::Drill
+                && let Some(function) = art.function.as_deref()
+                && layers::is_drill_function(function)
+            {
+                let plated = layers::plating_from_function(function)
+                    .or_else(|| layers::plating_from_name(art.name));
+                let max_holes = budget.holes.min(excellon::MAX_HOLES);
+                let (holes, rest) = gerber_holes(items, plated, max_holes, &mut design, art.name);
+                budget.holes = budget.holes.saturating_sub(holes.len());
+                drills.push(Drills {
+                    holes,
+                    layers: DrillLayers::new(
+                        layers::layer_pair_from_function(function),
+                        false,
+                        art.name,
+                    ),
+                    name: art.name,
+                    from_gerber: true,
+                    guessed: None,
+                });
+                rest
+            } else {
+                items
+            };
+            let named_copper = layer.is_copper() && !art.negative;
+            let from_kicad = art
+                .image
+                .file_attributes
+                .get("GenerationSoftware")
+                .and_then(|v| v.first())
+                .is_some_and(|vendor| vendor.eq_ignore_ascii_case("KiCad"));
+            for it in items {
+                if !it.clear && matches!(layer, Layer::BoardOutline | Layer::Mechanical(1)) {
+                    if it.region {
+                        regions.push((layer, it.shape.clone()));
+                    } else if let Some(path) = &it.path {
+                        // The centre path of a body that a non-circular aperture swept.
+                        regions.push((layer, path.clone()));
+                    }
+                }
+                let net = it
+                    .net
+                    .as_deref()
+                    .and_then(|n| interner.intern(&mut board, n));
+                if named_copper && !from_kicad && !it.clear && net.is_some() {
+                    kicad = false;
+                }
+                board.graphics.push(Graphic {
+                    layer,
+                    shape: it.shape,
+                    stroke: Stroke {
+                        width: it.width,
+                        ..Stroke::default()
+                    },
+                    filled: it.filled,
+                    component: None,
+                    net,
+                    clear: it.clear,
+                    keepout: None,
+                });
+            }
+        }
+
+        let max_inner = artwork
+            .iter()
+            .filter_map(|a| match a.layer {
+                Layer::Copper(n) if n != 0 && n != u8::MAX => Some(n),
+                _ => None,
+            })
+            .max();
+        let has = |l: Layer| artwork.iter().any(|a| a.layer == l);
+        let artwork_count = match max_inner {
+            Some(n) => n.saturating_add(2),
+            // `copper_layers()` of a one-layer board is the top only, so a bottom copper file
+            // needs two.
+            None if has(Layer::BOTTOM_COPPER) => 2,
+            None => u8::from(has(Layer::TOP_COPPER)),
+        };
+        let bottom_count = artwork
+            .iter()
+            .filter(|a| a.layer == Layer::BOTTOM_COPPER)
+            .filter_map(|a| a.function.as_deref().and_then(layers::copper_level))
+            .max()
+            .unwrap_or(0);
+        let drill_count = drills
+            .iter()
+            .map(|d| d.layers.minimum_count())
+            .max()
+            .unwrap_or(0);
+        board.copper_layer_count = artwork_count
+            .max(bottom_count)
+            .max(specs.layer_count.unwrap_or(0))
+            .max(drill_count);
+        let ignored_pairs = confirm_name_pairs(&mut drills, board.copper_layer_count);
+        refit_guessed_formats(&board, &mut drills, &mut design);
+        design.diagnostics.extend(ignored_pairs);
+        add_holes(&mut board, &drills);
+        for (file, layer) in &marks {
+            let missed = protection::apply(layer, &mut board);
+            if missed > 0 {
+                design.diagnostics.push(Diagnostic::warning(
+                    "gerber.layers.no-hole-to-protect",
+                    format!("{file}: {missed} mark(s) of protected vias are at no plated hole"),
+                ));
+            }
+        }
+        assemble_outline(&mut board, &regions, &mut design);
+        let assigned = netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
+        board.test_points = assigned.test_points(&board, &netlists);
+        if let Some(points) = points {
+            // Only callers keeping the points need names that outlive the netlists.
+            let aliases: std::collections::HashMap<_, _> = assigned
+                .aliases
+                .into_iter()
+                .map(|(name, id)| (name.to_owned(), id))
+                .collect();
+            for (_, netlist) in netlists {
+                points.extend(netlist.points.into_iter().map(|mut point| {
+                    if let Some(name) = &mut point.net
+                        && let Some(&id) = aliases.get(name)
+                    {
+                        name.clone_from(&board.nets[id].name);
+                    }
+                    point
+                }));
+            }
+        }
+        design.board = Some(board);
+        design
     }
-    design.board = Some(board);
-    design
 }
 
 /// Keeps a layer pair read from a drill file's name only when the set's copper (artwork,
@@ -765,8 +839,8 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
                 ..f
             };
             let (read, _, _) = excellon::read_with_format(
-                g.file.name,
-                g.file.text.as_bytes(),
+                g.name,
+                &g.data,
                 g.job_function,
                 Some(format),
                 g.max_holes,
@@ -783,13 +857,13 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
         let mut replacement = Vec::new();
         let note = if let Some((_, read, format)) = best {
             d.holes = read.holes;
-            report_into(&mut replacement, g.file.name, &read.warnings);
+            report_into(&mut replacement, g.name, &read.warnings);
             Diagnostic::info(
                 "gerber.drill.format-from-artwork",
                 format!(
                     "{}: coordinate format not fully declared; as {f} the holes fall outside the \
                      artwork, so they are read as {format}, which fits it",
-                    g.file.name
+                    g.name
                 ),
             )
         } else {
@@ -799,7 +873,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
                 format!(
                     "{}: coordinate format not fully declared; the holes fall outside the artwork \
                      as {f} and with the decimal point moved by one or two places",
-                    g.file.name
+                    g.name
                 ),
             )
         };
@@ -1322,7 +1396,12 @@ fn report_into(diagnostics: &mut Vec<Diagnostic>, file: &str, warnings: &[Warnin
 
 /// Reads a single Gerber or drill file as a board with one layer: [`read_set`] with one file.
 pub fn read_file(name: &str, text: &str) -> Design {
-    read_set(&[SourceFile { name, text }])
+    read_file_bytes(name, text.as_bytes())
+}
+
+/// [`read_file`] for a file as it is stored.
+pub fn read_file_bytes(name: &str, data: &[u8]) -> Design {
+    read_set_bytes(&[SourceBytes { name, data }])
 }
 
 #[cfg(test)]
@@ -2029,11 +2108,11 @@ mod budget_tests {
     use super::*;
 
     fn read(files: &[(&str, &str)], budget: SetBudget) -> Design {
-        let files = files
-            .iter()
-            .map(|&(name, text)| (SourceFile { name, text }, None))
-            .collect();
-        read_layers_within("set", files, &JobSpecs::default(), None, budget)
+        let mut set = SetReader::new("set", budget);
+        for (name, text) in files {
+            set.add(name, text.as_bytes(), None);
+        }
+        set.finish(&JobSpecs::default(), None)
     }
 
     const COPPER: &str = "%FSLAX24Y24*%%MOMM*%%ADD10R,1X1*%%SRX10Y10I2J2*%D10*X0Y0D03*%SR*%M02*";
@@ -2107,7 +2186,9 @@ mod budget_tests {
     #[test]
     fn a_large_set_without_repeats_fits() {
         let bytes = 1_000_000_000;
-        let (items, segments, _) = SetBudget::new(bytes).images.left();
+        let mut budget = SetBudget::default();
+        budget.allow(bytes);
+        let (items, segments, _) = budget.images.left();
         assert!(items.min(segments) > bytes / BYTES_PER_OBJECT);
     }
 

@@ -200,3 +200,42 @@ fn a_stack_without_its_core_is_partial() {
         assert_eq!(board(&d).stackup.len(), entries);
     }
 }
+
+/// GT-ODB-10.2: the matrix tells core from prepreg and names the material.
+#[test]
+fn the_matrix_names_the_kind_and_material_of_a_dielectric() {
+    use ecad_model::stackup::DielectricKind;
+    let rows = [
+        ("TOP", "SIGNAL", ""),
+        (
+            "D1",
+            "DIELECTRIC",
+            "DIELECTRIC_TYPE=PREPREG\nDIELECTRIC_NAME=PP-006",
+        ),
+        ("L2", "SIGNAL", ""),
+        ("D2", "DIELECTRIC", "DIELECTRIC_TYPE=CORE"),
+        ("L3", "SIGNAL", ""),
+        ("D3", "DIELECTRIC", "DIELECTRIC_TYPE=NONE"),
+        ("BOT", "SIGNAL", ""),
+    ];
+    let thick = "UNITS=MM\n.layer_dielectric=0.4\n";
+    let design = read(
+        &rows,
+        &[
+            ("layers/d1/attrlist", thick),
+            ("layers/d2/attrlist", thick),
+            ("layers/d3/attrlist", thick),
+        ],
+    );
+    let entries = board(&design)
+        .stackup
+        .iter()
+        .filter(|e| e.name.starts_with('D'));
+    let got: Vec<_> = entries.map(|e| (e.kind, e.substance.as_str())).collect();
+    let expected = [
+        (Some(DielectricKind::Prepreg), "PP-006"),
+        (Some(DielectricKind::Core), ""),
+        (None, ""),
+    ];
+    assert_eq!(got, expected);
+}

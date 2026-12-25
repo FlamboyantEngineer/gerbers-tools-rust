@@ -12,6 +12,7 @@ use ecad_model::geometry::{
     normalize_degrees, signed_area,
 };
 use ecad_model::layer::{Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial};
+use ecad_model::stackup::DielectricKind;
 use ecad_model::{Design, Diagnostic};
 
 use super::parse::{self, Block, Comp, Eda, Feature, Features, Kind, Orient, SubnetKind, Units};
@@ -91,6 +92,10 @@ struct MLayer {
     start: Option<String>,
     end: Option<String>,
     add_type: String,
+    /// `DIELECTRIC_TYPE`.
+    kind: Option<DielectricKind>,
+    /// `DIELECTRIC_NAME`: the material.
+    substance: String,
     /// The model layer it draws on, when it draws.
     layer: Option<Layer>,
     side: Option<Side>,
@@ -140,6 +145,12 @@ fn matrix_layers(blocks: &[Block], board: &mut Board) -> Vec<MLayer> {
                 start: nonempty("START_NAME"),
                 end: nonempty("END_NAME"),
                 add_type: b.get("ADD_TYPE").unwrap_or("").to_ascii_uppercase(),
+                kind: match b.get("DIELECTRIC_TYPE").map(str::to_ascii_uppercase) {
+                    Some(k) if k == "CORE" => Some(DielectricKind::Core),
+                    Some(k) if k == "PREPREG" => Some(DielectricKind::Prepreg),
+                    _ => None,
+                },
+                substance: b.get("DIELECTRIC_NAME").unwrap_or("").to_owned(),
                 layer: None,
                 side: None,
             })
@@ -2476,13 +2487,15 @@ fn stackup(
             material,
             thickness,
             name: l.name.clone(),
-            color: None,
+            kind: l.kind.filter(|_| material == StackMaterial::Dielectric),
+            substance: l.substance.clone(),
             dielectric_constant: (material != StackMaterial::Copper)
                 .then(|| value(".dielectric_constant").filter(|&e| e > 1.0))
                 .flatten(),
             loss_tangent: (material != StackMaterial::Copper)
                 .then(|| value(".loss_tangent"))
                 .flatten(),
+            ..StackEntry::default()
         });
     }
     // Mask thickness alone says nothing about the missing core. Do not let

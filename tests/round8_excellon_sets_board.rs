@@ -60,6 +60,55 @@ fn the_same_holes_in_both_drill_formats_count_once() {
     assert_eq!(b.holes.len(), 2);
 }
 
+/// GT-DRILL-2.6: holes ten times too close to the origin are on the board, but not in its pads.
+#[test]
+fn holes_that_miss_the_pads_are_read_again() {
+    let outline = "%TF.FileFunction,Profile,NP*%%FSLAX24Y24*%%MOMM*%%ADD10C,0.1*%D10*\
+        X0Y0D02*X500000D01*Y300000D01*X0D01*Y0D01*M02*";
+    let at = [(10, 10), (20, 10), (30, 20), (40, 25), (45, 5)];
+    let copper = |pads: &[(i32, i32)]| {
+        let mut out = "%FSLAX24Y24*%%MOMM*%%ADD10C,1.6*%D10*".to_owned();
+        for (x, y) in pads {
+            write!(out, "X{x}0000Y{y}0000D03*").unwrap();
+        }
+        out + "M02*"
+    };
+    // `decimals` of them, where a reader expects three.
+    let program = |head: &str, decimals: usize, holes: &[(i32, i32)]| {
+        let zeros = "0".repeat(decimals);
+        let mut out = format!("M48\nMETRIC{head}\nT1C0.8\n%\nT1\n");
+        for (x, y) in holes {
+            writeln!(out, "X{x}{zeros}Y{y}{zeros}").unwrap();
+        }
+        out + "M30\n"
+    };
+    let read = |copper: &str, drill: &str| {
+        let files = [("a.GKO", outline), ("a.GTL", copper), ("a.drl", drill)];
+        let d = set(&files);
+        let first = d.board.as_ref().unwrap().holes[0].position;
+        (first, codes(&d).join(" "))
+    };
+    let right = Point::from_mm(10., 10.);
+    let note = "gerber.drill.format-from-artwork".to_owned();
+    for head in ["", ",TZ"] {
+        let found = read(&copper(&at), &program(head, 2, &at));
+        assert_eq!(found, (right, note.clone()), "{head}");
+        let found = read(&copper(&at), &program(head, 1, &at));
+        assert_eq!(found, (right, note.clone()), "{head}");
+    }
+    // Declared digits, holes in pads, too few holes and a board without such pads stay as they are.
+    let close = Point::from_mm(1., 1.);
+    let declared = read(&copper(&at), &program(",TZ,000.000", 2, &at));
+    assert_eq!(declared, (close, String::new()));
+    let usual = read(&copper(&at), &program(",TZ", 3, &at));
+    assert_eq!(usual, (right, String::new()));
+    let few = read(&copper(&at), &program(",TZ", 2, &at[..3]));
+    assert_eq!(few, (close, String::new()));
+    let other = [(12, 9), (22, 9), (32, 19), (42, 24)];
+    let bare = read(&copper(&other), &program(",TZ", 2, &at));
+    assert_eq!(bare, (close, String::new()));
+}
+
 /// GX8-7, GT-DRILL-2.6
 #[test]
 fn declared_zeros_without_digits_are_checked_against_the_artwork() {

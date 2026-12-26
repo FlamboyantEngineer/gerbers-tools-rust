@@ -34,6 +34,8 @@ holes and slots, plating, layer pair, warnings.
   artwork's larger side, and at least 1 mm, beyond the outline layer's box, or beyond the box of all
   layers when the set has no outline layer. Declared zeros stay as declared, and get no first note. A format
   with declared digits is never changed.
+  The same is done with four or more holes inside the artwork when fewer than a tenth of them are in the middle of a copper
+  shape, for a reading that has at least half of them there: ten times too close to the origin is inside, too.
 - **2.7** A line with a coordinate that is no number (`X1.0.5`, `X1,5`, `X` alone) is skipped, with
   `gerber.drill.bad-number`.
 

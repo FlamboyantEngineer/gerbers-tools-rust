@@ -43,7 +43,7 @@
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `gerber.drill.coordinate-range` | warning | A coordinate was clamped |
-| `gerber.drill.format-from-artwork` | note | The decimal point was moved to fit the artwork |
+| `gerber.drill.format-from-artwork` | note | The decimal point was moved to fit the artwork or its pads |
 | `gerber.drill.layer-pair-ignored` | note | Numbers in a name are not a layer pair of this set |
 | `gerber.drill.limit` | warning | More than `MAX_HOLES` holes |
 | `gerber.drill.no-tools` | warning | Holes without any tool definition |

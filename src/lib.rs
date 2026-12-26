@@ -795,10 +795,45 @@ fn overlap(a: &BBox, b: &BBox) -> f64 {
     if total > 0.0 { shared / total } else { 0.0 }
 }
 
+/// The centres of the copper shapes that a hole can be in the middle of.
+struct Lands(std::collections::HashSet<(Coord, Coord)>);
+
+impl Lands {
+    /// The width of a cell: a hole counts within one to two of these from a centre.
+    const CELL: Coord = 50_000;
+
+    fn new(board: &Board) -> Self {
+        let copper = board.graphics.iter().filter(|g| {
+            let area = !matches!(g.shape, Shape::Line { .. } | Shape::Arc { .. });
+            g.layer.is_copper() && !g.clear && area
+        });
+        let centres = copper.map(|g| {
+            let b = g.shape.bbox();
+            Self::cell(b.min, b.max)
+        });
+        Self(centres.collect())
+    }
+
+    /// The cell of the point half way between two.
+    fn cell(a: Point, b: Point) -> (Coord, Coord) {
+        let middle = |a: Coord, b: Coord| (a + (b - a) / 2).div_euclid(Self::CELL);
+        (middle(a.x, b.x), middle(a.y, b.y))
+    }
+
+    /// The share of holes in the middle of a land.
+    fn share(&self, holes: &[excellon::Drilled]) -> f64 {
+        let on = holes.iter().filter(|h| {
+            let (x, y) = Self::cell(h.start, h.end);
+            (-1..=1).any(|i| (-1..=1).any(|j| self.0.contains(&(x + i, y + j))))
+        });
+        on.count() as f64 / holes.len().max(1) as f64
+    }
+}
+
 /// Excellon files that do not declare the digits of their numbers were read with a default.
-/// When their holes fall outside the artwork, they are read again with the decimal point
-/// moved by one or two places, and the reading whose holes fit the artwork best is kept, with
-/// a note. Files that declare their format are never changed.
+/// When their holes fall outside the artwork, or miss the lands on it, they are read again with the
+/// decimal point moved by one or two places, and the reading whose holes fit the artwork best is
+/// kept, with a note. Files that declare their format are never changed.
 fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut Design) {
     // The box takes a pass over every graphic: most sets declare their formats and need none.
     if drills.iter().all(|d| d.guessed.is_none()) {
@@ -808,6 +843,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
     if art.is_empty() {
         return;
     }
+    let lands = Lands::new(board);
     // Later files' diagnostics move when an earlier file's are replaced.
     let mut shift: isize = 0;
     for d in drills.iter_mut() {
@@ -817,11 +853,15 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
         let range = g.diagnostics.start.saturating_add_signed(shift)
             ..g.diagnostics.end.saturating_add_signed(shift);
         let holes = holes_bbox(&d.holes);
-        if d.holes.is_empty() || fits_within(&holes, &art) {
+        let inside = fits_within(&holes, &art);
+        // Holes that are ten times too close to the origin are inside too. A few can miss the lands
+        // for another reason.
+        let astray = d.holes.len() >= 4 && lands.share(&d.holes) < 0.1;
+        if d.holes.is_empty() || inside && !astray {
             continue;
         }
         let f = g.format;
-        let mut best: Option<(f64, excellon::DrillFile, excellon::Format)> = None;
+        let mut best: Option<((bool, f64), excellon::DrillFile, excellon::Format)> = None;
         // Smaller moves first: they win ties (a single hole has no area to compare).
         for k in [-1_isize, 1, -2, 2] {
             let (Some(int_digits), Some(dec_digits)) = (
@@ -849,20 +889,32 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
             if !fits_within(&b, &art) {
                 continue;
             }
-            let score = overlap(&b, &art);
+            let landed = astray && lands.share(&read.holes) >= 0.5;
+            if inside && !landed {
+                continue;
+            }
+            let score = (landed, overlap(&b, &art));
             if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
                 best = Some((score, read, format));
             }
+        }
+        if inside && best.is_none() {
+            continue;
         }
         let mut replacement = Vec::new();
         let note = if let Some((_, read, format)) = best {
             d.holes = read.holes;
             report_into(&mut replacement, g.name, &read.warnings);
+            let why = if inside {
+                "miss the pads"
+            } else {
+                "fall outside the artwork"
+            };
             Diagnostic::info(
                 "gerber.drill.format-from-artwork",
                 format!(
-                    "{}: coordinate format not fully declared; as {f} the holes fall outside the \
-                     artwork, so they are read as {format}, which fits it",
+                    "{}: coordinate format not fully declared; as {f} the holes {why}, so they are \
+                     read as {format}, which fits the artwork",
                     g.name
                 ),
             )

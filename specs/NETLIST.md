@@ -107,6 +107,20 @@ connected copper and names it.
 - **8.3** Its position is moved and mirrored as GT-NET-2 lines up its netlist. Its side is the top for access 1 and the
   bottom for the last layer, or for access 2 as in GT-NET-1.3. Any other access gives no side.
 
+## GT-NET-9 The report
+
+- **9.1** `NetlistReport` holds all that the comparison found; the diagnostics `gerber.netlist.short`, `open`,
+  `split` and `unplaced` are sentences about it, with the number (`Diagnostic::count`) and at most five examples.
+  A diagnostic about shorts has the place of the first.
+- **9.2** A short has one place for each of its nets, an open net one on each part of its copper: the layer and the
+  position on the board of a netlist point, a conductor vertex or an object with an X2 net. Open nets are
+  not looked for on a board with negative planes (GT-NET-4.4).
+- **9.3** A split object is given by its index in `Board::graphics`, with the nets of its parts, and a point without
+  copper by its netlist and its index there.
+- **9.4** Each netlist comes with its records and its `Placement`: the mirroring, the shift and the share of the points that
+  match (GT-NET-2). `Placement::apply` gives the board position of a record. Net names in the records are those of the board (GT-NET-6).
+- **9.5** The order is by net, layer and position, the same on every read.
+
 ## Known gaps
 
 - The board gets no components or pads from designators and pins, only its test points (GT-NET-8).

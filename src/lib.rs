@@ -88,6 +88,9 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 use protection::{Mark, Marks};
 
 pub use error::Error;
+pub use netlist::{
+    CheckedNetlist, NetPlace, NetlistPoint, NetlistReport, Open, Placement, Short, SplitObject,
+};
 pub use warning::Warning;
 
 pub use groups::{
@@ -697,24 +700,11 @@ impl<'a> SetReader<'a> {
             }
         }
         assemble_outline(&mut board, &regions, &mut design);
-        let assigned = netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
-        board.test_points = assigned.test_points(&board, &netlists);
-        if let Some(points) = points {
-            // Only callers keeping the points need names that outlive the netlists.
-            let aliases: std::collections::HashMap<_, _> = assigned
-                .aliases
-                .into_iter()
-                .map(|(name, id)| (name.to_owned(), id))
-                .collect();
-            for (_, netlist) in netlists {
-                points.extend(netlist.points.into_iter().map(|mut point| {
-                    if let Some(name) = &mut point.net
-                        && let Some(&id) = aliases.get(name)
-                    {
-                        name.clone_from(&board.nets[id].name);
-                    }
-                    point
-                }));
+        let report = netlist::check(&mut board, netlists, kicad, &mut design.diagnostics);
+        if let Some(report) = report {
+            board.test_points = report.test_points(&board);
+            if let Some(points) = points {
+                points.extend(report.netlists.into_iter().flat_map(|n| n.netlist.points));
             }
         }
         design.board = Some(board);

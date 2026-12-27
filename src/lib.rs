@@ -79,6 +79,7 @@ mod source;
 #[cfg(test)]
 mod summary;
 pub mod warning;
+pub mod write;
 
 use ecad_model::board::{Board, Drill, Graphic, Hole, NetInterner, ViaProtection};
 use ecad_model::geometry::{BBox, Contour, Coord, PathSegment, Point, Shape, Stroke};

@@ -14,6 +14,7 @@ change of behaviour updates its requirement and its tests in the same pull reque
 | [GROUPS.md](GROUPS.md) | Finding boards among files, job files (`.gbrjob`) | `tests/groups.rs`, `tests/source_files.rs` |
 | [NETLIST.md](NETLIST.md) | IPC-D-356 records, and net assignment to copper | `tests/netlist.rs`, `src/netlist.rs` |
 | [ODB.md](ODB.md) | ODB++ jobs | `tests/odb.rs`, `src/odb/` |
+| [WRITE.md](WRITE.md) | Writing a layer as Gerber and holes as Excellon | `tests/write.rs` |
 | [ARCHIVES.md](ARCHIVES.md) | ZIP, tar, gzip and `compress` | `src/odb/archive.rs`, `tests/odb.rs` |
 | [DIAGNOSTICS.md](DIAGNOSTICS.md) | Every diagnostic code, how repeats merge, and every limit | `src/warning.rs` |
 
@@ -45,8 +46,8 @@ These hold in every area.
 - **GT-CORE-1.6** The result of a set is an `ecad_model::Design` with source format `Gerber`, named
   after the first file; of a job, `OdbPlusPlus`, named as the caller says. Problems are in
   `Design::diagnostics`.
-- **GT-CORE-1.7** The crate only reads. Writing Gerber, Excellon, IPC-D-356 or ODB++ is not
-  supported.
+- **GT-CORE-1.7** Gerber and Excellon are also written ([WRITE.md](WRITE.md)), as text in memory. Writing IPC-D-356
+  or ODB++ is not supported.
 - **GT-CORE-1.8** The crate has no feature flags. To serialise a board, depend on `ecad-model` with
   its default `serde` feature.
 - **GT-CORE-1.9** Files can be given as they are stored (`SourceBytes` and the functions whose names end in

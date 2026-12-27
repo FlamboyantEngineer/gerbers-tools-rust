@@ -215,8 +215,9 @@ fn a_group_takes_options_and_gives_the_netlist_records() {
     assert_eq!(groups.len(), 1, "{groups:?}");
     let options = SetOptions::default().with_hint("/fab/L1.art", on(Layer::TOP_COPPER));
     let set = open_group_with(&groups[0], &mut files, &options).unwrap();
-    assert_eq!(set.points.len(), 1);
-    assert_eq!(set.points[0].net.as_deref(), Some("L\u{e4}rm"));
+    let points = &set.netlist.as_ref().unwrap().netlists[0].netlist.points;
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0].net.as_deref(), Some("L\u{e4}rm"));
     assert_eq!(set.files[0].name, "/fab/L1.art");
     assert_eq!(set.files[1].kind, FileKind::Netlist);
     assert_eq!(set.thickness, Some(800_000));
@@ -254,6 +255,19 @@ fn limits_can_be_lowered() {
             .map(|d| d.code.as_str())
             .collect();
         assert_eq!(found, codes);
+    }
+    // Without work no copper is followed, and the netlist names none.
+    let netlist =
+        "P  UNITS CUST 1\n327SIG              R1    -1          A01X+000000Y+000000\n999\n";
+    for (work, named) in [(0.0, 0), (1.0, 1)] {
+        let limits = Limits {
+            work,
+            ..Limits::default()
+        };
+        let set = read(&[("a.gtl", FLASH), ("a.ipc", netlist)], &with(limits));
+        let board = set.design.board.unwrap();
+        let found = board.graphics.iter().filter(|g| g.net.is_some()).count();
+        assert_eq!(found, named, "{work}");
     }
     for (work, drawn) in [(0.0, false), (1.0, true), (f64::INFINITY, true)] {
         let limits = Limits {

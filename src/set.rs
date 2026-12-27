@@ -7,7 +7,7 @@ use ecad_model::files::Loaded;
 use ecad_model::geometry::Coord;
 use ecad_model::layer::{Layer, LayerSpan};
 
-use crate::{FileKind, excellon, gerber, ipc356};
+use crate::{FileKind, NetlistReport, excellon, gerber};
 
 /// How to read a set, for [`read_set_with`](crate::read_set_with) and
 /// [`open_group_with`](crate::open_group_with).
@@ -58,8 +58,20 @@ pub struct Limits {
     pub segments: usize,
     /// Holes and pieces of slots.
     pub holes: usize,
-    /// Work on aperture shapes, as a share of the usual limit: 1.0 is all of it.
+    /// Work on aperture shapes and on following copper for a netlist, as a share of the usual
+    /// limits: 1.0 is all of it.
     pub work: f64,
+}
+
+impl Limits {
+    /// The share of the usual work, from 0 to 1.
+    pub(crate) fn share(&self) -> f64 {
+        if self.work < 1.0 {
+            self.work.max(0.0)
+        } else {
+            1.0
+        }
+    }
 }
 
 impl Default for Limits {
@@ -81,9 +93,9 @@ pub struct SetRead {
     pub design: Design,
     /// What each file was read as, in the order of the files.
     pub files: Vec<FileReport>,
-    /// Every record of the IPC-D-356 netlists, at the positions of their files, with the net names
-    /// of the board.
-    pub points: Vec<ipc356::TestPoint>,
+    /// The IPC-D-356 netlists, how they lie on the board and what their check found; `None`
+    /// without one.
+    pub netlist: Option<NetlistReport>,
     /// The thickness that the job file gives. Without one
     /// [`Board::thickness`](ecad_model::board::Board::thickness) is only the usual 1.6 mm.
     pub thickness: Option<Coord>,

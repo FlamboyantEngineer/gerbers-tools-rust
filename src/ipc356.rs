@@ -230,7 +230,9 @@ pub fn read(text: &str) -> Netlist {
     // Lines are read first, then numbers scaled: `UNITS` may come after a record in a
     // hand-edited file, and the standard allows only one.
     let records = lines(text).take_while(|l| !l.starts_with("999"));
+    let place = |line: &str| Some(line.as_ptr().addr() - text.as_ptr().addr());
     for line in records.clone() {
+        warnings.at = place(line);
         if let Some(rest) = line.strip_prefix('P').filter(|r| r.starts_with(' ')) {
             let rest = rest.trim();
             let (key, value) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -269,6 +271,7 @@ pub fn read(text: &str) -> Netlist {
             }
         }
     }
+    warnings.at = None;
     // A later record may have named the units.
     let used = match units {
         None => "inches are assumed",
@@ -296,6 +299,7 @@ pub fn read(text: &str) -> Netlist {
     // Scan again instead of keeping a second vector of every record. A
     // parameter after the program terminator must not affect this netlist.
     for line in records {
+        warnings.at = place(line);
         if line.starts_with("P ") {
             continue;
         }
@@ -408,7 +412,7 @@ pub fn read(text: &str) -> Netlist {
             }
         }
     }
-    out.warnings = warnings.into_vec();
+    out.warnings = warnings.into_vec_of(text.as_bytes());
     out
 }
 

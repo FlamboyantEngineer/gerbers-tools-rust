@@ -1,6 +1,7 @@
 # Files, layers and the board of a set
 
-Code: `src/layers.rs` (identification) and `src/lib.rs` (`read_set`, `read_file`). Drill holes are in
+Code: `src/layers.rs` (identification) and `src/lib.rs` (`read_set`, `read_file`). What a caller can say about a file
+comes before all this ([SETS.md](SETS.md)). Drill holes are in
 [EXCELLON.md](EXCELLON.md), nets in [NETLIST.md](NETLIST.md).
 
 ## GT-LAYER-1 What a file is
@@ -45,7 +46,8 @@ Code: `src/layers.rs` (identification) and `src/lib.rs` (`read_set`, `read_file`
 | `Plated`, `NonPlated`, `MixedPlating`, `Drillmap` | drill |
 
 - **2.3** The side is `Top`, `Bot` or `Bottom` in any field; without one, the top.
-- **2.4** Other functions (`Vcut`, `Viafill`, `Other`, …) name no layer. Those of closed vias (GT-LAYER-8) get a user
+- **2.4** Other functions (`Vcut`, `Rout`, `Viafill`, `Other`, …) name no layer. Unless the file name does, the file
+  goes on a user layer with the note `gerber.layers.unmapped-function`, which names the function. Those of closed vias (GT-LAYER-8) get a user
   layer of their own without a note.
 
 ## GT-LAYER-3 Layer from the file name
@@ -81,14 +83,15 @@ Folders and case do not matter. The first rule that fits decides.
   `soldermask`, `silk`, `silkscreen`, `legend`, `overlay`, `paste` or `solderpaste`, in either order; and
   `BoardOutline`. A board name may stand before them (`amp_copper_top`), but not before a side alone: `my_board_top`
   can be the name of a board.
-- **3.6** Artwork no rule names is kept on a user layer of its own, from number 4 on, with the note
+- **3.6** Artwork without a file function that no rule names is kept on a user layer of its own, from number 4 on, with the note
   `gerber.layers.unidentified`.
 
 ## GT-LAYER-4 Graphics
 
 - **4.1** Every object of an image becomes one `Graphic` on the layer, in file order: strokes keep their
   width, flashes and regions are filled, clear objects have `clear` set. There are no pads, tracks,
-  vias, zones or components: a Gerber file does not say which object is one.
+  vias, zones or components: only X2 files say which object is one, and they do not say its layers. Pins named by
+  X2 files are test points (GT-NET-8.4).
 - **4.2** `Board::layers` lists each layer once, in the order of the files, named after the first file
   that draws it. Two files on one layer are both drawn, with `gerber.layers.duplicate-layer` (not for
   drill layers).
@@ -100,8 +103,11 @@ Folders and case do not matter. The first rule that fits decides.
   `LayerNumber`, and the pairs of drill files (not those of GT-DRILL-6.3).
 - **5.2** Inner files that share a number (`.G1` and `.GP1`) are numbered again, signals first, then
   planes, with `gerber.layers.layer-order`: the files do not hold the true order.
-- **5.3** The thickness is the job file's, else 1.6 mm. There is no stack-up: `BoardThickness`,
-  `LayerNumber` and `Finish` are all that is read about it.
+- **5.3** The thickness is the job file's, else 1.6 mm (GT-SET-3.2). The stack-up is the job's `MaterialStackup` when it
+  has as many copper layers as the board, else it is left out with the note `gerber.layers.stackup-mismatch`. Its rows
+  `Copper`, `Dielectric`, `SolderMask`, `Legend` and `SolderPaste` give the thickness, name, material, permittivity,
+  loss tangent and colour (`R<n>G<n>B<n>`, `#rrggbb` or the name of a usual ink); others are skipped. The first mask
+  and legend with a colour give those of the board.
 
 ## GT-LAYER-6 Polarity
 

@@ -17,7 +17,9 @@ fn read_with_points(files: &[SourceFile<'_>]) -> Result<(Design, Vec<TestPoint>)
     let find = |path: &str| files.iter().find(|f| f.name == path);
     let mut source = |path: &str| Ok(find(path).map(|f| f.text.into()));
     let set = open_group_with(&group, &mut source, &SetOptions::default())?;
-    Ok((set.design, set.points))
+    let netlists = set.netlist.into_iter().flat_map(|n| n.netlists);
+    let points = netlists.flat_map(|n| n.netlist.points).collect();
+    Ok((set.design, points))
 }
 
 fn names(files: &[&str]) -> Vec<String> {

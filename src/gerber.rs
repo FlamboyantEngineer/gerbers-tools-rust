@@ -302,10 +302,9 @@ impl Default for SetBudget {
 }
 
 impl SetBudget {
-    /// A budget for `items` objects and `segments` of geometry, with `work`, up to 1, of the usual
-    /// work on apertures.
+    /// A budget for `items` objects and `segments` of geometry, with `work`, from 0 to 1, of the
+    /// usual work on apertures.
     pub(crate) fn holding(items: usize, segments: usize, work: f64) -> Self {
-        let work = if work < 1.0 { work.max(0.0) } else { 1.0 };
         let usual = Self::default().0;
         Self(Limits {
             items,

@@ -117,12 +117,15 @@ impl Warnings {
     /// [`Warnings::into_vec`] with the lines of their places in `text`, which ends lines with LF,
     /// CR or both.
     pub(crate) fn into_vec_of(mut self, text: &[u8]) -> Vec<Warning> {
+        let mut places: Vec<(usize, &mut Warning)> = self
+            .places
+            .into_iter()
+            .zip(&mut self.list)
+            .filter_map(|(at, warning)| Some((at?, warning)))
+            .collect();
+        places.sort_by_key(|(at, _)| *at);
         let (mut line, mut from) = (1u32, 0);
-        // The reader only goes forward, so one pass finds them all.
-        for (warning, at) in self.list.iter_mut().zip(self.places) {
-            let Some(at) = at else {
-                continue;
-            };
+        for (at, warning) in places {
             for k in from..at.min(text.len()) {
                 let ends = match text[k] {
                     b'\n' => true,
@@ -131,7 +134,7 @@ impl Warnings {
                 };
                 line = line.saturating_add(u32::from(ends));
             }
-            from = from.max(at);
+            from = at;
             warning.line = Some(line);
         }
         self.list

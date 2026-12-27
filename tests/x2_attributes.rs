@@ -82,7 +82,7 @@ fn x2_pins_are_test_points_of_the_board() {
     assert_eq!(both, [one_side[0].clone(), pin("R1.1", Some(Side::Top))]);
 }
 
-/// GT-DRILL-3.6, GT-DRILL-4.6
+/// GT-DRILL-3.5, GT-DRILL-4.9
 #[test]
 fn tools_and_routes_are_told_apart() {
     let file = excellon::read(
@@ -112,7 +112,7 @@ fn tools_and_routes_are_told_apart() {
     );
 }
 
-/// GT-DRILL-4.6: a copy of a route is another route.
+/// GT-DRILL-4.9: a copy of a route is another route.
 #[test]
 fn copies_of_a_route_are_routes_of_their_own() {
     let file = excellon::read(

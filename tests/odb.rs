@@ -9,7 +9,7 @@ use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::{Board, Design, SourceFormat};
 use gerber_tools::Error;
-use gerber_tools::odb::{self, OdbFile, Options};
+use gerber_tools::odb::{self, Limits, OdbFile, Options};
 
 fn demo_files() -> Vec<(String, Vec<u8>)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/odb/demo");
@@ -203,6 +203,15 @@ fn check_demo(d: &Design) {
         "{}",
         b.thickness
     );
+}
+
+/// GT-ODB-7.9: only a host that wants routed lengths pays for them.
+#[test]
+fn lengths_are_measured_when_the_host_asks() {
+    let mut board = read_tree(&demo_files()).board.unwrap();
+    assert!(board.lengths.is_empty());
+    board.update_lengths();
+    assert!(!board.lengths.is_empty());
 }
 
 #[test]
@@ -488,9 +497,12 @@ fn gzip(data: &[u8]) -> Vec<u8> {
 /// Whether `bytes` is told to be a job, from memory and from a reader alike, and the names agree
 /// with what unpacking gives.
 fn is_job(name: &str, bytes: &[u8]) -> bool {
-    let unpacked = odb::archive::unpack(name, bytes).unwrap();
+    let unpacked = odb::archive::unpack(name, bytes, &Limits::default()).unwrap();
     let names: Vec<String> = unpacked.into_iter().map(|e| e.0).collect();
-    assert_eq!(odb::archive::entry_names(name, bytes).unwrap(), names);
+    assert_eq!(
+        odb::archive::entry_names(name, bytes, &Limits::default()).unwrap(),
+        names
+    );
     let job = odb::is_job_archive(name, bytes);
     let from_reader = odb::is_job_archive_in(std::io::Cursor::new(bytes)).unwrap();
     assert_eq!(from_reader, job);
@@ -567,7 +579,7 @@ fn reads_a_zip() {
     // G7-4: contents that do not match the checksum are refused; the names still read.
     let mut damaged = out.clone();
     damaged[cd_offset as usize + 16] ^= 1;
-    let refused = odb::archive::unpack("bad.zip", &damaged).unwrap_err();
+    let refused = odb::archive::unpack("bad.zip", &damaged, &Limits::default()).unwrap_err();
     assert!(
         matches!(&refused, Error::Damaged(why) if why.contains("checksum")),
         "{refused:?}"
@@ -578,10 +590,10 @@ fn reads_a_zip() {
     // limit or let a short inflate silently remove part of a layer.
     let cd = cd_offset as usize;
     out[cd + 24..cd + 28].copy_from_slice(&(files[0].1.len() as u32 + 1).to_le_bytes());
-    assert!(odb::archive::unpack("bad.zip", &out).is_err());
+    assert!(odb::archive::unpack("bad.zip", &out, &Limits::default()).is_err());
     out[cd + 10..cd + 12].copy_from_slice(&0u16.to_le_bytes());
     out[cd + 24..cd + 28].copy_from_slice(&0u32.to_le_bytes());
-    assert!(odb::archive::unpack("bad.zip", &out).is_err());
+    assert!(odb::archive::unpack("bad.zip", &out, &Limits::default()).is_err());
 }
 
 #[test]
@@ -606,14 +618,11 @@ fn rejects_what_is_not_a_job() {
         .iter()
         .map(|(p, d)| OdbFile { path: p, data: d })
         .collect();
-    assert_eq!(odb::steps(&list).unwrap(), vec!["PCB".to_owned()]);
-    let missing = odb::read_files(
-        "x",
-        &list,
-        &Options {
-            step: Some("panel".to_owned()),
-        },
-    );
+    let mut options = Options::default();
+    let steps = odb::steps(&list, &options).unwrap();
+    assert_eq!((steps.len(), steps[0].name.as_str()), (1, "PCB"));
+    options.step = Some("panel".to_owned());
+    let missing = odb::read_files("x", &list, &options);
     let error = missing.unwrap_err();
     assert_eq!(
         error,

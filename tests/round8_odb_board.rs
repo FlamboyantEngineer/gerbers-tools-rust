@@ -65,8 +65,9 @@ fn read_step(rows: Rows<'_>, extra: &[(&str, &str)], step: Option<&str>) -> Resu
             data: data.as_bytes(),
         })
         .collect();
-    let step = step.map(str::to_owned);
-    odb::read_files("j", &list, &Options { step })
+    let mut options = Options::default();
+    options.step = step.map(str::to_owned);
+    odb::read_files("j", &list, &options)
 }
 
 fn read(rows: Rows<'_>, extra: &[(&str, &str)]) -> Design {

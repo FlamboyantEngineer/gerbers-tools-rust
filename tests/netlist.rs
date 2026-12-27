@@ -19,7 +19,9 @@ fn read_with_points(files: &[SourceFile<'_>]) -> (ecad_model::Design, Vec<ipc356
     let find = |path: &str| files.iter().find(|f| f.name == path);
     let mut source = |path: &str| Ok(find(path).map(|f| f.text.into()));
     let set = open_group_with(&groups[0], &mut source, &SetOptions::default()).unwrap();
-    (set.design, set.points)
+    let netlists = set.netlist.into_iter().flat_map(|n| n.netlists);
+    let points = netlists.flat_map(|n| n.netlist.points).collect();
+    (set.design, points)
 }
 
 const DIR: &str = "tests/ipc356";

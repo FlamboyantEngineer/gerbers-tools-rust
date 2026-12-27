@@ -11,7 +11,8 @@ change of behaviour updates its requirement and its tests in the same pull reque
 | [APERTURES.md](APERTURES.md) | Standard, macro and block apertures, exposure, sweeps | `src/aperture.rs`, `src/gerber.rs` |
 | [EXCELLON.md](EXCELLON.md) | Drill files: formats, tools, slots, routes, plating, layer pairs | `src/excellon.rs`, `src/lib.rs` |
 | [LAYERS.md](LAYERS.md) | What a file is, which layer it draws, and how a set becomes a board | `src/layers.rs`, `src/lib.rs` |
-| [GROUPS.md](GROUPS.md) | Finding boards among files, job files (`.gbrjob`) | `tests/groups.rs`, `tests/source_files.rs` |
+| [SETS.md](SETS.md) | What a caller says about the files of a set, and what it learns about each | `tests/set_options.rs` |
+| [GROUPS.md](GROUPS.md) | Finding boards among files, job files (`.gbrjob`) | `tests/groups.rs`, `tests/job_files.rs`, `tests/source_files.rs` |
 | [NETLIST.md](NETLIST.md) | IPC-D-356 records, and net assignment to copper | `tests/netlist.rs`, `src/netlist.rs` |
 | [ODB.md](ODB.md) | ODB++ jobs | `tests/odb.rs`, `src/odb/` |
 | [ARCHIVES.md](ARCHIVES.md) | ZIP, tar, gzip and `compress` | `src/odb/archive.rs`, `tests/odb.rs` |
@@ -49,6 +50,5 @@ These hold in every area.
   supported.
 - **GT-CORE-1.8** The crate has no feature flags. To serialise a board, depend on `ecad-model` with
   its default `serde` feature.
-- **GT-CORE-1.9** Files can be given as they are stored (`SourceBytes` and the functions whose names end in
-  `_bytes`). Text is UTF-8, or Latin-1 when the file is not valid UTF-8, so names that differ in one such
+- **GT-CORE-1.9** Files can be given as they are stored (`SourceBytes`), or as text (`SourceFile`). Text is UTF-8, or Latin-1 when the file is not valid UTF-8, so names that differ in one such
   character stay apart. Nothing copies the whole set.

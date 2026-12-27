@@ -97,6 +97,9 @@ use job::{Job, JobFile};
 use protection::{Mark, Marks};
 
 pub use error::{Error, FileFault, JobProblem};
+pub use netlist::{
+    CheckedNetlist, NetPlace, NetlistPoint, NetlistReport, Open, Placement, Short, SplitObject,
+};
 pub use warning::Warning;
 
 pub use groups::{GerberGroup, group_files, open_group, open_group_with, read_group};
@@ -359,7 +362,7 @@ impl SetBudget {
         let objects = limits.objects.min(MAX_SET_ITEMS);
         let segments = limits.segments.min(MAX_SET_SEGMENTS);
         Self {
-            images: gerber::SetBudget::holding(objects, segments, limits.work),
+            images: gerber::SetBudget::holding(objects, segments, limits.share()),
             holes: limits.holes.min(MAX_SET_HOLES),
             grows: (objects == MAX_SET_ITEMS, segments == MAX_SET_SEGMENTS),
         }
@@ -620,6 +623,7 @@ impl<'a> SetReader<'a> {
     fn finish(self, job: &Job) -> SetRead {
         let Self {
             mut design,
+            options,
             mut budget,
             mut artwork,
             mut drills,
@@ -824,32 +828,29 @@ impl<'a> SetReader<'a> {
             report.drill_format_assumed = drill.format_assumed;
         }
         assemble_outline(&mut board, &regions, &mut design);
-        let assigned = netlist::assign(&mut board, &netlists, kicad, &mut design.diagnostics);
-        board.test_points = pins.with(assigned.test_points(&board, &netlists));
-        let mut points = Vec::new();
-        if !netlists.is_empty() {
-            // The names must outlive the netlists.
-            let aliases: std::collections::HashMap<_, _> = assigned
-                .aliases
-                .into_iter()
-                .map(|(name, id)| (name.to_owned(), id))
-                .collect();
-            for (_, netlist) in netlists {
-                points.extend(netlist.points.into_iter().map(|mut point| {
-                    if let Some(name) = &mut point.net
-                        && let Some(&id) = aliases.get(name)
-                    {
-                        name.clone_from(&board.nets[id].name);
-                    }
-                    point
-                }));
+        let first = design.diagnostics.len();
+        let paint = netlist::MAX_PAINT * options.limits.share();
+        let mut netlist =
+            netlist::check(&mut board, netlists, kicad, paint, &mut design.diagnostics);
+        if let Some(report) = &mut netlist {
+            let given = files.iter().filter(|f| f.kind == FileKind::Netlist);
+            for (checked, file) in report.netlists.iter_mut().zip(given) {
+                checked.name.clone_from(&file.name);
+            }
+            // With several, a message names those it is about.
+            if let [only] = &report.netlists[..] {
+                for note in &mut design.diagnostics[first..] {
+                    note.file = Some(only.name.clone());
+                }
             }
         }
+        let tested = netlist.as_ref().map(|n| n.test_points(&board));
+        board.test_points = pins.with(tested.unwrap_or_default());
         design.board = Some(board);
         SetRead {
             design,
             files,
-            points,
+            netlist,
             thickness: job.thickness,
             read: Vec::new(),
             missing: Vec::new(),

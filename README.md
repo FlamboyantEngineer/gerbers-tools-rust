@@ -52,7 +52,11 @@ The crate is not on crates.io. It finds the board model in a checkout beside it:
 ```sh
 git clone https://github.com/FlamboyantEngineer/pcb-viewer-rust
 git clone https://github.com/FlamboyantEngineer/gerbers-tools-rust
+cd gerbers-tools-rust
+cargo build --locked
 ```
+
+In a project beside them:
 
 ```toml
 [dependencies]
@@ -157,48 +161,32 @@ The caller chooses the unit, the digits, the date and the names of the files. [W
 
 - [Specification](specs/README.md): what is accepted, how it maps to the board, defaults, limits, and every
   [diagnostic code](specs/DIAGNOSTICS.md).
-- API: `python3 scripts/clean-build.py doc --locked --no-deps --open`.
+- API: `cargo doc --locked --no-deps --open`.
 - [CI](.github/workflows/ci.yml) checks format, Clippy, tests, documentation, the WebAssembly build and Rust 1.95.
 
 ## Building
 
-### Local development
-
-Run `python ../pcb-dev.py --help` from this checkout. With v2 installed beside
-the repositories, use the following commands (`python3` on Linux and WSL).
+With `pcb-viewer-rust` beside this checkout, plain Cargo is all it takes:
 
 ```sh
-python ../pcb-dev.py preview
-python ../pcb-dev.py gerber check ::: test
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The launcher checks disk space and locks the shared `../.pcb-cache` through the
-last stage. It reuses compatible Cargo outputs across invocations and supplies
-`--locked`. Launcher v2.2 makes both dev and test builds incremental with
-`debug = 0`. Use `python ../pcb-dev.py gerber --full-debug test` for breakpoints.
-Inspect storage with `python ../pcb-dev.py storage`.
-Release settings are unchanged. Only PCB Copilot maintains the
-shared cache. If the launcher is absent, explicitly choose the cold workflow
-below. Resolve safety errors before retrying.
-
-Run `test --lib fixture_models_are_unchanged ::: test --test input_integrity`
+Run `cargo test --locked --lib fixture_models_are_unchanged` and `cargo test --locked --test input_integrity`
 to check the layer stacks, golden hashes and malformed jobs in memory. This
 covers the old `probe-stack-hash` check without a scratch Cargo project.
 Keep the original probe source and lockfile in `target/evidence`.
 
 The golden test compares one plot at a time. It keeps at most 600 characters
 of each mismatched summary for inspection. Both successful and failed probes
-leave the fixture set and expected hashes untouched. Run
-`python ../pcb-dev.py gerber --preview test` to check the managed paths first.
+leave the fixture set and expected hashes untouched.
 
-### Cold verification and CI
+### Clean builds, as in CI
 
-Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of
-[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) so Cargo can
-resolve `../pcb-viewer-rust/crates/ecad-model`. Run the following commands from
-`gerbers-tools-rust`. The build script is a launcher for the one in `pcb-viewer-rust`.
+CI builds through a script that starts each build with a clean `target`. It needs Python 3.11 or newer. The script is a launcher for the one in `pcb-viewer-rust`.
 
-### PowerShell
+#### PowerShell
 
 ```powershell
 python scripts/clean-build.py --preview build --locked
@@ -207,7 +195,7 @@ python scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: t
 python scripts/clean-build.py test --locked --test input_integrity
 ```
 
-### Linux and WSL
+#### Linux and WSL
 
 ```sh
 python3 scripts/clean-build.py --preview build --locked
@@ -226,9 +214,8 @@ identical arguments. Finished outputs remain available until the next invocation
 Use the same script for `check`, `run`, `bench`, examples, release builds
 (`build --locked --release`) and WebAssembly
 (`check --locked --target wasm32-unknown-unknown` with that Rust target installed).
-Plain Cargo and IDE tasks that launch Cargo directly bypass cleanup. Configure
-compiling tasks to use this script. Formatting alone can use
-`cargo fmt --all --check`.
+Plain Cargo and IDE tasks do not go through the script: do not run them while it works. Formatting
+alone is `cargo fmt --check`.
 
 Inherited Cargo output directory settings are ignored. Only the private local
 `target` is cleaned. Keep project files and anything you need to retain outside

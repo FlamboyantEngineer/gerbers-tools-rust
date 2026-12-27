@@ -25,7 +25,9 @@ holes and slots, plating, layer pair, warnings.
 - **2.4** `LZ` means leading zeros are written and trailing ones may be missing, `TZ` the reverse. KiCad's
   `suppress leading zeros`, `suppress trailing zeros` and `keep zeros` say the same.
 - **2.5** When the file does not declare its zeros, and writes integers: leading zeros count as written
-  when some number of the program starts with 0, else as omitted. An Allegro file that declares no
+  when an integer X or Y has at least two digits starting with 0 after an optional sign, else as
+  omitted. A misplaced sign, as in `X0-1`, disqualifies that field. Pattern steps count.
+  Operator messages, dwell times, `G92` presets and park coordinates do not. An Allegro file that declares no
   digits either uses 4.4 metric or 2.5 inch. `gerber.drill.undeclared-format` (a note) names the reading.
 - **2.6** In a set, a file that writes integers without declaring their digits and whose holes lie outside the artwork
   is read again with the decimal point one or two places left or right. The reading that overlaps the

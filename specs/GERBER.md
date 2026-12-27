@@ -29,8 +29,10 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
   inches and millimetres. Without any of them the unit is inch, with one note
   `gerber.gerber.undeclared-format` at the first aperture or coordinate.
 - **2.2** `%FS…X<i><d>Y<i><d>*%` sets integer and decimal digits, 0 to 9 each, for X (and I) and Y
-  (and J) apart. Y takes X's digits when missing. Without `%FS` the format is 2.4,
-  with one note `gerber.gerber.undeclared-format` at the first coordinate without a decimal point.
+  (and J) apart. Y takes X's digits when omitted. If an axis has fewer or more than two digits,
+  the entire command is ignored (1.7), including its zero suppression and distance mode.
+  Without a readable `%FS` the format is 2.4, with one note `gerber.gerber.undeclared-format`
+  at the first coordinate without a decimal point.
 - **2.3** `L` means leading zeros omitted (the default), `T` trailing zeros omitted: short numbers are
   then filled up on the right.
 - **2.4** A number with a decimal point is read as written, whatever `%FS` says.

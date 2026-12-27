@@ -19,7 +19,7 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
 - **1.5** A sequence number (`N` and digits) at the start of a word is dropped, before a comment or an end
   code too, then the prefixes `G54` and `G55`. Unknown G codes are ignored.
 - **1.6** An unknown extended command gives `gerber.gerber.unsupported-command` with at most 40 of its
-  characters. `TA`, `IN` and `LN` are accepted and ignored.
+  characters. `IN` and `LN` are accepted and ignored.
 - **1.7** `FS`, `MO`, `LR` and `LS` with a value that cannot be read give `gerber.gerber.unreadable-command`.
   The number format then stays, the unit is the inch, and apertures are not rotated or scaled.
 
@@ -102,7 +102,7 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
   `%TD*%`. An empty name and `N/C` mean no net. Only the first name of a list is used.
 - **9.3** `\uXXXX` and `\UXXXXXXXX` escapes are decoded, UTF-16 pairs included; control characters are dropped and a
   malformed escape stays as written.
-- **9.4** Aperture attributes (`TA`), other than the via type of a drill file (GT-DRILL-5.3), and the object
+- **9.4** Aperture attributes (`TA`), other than drill plating and via type (GT-DRILL-7.2 and 5.3), and the object
   attributes `.P` and `.C` (pins and components) are ignored: a Gerber set has no components and no pads.
 
 ## GT-GERBER-10 Deprecated image commands

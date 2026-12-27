@@ -97,6 +97,8 @@ pub struct Item {
     /// The via protection type of a via hole, from the `.AperFunction` attribute
     /// (`ViaDrill,VII`) of the aperture that made it.
     pub protection: Option<Ipc4761>,
+    /// Whether the drill aperture specifies a plated or non-plated hole.
+    pub plated: Option<bool>,
     /// The drawn centre line or arc of a filled body that an aperture other than a solid
     /// circle swept, set on the first such body of a draw: the path the board profile is
     /// built from.
@@ -115,6 +117,7 @@ impl Item {
             clear: self.clear,
             net: self.net.clone(),
             protection: self.protection,
+            plated: self.plated,
             path: self.path.as_ref().map(map),
         }
     }
@@ -153,6 +156,12 @@ struct StepRepeat {
     start: usize,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct DrillFunction {
+    plated: Option<bool>,
+    protection: Option<Ipc4761>,
+}
+
 struct Plotter {
     to_nm: f64,
     /// Integer/fractional digits for X/I and Y/J, respectively.
@@ -165,10 +174,9 @@ struct Plotter {
     multi_quadrant: bool,
     aperture: Option<i32>,
     apertures: HashMap<i32, Aperture>,
-    /// The via protection of the apertures defined with one.
-    via_types: HashMap<i32, Ipc4761>,
-    /// The one of the apertures defined next.
-    via_function: Option<Ipc4761>,
+    /// Apertures retain the attributes in force at definition, even after TD.
+    drill_functions: HashMap<i32, DrillFunction>,
+    drill_function: DrillFunction,
     /// The flashed shapes of each aperture, all dark, worked out at its first flash. Redefining
     /// an aperture drops its entry.
     flashes: HashMap<i32, Rc<[Shape]>>,
@@ -376,8 +384,8 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
         multi_quadrant: true,
         aperture: None,
         apertures: HashMap::new(),
-        via_types: HashMap::new(),
-        via_function: None,
+        drill_functions: HashMap::new(),
+        drill_function: DrillFunction::default(),
         flashes: HashMap::new(),
         swept: HashMap::new(),
         bodies: HashMap::new(),
@@ -613,12 +621,15 @@ impl Plotter {
                     self.net = None;
                 }
                 if rest.is_empty() || rest == ".AperFunction" {
-                    self.via_function = None;
+                    self.drill_function = DrillFunction::default();
                 }
             }
             "TA" => {
-                if let Some(function) = rest.strip_prefix(".AperFunction") {
-                    self.via_function = layers::via_type_from_function(function);
+                if let Some(function) = rest.strip_prefix(".AperFunction,") {
+                    self.drill_function = DrillFunction {
+                        plated: layers::plating_from_function(function),
+                        protection: layers::via_type_from_function(function),
+                    };
                 }
             }
             "IP" => self.image_negative = rest.starts_with("NEG"),
@@ -799,14 +810,9 @@ impl Plotter {
             );
         }
         self.apertures.insert(d, ap);
-        if let Some(kind) = self.via_function {
-            self.via_types.insert(d, kind);
+        if self.drill_function != DrillFunction::default() {
+            self.drill_functions.insert(d, self.drill_function);
         }
-    }
-
-    /// The via protection type of the selected aperture.
-    fn via_type(&self) -> Option<Ipc4761> {
-        self.via_types.get(&self.aperture?).copied()
     }
 
     fn macro_limit(&mut self) {
@@ -837,7 +843,7 @@ impl Plotter {
 
     fn forget_aperture(&mut self, d: i32) {
         self.apertures.remove(&d);
-        self.via_types.remove(&d);
+        self.drill_functions.remove(&d);
         self.flashes.remove(&d);
         self.swept.remove(&d);
         self.bodies.remove(&d);
@@ -964,18 +970,27 @@ impl Plotter {
         true
     }
 
-    fn push(&mut self, shape: Shape, width: Coord, filled: bool) {
-        let item = Item {
+    fn aperture_item(&self, shape: Shape, width: Coord, filled: bool) -> Item {
+        let drill = self
+            .aperture
+            .and_then(|d| self.drill_functions.get(&d))
+            .copied()
+            .unwrap_or_default();
+        Item {
             shape,
             width,
             filled,
             region: false,
             clear: self.clear,
             net: self.net.clone(),
-            protection: self.via_type(),
+            protection: drill.protection,
+            plated: drill.plated,
             path: None,
-        };
-        self.push_item(item);
+        }
+    }
+
+    fn push(&mut self, shape: Shape, width: Coord, filled: bool) {
+        self.push_item(self.aperture_item(shape, width, filled));
     }
 
     /// One word block such as `G01X100Y200D01`. Returns true at the end of the program.
@@ -1288,18 +1303,13 @@ impl Plotter {
                     let corners = |p: Point| corner.map(|c| c + p);
                     let pts: Vec<Point> = corners(from).into_iter().chain(corners(to)).collect();
                     let hull = convex_hull(pts);
+                    let shape = Shape::Polygon(Polygon::simple(Contour::from_points(&hull)));
                     self.push_item(Item {
-                        shape: Shape::Polygon(Polygon::simple(Contour::from_points(&hull))),
-                        width: 0,
-                        filled: true,
-                        region: false,
-                        clear: self.clear,
-                        net: self.net.clone(),
-                        protection: self.via_type(),
                         path: Some(Shape::Line {
                             start: from,
                             end: to,
                         }),
+                        ..self.aperture_item(shape, 0, true)
                     });
                 }
                 _ => self.push(
@@ -1395,16 +1405,8 @@ impl Plotter {
             if radius <= 0 {
                 continue;
             }
-            let item = Item {
-                shape: drawn.translated(center),
-                width: radius.saturating_mul(2),
-                filled: false,
-                region: false,
-                clear: self.clear,
-                net: self.net.clone(),
-                protection: self.via_type(),
-                path: None,
-            };
+            let item =
+                self.aperture_item(drawn.translated(center), radius.saturating_mul(2), false);
             if !self.push_item(item) {
                 return;
             }
@@ -1474,14 +1476,8 @@ impl Plotter {
     /// Adds a filled body of a draw; the first one takes the drawn path.
     fn push_body(&mut self, body: Polygon, drawn_path: &mut Option<Shape>) -> bool {
         self.push_item(Item {
-            shape: Shape::Polygon(body),
-            width: 0,
-            filled: true,
-            region: false,
-            clear: self.clear,
-            net: self.net.clone(),
-            protection: self.via_type(),
             path: drawn_path.take(),
+            ..self.aperture_item(Shape::Polygon(body), 0, true)
         })
     }
 
@@ -1691,7 +1687,8 @@ impl Plotter {
                 region: true,
                 clear: self.clear,
                 net: self.net.clone(),
-                protection: self.via_type(),
+                protection: None,
+                plated: None,
                 path: None,
             };
             if !self.push_item(item) {
@@ -1748,16 +1745,7 @@ impl Plotter {
             return;
         }
         for shape in shapes.iter() {
-            let item = Item {
-                shape: self.place(shape, at),
-                width: 0,
-                filled: true,
-                region: false,
-                clear: self.clear,
-                net: self.net.clone(),
-                protection: self.via_type(),
-                path: None,
-            };
+            let item = self.aperture_item(self.place(shape, at), 0, true);
             if !self.push_item(item) {
                 break;
             }

@@ -81,7 +81,8 @@ holes and slots, plating, layer pair, warnings.
 - **5.2** A hole nothing says anything about counts as plated on the board.
 - **5.3** A tool (in a Gerber drill file, an aperture) with the function `ViaDrill,<type>`, such as `Plated,PTH,ViaDrill,VII`,
   makes vias closed as that IPC-4761 type says (`Hole::protection`). A one-sided type is taken to be on the top,
-  since the file does not name the side.
+  since the file does not name the side. `TD` or `TD.AperFunction` clears plating and via type for
+  subsequent definitions. Deleting an unrelated attribute leaves both in force.
 
 ## GT-DRILL-6 Layer pair
 
@@ -99,8 +100,9 @@ holes and slots, plating, layer pair, warnings.
   and its direction, plating and span. Holes are not joined to pads or vias.
 - **7.2** A Gerber file whose function is `Plated`, `NonPlated` or `MixedPlating` also gives holes: filled
   circles, flashed obrounds, and lines and arcs drawn with a round aperture. Clear and other objects stay
-  artwork on the drill layer, the dark ones with one `gerber.drill.unsupported` for the file. In a `MixedPlating` file a word of the file name decides the plating (GT-DRILL-5.1), else the
-  same hole in an Excellon file, else 5.2.
+  artwork on the drill layer, the dark ones with one `gerber.drill.unsupported` for the file. In a `MixedPlating` file,
+  the aperture's `TA.AperFunction,Plated` or `TA.AperFunction,NonPlated` determines plating first,
+  then the file name. Rule 7.3 applies to duplicates and 5.2 supplies the default.
 - **7.3** A hole in both an Excellon and a Gerber drill file (same span, ends within 3 µm in X and in Y,
   diameter within 4 µm, either direction) counts once, from the Excellon file. When that file does not say
   whether it is plated, the Gerber file does; plated wins when Gerber files disagree. The same goes
@@ -108,6 +110,4 @@ holes and slots, plating, layer pair, warnings.
 
 ## Known gaps
 
-- Aperture functions (`TA.AperFunction`) of a Gerber drill file with the function `MixedPlating` are read for
-  the via type only, so they do not tell plated holes from others.
 - Depths, feeds and speeds are ignored.

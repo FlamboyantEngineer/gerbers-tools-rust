@@ -570,22 +570,25 @@ impl Plotter {
         match code {
             "FS" => {
                 // FS[L|T][A|I]X<i><d>Y<i><d>
-                self.omit_trailing = rest.starts_with('T');
-                self.incremental = rest.contains('I') && !rest.contains('A');
                 let digits = |axis: char| {
                     let mut d = rest.split_once(axis)?.1.chars();
-                    Some((
-                        d.next()?.to_digit(10)? as usize,
-                        d.next()?.to_digit(10)? as usize,
-                    ))
+                    let int = d.next()?.to_digit(10)? as usize;
+                    let dec = d.next()?.to_digit(10)? as usize;
+                    d.next()
+                        .is_none_or(|c| !c.is_ascii_digit())
+                        .then_some((int, dec))
                 };
-                if let Some(x) = digits('X') {
+                let x = digits('X');
+                let y = if rest.contains('Y') { digits('Y') } else { x };
+                if let (Some(x), Some(y)) = (x, y) {
+                    self.omit_trailing = rest.starts_with('T');
+                    self.incremental = rest.contains('I') && !rest.contains('A');
                     self.format_x = x;
-                    self.format_y = digits('Y').unwrap_or(x);
+                    self.format_y = y;
+                    self.format_known = true;
                 } else {
                     self.unreadable(cmd, "the number format stays as it was");
                 }
-                self.format_known = true;
             }
             "MO" => {
                 self.to_nm = if rest.starts_with("MM") {
@@ -2152,6 +2155,29 @@ mod tests {
         // X01 with 2.3 trailing format is 01000 = 1.000 inch.
         assert_eq!(start.x, 25_400_000);
         assert_eq!(end.x, 25_400_000 * 10);
+    }
+
+    #[test]
+    fn unreadable_format_preserves_both_axes_zero_suppression_and_distance_mode() {
+        for bad in ["FSLAX", "FSLAX35Y", "FSLAX35Y3?", "FSLAX35Y333"] {
+            let img = read(&format!(
+                "%FSTIX23Y34*%%MOMM*%%ADD10C,1*%D10*X01Y001D02*%{bad}*%X02Y003D03*M02*"
+            ));
+            assert_eq!(
+                img.items[0].shape.bbox().center(),
+                Point::from_mm(3., 4.),
+                "{bad}"
+            );
+            assert_eq!(img.warnings.len(), 1, "{bad}");
+            assert_eq!(img.warnings[0].code, "gerber.gerber.unreadable-command");
+        }
+        let img = read("%FSTIX*%%MOMM*%%ADD10C,1*%D10*X10000Y20000D03*M02*");
+        assert_eq!(img.items[0].shape.bbox().center(), Point::from_mm(1., 2.));
+        assert_eq!(img.warnings[1].code, "gerber.gerber.undeclared-format");
+
+        let img = read("%FSLAX33*%%MOMM*%%ADD10C,1*%D10*X1000Y2000D03*M02*");
+        assert_eq!(img.items[0].shape.bbox().center(), Point::from_mm(1., 2.));
+        assert_eq!(img.warnings, []);
     }
 
     #[test]

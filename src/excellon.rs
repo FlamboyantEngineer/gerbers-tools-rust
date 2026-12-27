@@ -474,17 +474,23 @@ impl Reader {
         let leading_zero_seen = lines(text)
             .map(block)
             .take_while(|l| !end_program(l))
+            // Of the M blocks only a pattern repeat has a step. Operator text can look like X/Y.
+            .filter(|l| !l.starts_with('M') || l.starts_with("M02"))
             .any(|l| {
-                warning::words(l.as_bytes()).any(|(c, n)| {
-                    let digits = n
-                        .strip_prefix(b"-")
-                        .or_else(|| n.strip_prefix(b"+"))
-                        .unwrap_or(n);
-                    matches!(c, b'X' | b'Y')
-                        && !n.contains(&b'.')
-                        && digits.len() > 1
-                        && digits[0] == b'0'
-                })
+                warning::words(l.as_bytes())
+                    .take_while(|&(c, n)| {
+                        c != b'G' || !matches!(warning::int::<u8>(n), Some(4 | 92))
+                    })
+                    .any(|(c, n)| {
+                        let digits = n
+                            .strip_prefix(b"-")
+                            .or_else(|| n.strip_prefix(b"+"))
+                            .unwrap_or(n);
+                        matches!(c, b'X' | b'Y')
+                            && digits.len() > 1
+                            && digits[0] == b'0'
+                            && digits.iter().all(u8::is_ascii_digit)
+                    })
             });
         Self {
             out: DrillFile::default(),
@@ -1516,6 +1522,41 @@ mod review_tests {
         assert!(d.holes.len() > 2);
         assert_eq!(d.holes.last().unwrap().end, p(2., 2.));
         assert_eq!(codes(&d), ["gerber.drill.unsupported"]);
+    }
+
+    #[test]
+    fn messages_dwells_and_presets_do_not_rescale_holes() {
+        for line in [
+            "N5 M47 INDEX 002",
+            "M45X005",
+            "M97Y00",
+            "M98X08",
+            "G04X050",
+            "G90G92Y007",
+        ] {
+            let d = read(&format!("METRIC\nT1C0.5\nX125Y5\n{line}\nY10\nM30\n"));
+            assert_eq!(d.holes.len(), 2, "{line}");
+            assert_eq!(d.holes[0].start, Point::new(125_000, 5_000), "{line}");
+            assert_eq!(d.holes[1].start, Point::new(125_000, 10_000), "{line}");
+            assert!(!d.format.unwrap().leading_kept, "{line}");
+        }
+        let d = read("METRIC\nT1C0.5\nM25\nX125Y5\nM01\nM02X001\nM08\nM30\n");
+        assert_eq!(d.holes[1].start, Point::from_mm(126., 500.));
+    }
+
+    #[test]
+    fn malformed_signs_do_not_rescale_holes() {
+        let reference = read("METRIC\nT1C0.5\nX125Y5\nY10\nM30\n");
+        for line in ["X0-1", "Y+00+", "X-01-2"] {
+            let d = read(&format!("METRIC\nT1C0.5\nX125Y5\n{line}\nY10\nM30\n"));
+            assert_eq!(d.holes, reference.holes, "{line}");
+            assert_eq!(d.format, reference.format, "{line}");
+            assert_eq!(
+                codes(&d),
+                ["gerber.drill.undeclared-format", "gerber.drill.bad-number"],
+                "{line}"
+            );
+        }
     }
 
     #[test]

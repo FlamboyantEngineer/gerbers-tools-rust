@@ -3,7 +3,7 @@
 ## GT-DIAG-1 Form
 
 - **1.1** A diagnostic has a severity, a code and a message that names the file or, for a job, the layer or
-  step. Codes are `gerber.<gerber|drill|layers|netlist>.<name>` and `odb.<area>.<name>`; they are stable, the
+  step. Codes are `gerber.<gerber|drill|layers|netlist|write>.<name>` and `odb.<area>.<name>`; they are stable, the
   messages are not.
 - **1.2** Note is `Severity::Info`: the input was read as intended, or a guess was made and named. A warning
   means something is missing or may be wrong. Errors are `odb.job.too-large`,
@@ -139,6 +139,15 @@
 | `odb.layers.missing` | warning or note | A copper row (warning), or a mask or drill row, without a features file |
 | `odb.layers.negative-land` | warning | Lands cut by a negative feature but drawn whole |
 | `odb.vias.slot` | note | Slots of vias read as slots without a net |
+
+## GT-DIAG-7 Written files
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `gerber.write.dashed-line` | warning | Dashed or dotted lines written as continuous ones |
+| `gerber.write.line-ending` | warning | Lines written without the figures at their ends |
+| `gerber.write.text` | warning | Texts left out |
+| `gerber.write.unfilled-zone` | warning | Zones without a stored fill left out |
 
 ## GT-LIMIT-1 Limits
 

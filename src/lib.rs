@@ -83,6 +83,7 @@ mod source;
 #[cfg(test)]
 mod summary;
 pub mod warning;
+pub mod write;
 
 use std::collections::hash_map::Entry;
 

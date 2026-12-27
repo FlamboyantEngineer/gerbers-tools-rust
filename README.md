@@ -6,8 +6,8 @@ A Rust library that reads the files a circuit board is made from: Gerber artwork
 files, IPC-D-356 netlists and ODB++ jobs. It returns one board model with layers, holes, outline and nets,
 the same [`ecad-model`](https://github.com/FlamboyantEngineer/pcb-viewer-rust) board that the
 KiCad and Altium readers of this family produce, and a list of everything it could not read or had to
-guess. It works on bytes in memory, has no unsafe code and also runs in a browser (WebAssembly). It does not write
-files.
+guess. It works on bytes in memory, has no unsafe code and also runs in a browser (WebAssembly). It also
+writes a layer of any such board as Gerber, and its holes as Excellon.
 
 <img src="docs/images/board-top.webp" width="587" alt="A round clock board and a USB board in one panel, seen from the top: red top copper, blue bottom copper, yellow silkscreen, drill holes and the board edge">
 
@@ -37,6 +37,13 @@ The panel is the clockblock board by Wiley Cousins, LLC, and its three pictures 
 
 A Gerber set gives no pads, tracks or components, only graphics, holes, nets and, where the files or a netlist name
 them, the places of component pins. An ODB++ job gives all.
+
+## What it writes
+
+| Format | Written | Not written |
+| --- | --- | --- |
+| Gerber X2 | One layer of a board: pads as apertures and macros, tracks, arcs, areas with holes, clear objects, outline; file function, polarity, nets, pads and components | Texts and unfilled zones (named in the diagnostics), negative planes that need clearances |
+| Excellon | Holes and routed slots, one file for each plating and span, functions of the tools | Job files, drill maps |
 
 ## Install
 
@@ -121,6 +128,29 @@ for file in &set.files {
 ```
 
 To read one format without a board, see the modules `gerber`, `excellon`, `ipc356` and `job`.
+
+## Write files
+
+```rust
+use ecad_model::{Board, Layer};
+use gerber_tools::write::{Options, drill, drill_sets, layer};
+
+let board = Board::new(2);
+let options = Options {
+    generator: Some(["Example", "Board maker", "1.0"]),
+    ..Options::default()
+};
+let mut files = vec![("top.gbr".to_owned(), layer(&board, Layer::TOP_COPPER, &options)?)];
+for (k, set) in drill_sets(&board).into_iter().enumerate() {
+    files.push((format!("holes-{k}.drl"), drill(&board, set, &options)?));
+}
+for (name, file) in &files {
+    println!("{name}: {} objects, {} notes", file.objects, file.diagnostics.len());
+}
+# Ok::<(), gerber_tools::write::WriteError>(())
+```
+
+The caller chooses the unit, the digits, the date and the names of the files. [What is written](specs/WRITE.md).
 
 ## Documentation
 

@@ -1508,6 +1508,7 @@ pub(crate) fn read(
                     (_, Kind::Surface(polys)) if net.is_some() && !late => {
                         for p in polys {
                             board.zones.push(Zone {
+                                settings: None,
                                 layer,
                                 net,
                                 outline: p.outline.clone(),
@@ -2640,6 +2641,7 @@ fn name_negative_planes(
         };
         for outline in &board.outlines {
             board.zones.push(Zone {
+                settings: None,
                 layer,
                 net: Some(net),
                 outline: outline.clone(),

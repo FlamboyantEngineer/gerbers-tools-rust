@@ -9,9 +9,12 @@ use ecad_model::geometry::{Coord, Point};
 use ecad_model::layer::{Layer, LayerSpan};
 
 use super::{Format, Options, Unit, WriteError, Written, copper_number, file_attributes};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// Holes that go into one file: drilled at once, all plated or none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct DrillSet {
     /// Whether the holes are plated.
     pub plated: bool,
@@ -48,7 +51,7 @@ pub fn drill_sets(board: &Board) -> Vec<DrillSet> {
 /// # Errors
 ///
 /// For a [`Format`] without a meaning.
-pub fn drill(board: &Board, set: DrillSet, options: &Options<'_>) -> Result<Written, WriteError> {
+pub fn drill(board: &Board, set: DrillSet, options: &Options) -> Result<Written, WriteError> {
     let format = options.format;
     format.check()?;
     let mut seen = HashSet::new();

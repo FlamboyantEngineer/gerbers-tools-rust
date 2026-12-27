@@ -49,7 +49,10 @@ These hold in every area.
   `Design::diagnostics`.
 - **GT-CORE-1.7** Gerber and Excellon are also written ([WRITE.md](WRITE.md)), as text in memory. Writing IPC-D-356
   or ODB++ is not supported.
-- **GT-CORE-1.8** The crate has no feature flags. To serialise a board, depend on `ecad-model` with
-  its default `serde` feature.
+- **GT-CORE-1.8** The feature `serde`, off by default, derives `Serialize` and `Deserialize`, with the names of the
+  fields and `snake_case` variants, for the options (`SetOptions`, `odb::Options`, `write::Options`), for `SetRead` with its
+  `FileReport`s and `NetlistReport`, for `Written`, `DrillSet`, `Warning`, and for the groups, jobs and steps a program
+  offers. An option that is missing has its default. To serialise a board alone, depend on `ecad-model` with its
+  default `serde` feature.
 - **GT-CORE-1.9** Files can be given as they are stored (`SourceBytes`), or as text (`SourceFile`). Text is UTF-8, or Latin-1 when the file is not valid UTF-8, so names that differ in one such
   character stay apart. Nothing copies the whole set.

@@ -25,8 +25,8 @@
 //! });
 //!
 //! let options = Options {
-//!     generator: Some(["Example", "Panel maker", "1.0"]),
-//!     created: Some("2026-05-01T12:00:00Z"),
+//!     generator: Some(["Example", "Panel maker", "1.0"].map(String::from)),
+//!     created: Some("2026-05-01T12:00:00Z".to_owned()),
 //!     ..Options::default()
 //! };
 //! let copper = layer(&board, Layer::TOP_COPPER, &options)?;
@@ -57,12 +57,16 @@ use ecad_model::{Board, Diagnostic, Layer, Side, outline as shapes};
 
 pub use drill::{DrillSet, drill, drill_sets};
 use plot::{Plot, Tag};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// How far a chain of lines may be from the curve it stands for, in nanometres.
 const TOLERANCE: f64 = 1_000.0;
 
 /// The unit of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum Unit {
     /// Millimetres.
     #[default]
@@ -76,6 +80,8 @@ pub enum Unit {
 ///
 /// An Excellon file has decimal points, so only the unit and the decimal digits count there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct Format {
     /// Unit.
     pub unit: Unit,
@@ -141,22 +147,24 @@ impl Format {
 }
 
 /// How files are written. The default is a file without a word on who made it and when.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Options<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct Options {
     /// Unit and digits.
     pub format: Format,
     /// Vendor, application and version for the attribute `GenerationSoftware`.
-    pub generator: Option<[&'a str; 3]>,
+    pub generator: Option<[String; 3]>,
     /// The time for the attribute `CreationDate`, in the form `2026-05-01T12:00:00+02:00`.
-    pub created: Option<&'a str>,
+    pub created: Option<String>,
     /// The value of the attribute `FileFunction` of a layer in place of the one that follows from
     /// the layer, such as `Vcut` for a mechanical layer. Drill files do not use it.
-    pub function: Option<&'a str>,
+    pub function: Option<String>,
     /// Width of lines that have none of their own: of the board outline and of zero-width strokes.
     pub hairline: Coord,
 }
 
-impl Default for Options<'_> {
+impl Default for Options {
     fn default() -> Self {
         Self {
             format: Format::default(),
@@ -170,6 +178,7 @@ impl Default for Options<'_> {
 
 /// A file as text, and what it lacks.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct Written {
     /// The file. It is ASCII.
@@ -238,7 +247,7 @@ impl std::error::Error for WriteError {}
 ///
 /// For a format without a meaning, a coordinate that the format cannot hold, and a negative plane
 /// that is not just an inverted picture ([`WriteError::NegativePlane`]).
-pub fn layer(board: &Board, layer: Layer, options: &Options<'_>) -> Result<Written, WriteError> {
+pub fn layer(board: &Board, layer: Layer, options: &Options) -> Result<Written, WriteError> {
     options.format.check()?;
     let negative = board.negative_planes.contains(&layer);
     if negative && !is_plain_image(board, layer) {
@@ -253,7 +262,7 @@ pub fn layer(board: &Board, layer: Layer, options: &Options<'_>) -> Result<Writt
     };
     draw.all()?;
     draw.omissions.unchecked = draw.plot.unchecked;
-    let function = match options.function {
+    let function = match &options.function {
         Some(function) => function
             .split(',')
             .map(escape)
@@ -283,13 +292,14 @@ pub fn layer(board: &Board, layer: Layer, options: &Options<'_>) -> Result<Writt
 }
 
 /// Who made the files and when, as attributes without their `%` or comment signs.
-fn file_attributes(options: &Options<'_>) -> Vec<String> {
-    let generator = options.generator.map(|fields| {
-        let [vendor, application, version] = fields.map(escape);
+fn file_attributes(options: &Options) -> Vec<String> {
+    let generator = options.generator.as_ref().map(|fields| {
+        let [vendor, application, version] = fields.each_ref().map(|f| escape(f));
         format!("TF.GenerationSoftware,{vendor},{application},{version}")
     });
     let created = options
         .created
+        .as_ref()
         .map(|date| format!("TF.CreationDate,{}", escape(date)));
     generator.into_iter().chain(created).collect()
 }

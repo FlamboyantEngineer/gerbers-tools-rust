@@ -30,6 +30,8 @@ use ecad_model::layer::Side;
 
 use crate::layers;
 use crate::warning::{self, COORD_LIMIT, NM_PER_INCH, Warning, Warnings, to_coord};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// Most holes and slot segments one drill file may produce. More is reported once and dropped.
 pub const MAX_HOLES: usize = 1_000_000;
@@ -144,6 +146,7 @@ pub(crate) type ReadDrill = (DrillFile, Option<Format>, bool);
 
 /// The number format of integer coordinates in a drill file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Format {
     /// Millimetres (else inches).
     pub metric: bool,
@@ -1427,8 +1430,8 @@ mod tests {
 mod review_tests {
     use super::*;
 
-    fn codes(d: &DrillFile) -> Vec<&'static str> {
-        d.warnings.iter().map(|w| w.code).collect()
+    fn codes(d: &DrillFile) -> Vec<&str> {
+        d.warnings.iter().map(|w| &*w.code).collect()
     }
 
     /// GB1: repeats along X, Y and both, one after another, and after a tool change.

@@ -11,6 +11,8 @@ use crate::{
 };
 use ecad_model::files::{Loaded, SourceFiles, Tracked};
 use ecad_model::{Design, Diagnostic};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -19,6 +21,7 @@ use std::io;
 /// [`group_files`] makes them; give one to [`open_group`], or load [`GerberGroup::documents`] in
 /// order and give them to [`read_group`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct GerberGroup {
     /// Manifest or first loose layer.
     pub path: String,

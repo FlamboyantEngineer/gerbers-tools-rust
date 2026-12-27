@@ -21,4 +21,5 @@ Cargo fetches them; no source is committed here.
 | `ecad-model` (pcb-viewer-rust) | The board model | MIT OR Apache-2.0 |
 | `i_overlay` | Boolean operations on polygons | MIT OR Apache-2.0; its `i_float`, `i_shape`, `i_key_sort` and `i_tree` MIT |
 | `miniz_oxide` | Inflate, for gzip and ZIP | MIT OR Zlib OR Apache-2.0 |
+| `serde` (feature `serde`) | Stored options and reports | MIT OR Apache-2.0 |
 | `serde_json` | Job files | MIT OR Apache-2.0 |

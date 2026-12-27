@@ -10,15 +10,18 @@ use std::collections::{HashMap, HashSet};
 
 use ecad_model::Severity;
 use ecad_model::geometry::NM_PER_MIL;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// One kind of problem found while reading a file. Repeats of the same problem are merged into
 /// one entry with a count, so a file with a thousand identical defects yields one warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct Warning {
     /// Diagnostic code: `gerber.<gerber|drill|layers|netlist>.<kebab-name>`, or
     /// `odb.<area>.<kebab-name>` for an ODB++ job.
-    pub code: &'static str,
+    pub code: Cow<'static, str>,
     /// Severity of the diagnostic made from it.
     pub severity: Severity,
     /// Message of the first occurrence.
@@ -30,6 +33,7 @@ pub struct Warning {
     pub layer: Option<String>,
     /// What it names, each once, such as symbols, components or steps. All of them, also those
     /// that the message leaves out.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub items: Vec<String>,
     /// How many times it occurred (at least 1).
     pub count: usize,
@@ -146,7 +150,7 @@ impl Warnings {
             kept.push(self.list.len());
             self.places.push(self.at);
             self.list.push(Warning {
-                code,
+                code: code.into(),
                 severity,
                 message,
                 line: None,

@@ -389,7 +389,7 @@ impl SetBudget {
                 .insert("FileFunction".to_owned(), values);
         }
         image.warnings.push(Warning {
-            code: "gerber.gerber.limit",
+            code: "gerber.gerber.limit".into(),
             severity: ecad_model::Severity::Warning,
             message: gerber::SET_IS_FULL.to_owned(),
             line: None,
@@ -1691,7 +1691,7 @@ fn report_file(diagnostics: &mut Vec<Diagnostic>, name: &str, path: &str, warnin
 }
 
 fn diagnostic(subject: &str, w: &Warning) -> Diagnostic {
-    let mut diagnostic = Diagnostic::warning(w.code, format!("{subject}: {}", w.text()));
+    let mut diagnostic = Diagnostic::warning(w.code.clone(), format!("{subject}: {}", w.text()));
     diagnostic.severity = w.severity;
     diagnostic.line = w.line;
     diagnostic.count = (w.count > 1).then(|| counted(w.count));

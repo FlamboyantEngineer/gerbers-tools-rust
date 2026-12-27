@@ -242,7 +242,7 @@ fn read_back(name: &str, written: &Written) -> Board {
 
 /// Writes a layer, reads it and compares both.
 #[track_caller]
-fn round_trip(board: &Board, layer: Layer, options: &Options<'_>) -> (Written, Board) {
+fn round_trip(board: &Board, layer: Layer, options: &Options) -> (Written, Board) {
     let written = write_layer(board, layer, options).unwrap();
     assert_eq!(written.diagnostics, []);
     let image = gerber::read(&written.text);
@@ -552,8 +552,8 @@ fn equal_openings_share_an_aperture() {
         ),
     ];
     let options = Options {
-        generator: Some(["A, B", "Stencil", "1*2"]),
-        created: Some("2026-05-01T12:00:00Z"),
+        generator: Some(["A, B", "Stencil", "1*2"].map(String::from)),
+        created: Some("2026-05-01T12:00:00Z".to_owned()),
         ..Options::default()
     };
     let written = write_layer(&board, layer, &options).unwrap();
@@ -920,7 +920,7 @@ fn a_file_says_which_layer_it_is() {
     let expected = ("Copper,L2,Inr".to_owned(), "Negative".to_owned());
     assert_eq!(head(&board, Layer::Copper(1)), expected);
     let options = Options {
-        function: Some("Other,V score"),
+        function: Some("Other,V score".to_owned()),
         ..Options::default()
     };
     let score = write_layer(&board, Layer::Mechanical(3), &options).unwrap();
@@ -1128,7 +1128,7 @@ fn holes_are_written_by_plating_and_span() {
     let through = LayerSpan::THROUGH;
     assert_eq!(found, [(true, through), (true, blind), (false, through)]);
     let options = Options {
-        generator: Some(["V", "A", "1"]),
+        generator: Some(["V", "A", "1"].map(String::from)),
         ..Options::default()
     };
     let files = [0, 1, 2].map(|k| drill(&board, sets[k], &options).unwrap());

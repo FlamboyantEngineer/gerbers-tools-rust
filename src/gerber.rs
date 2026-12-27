@@ -2248,8 +2248,8 @@ mod robustness_tests {
     use super::*;
     use std::fmt::Write as _;
 
-    fn codes(img: &Image) -> Vec<&'static str> {
-        img.warnings.iter().map(|w| w.code).collect()
+    fn codes(img: &Image) -> Vec<&str> {
+        img.warnings.iter().map(|w| &*w.code).collect()
     }
 
     #[test]

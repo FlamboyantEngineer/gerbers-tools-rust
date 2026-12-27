@@ -370,7 +370,7 @@ mod tests {
     }
 
     fn area(c: &Contour) -> f64 {
-        ecad_model::geometry::signed_area(&c.flatten(10.0)).abs()
+        signed_area(&c.flatten(10.0)).abs()
     }
 
     /// GT-WRITE-4.2: one outline has the area of the polygon, whatever way the rings turn.

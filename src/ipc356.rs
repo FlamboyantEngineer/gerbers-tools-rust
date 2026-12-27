@@ -44,12 +44,16 @@ use ecad_model::Point;
 use ecad_model::geometry::Coord;
 
 use crate::warning::{Warning, Warnings, strip_bom_str, to_coord};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// Net name that IPC-D-356 writers use for a pad on no net.
 pub const NO_CONNECT: &str = "N/C";
 
 /// Units of a netlist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum Units {
     /// 0.0001 inch, angles in degrees (`CUST 0`, `CUST`, or no `UNITS` record).
     #[default]
@@ -72,6 +76,7 @@ impl Units {
 
 /// What a test record says about a hole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct TestHole {
     /// Diameter.
     pub diameter: Coord,
@@ -81,6 +86,7 @@ pub struct TestHole {
 
 /// One test record (`317`, `307`, `327`, `367`): a pad or via location on a net.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct TestPoint {
     /// Record kind: 317 (through hole), 307 (blind or buried via), 327 (surface mount), 367
     /// (tooling hole), or the `0xx` forms of these.
@@ -122,6 +128,7 @@ impl TestPoint {
 
 /// A conductor (`378`): copper of a net drawn on one layer.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Conductor {
     /// Net name with aliases resolved; `None` for a blank name or [`NO_CONNECT`].
     pub net: Option<String>,
@@ -135,6 +142,7 @@ pub struct Conductor {
 
 /// An outline (`389`): board or panel edge, score line or other fabrication drawing.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Outline {
     /// The type in the name field: `BOARD_EDGE`, `PANEL_EDGE`, `SCORE_LINE`, `OTHER_FAB`.
     pub kind: String,
@@ -144,6 +152,8 @@ pub struct Outline {
 
 /// A read netlist.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct Netlist {
     /// Units the file declared.
     pub units: Units,

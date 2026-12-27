@@ -29,6 +29,8 @@ use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::{Diagnostic, Point, outline};
 
 use crate::ipc356::{Netlist, TestPoint};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// The most pixels one copper layer is rasterised into (64 MiB of owners).
 const MAX_PIXELS: f64 = 16.0e6;
@@ -215,6 +217,8 @@ impl Stack<'_> {
 ///
 /// Nets are indices into [`Board::nets`], places are on the board.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct NetlistReport {
     /// The netlists, in the order of the files.
@@ -232,6 +236,7 @@ pub struct NetlistReport {
 
 /// A netlist of a [`NetlistReport`].
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct CheckedNetlist {
     /// The name of its file, as the caller gave it.
@@ -245,6 +250,8 @@ pub struct CheckedNetlist {
 
 /// How the coordinates of a netlist become those of the board: mirrored first, then shifted.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct Placement {
     /// X changes its sign.
@@ -271,6 +278,7 @@ impl Placement {
 /// A place where copper is known to have a net: a point of a netlist, or an object of a file that
 /// names its nets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct NetPlace {
     /// The net.
@@ -289,6 +297,7 @@ impl NetPlace {
 
 /// Joined copper that has more than one net.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct Short {
     /// One place for each net on the copper, by net.
@@ -297,6 +306,7 @@ pub struct Short {
 
 /// A net on copper that nothing joins.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct Open {
     /// The net.
@@ -307,6 +317,7 @@ pub struct Open {
 
 /// A copper object whose parts are on different nets, and which therefore has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct SplitObject {
     /// Its index in [`Board::graphics`].
@@ -317,6 +328,7 @@ pub struct SplitObject {
 
 /// A point of one of the netlists of a [`NetlistReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct NetlistPoint {
     /// Index in [`NetlistReport::netlists`].

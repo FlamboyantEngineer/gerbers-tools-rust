@@ -9,9 +9,13 @@ use ecad_model::board::Ipc4761;
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
 use crate::excellon;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// What a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum FileKind {
     /// A Gerber file for this layer, when it can be told.
     Gerber(Option<Layer>),
@@ -28,6 +32,8 @@ pub enum FileKind {
 
 /// What the name of a file says it is for, before it is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum FileRole {
     /// Gerber artwork ([`is_gerber_extension`]).
     Artwork,

@@ -60,9 +60,10 @@ gerber-tools = { path = "../gerbers-tools-rust" }
 ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
 ```
 
-Rust 1.95 or newer. There are no feature flags. Three crates come from crates.io: `i_overlay` (polygon operations),
-`miniz_oxide` (gzip and ZIP) and `serde_json` (job files). To serialise a board, keep the default
-`serde` feature of `ecad-model`; this library does not need it.
+Rust 1.95 or newer. Three crates come from crates.io: `i_overlay` (polygon operations), `miniz_oxide` (gzip and
+ZIP) and `serde_json` (job files). The feature `serde`, off by default, lets a program store or send what a set was read
+as, the check of its netlist, the options and the notes, with the board in it. For the board alone the default `serde`
+feature of `ecad-model` is enough.
 
 ## Use
 
@@ -137,7 +138,7 @@ use gerber_tools::write::{Options, drill, drill_sets, layer};
 
 let board = Board::new(2);
 let options = Options {
-    generator: Some(["Example", "Board maker", "1.0"]),
+    generator: Some(["Example", "Board maker", "1.0"].map(String::from)),
     ..Options::default()
 };
 let mut files = vec![("top.gbr".to_owned(), layer(&board, Layer::TOP_COPPER, &options)?)];

@@ -8,10 +8,14 @@ use ecad_model::geometry::Coord;
 use ecad_model::layer::{Layer, LayerSpan};
 
 use crate::{FileKind, NetlistReport, excellon, gerber};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// How to read a set, for [`read_set_with`](crate::read_set_with) and
 /// [`open_group_with`](crate::open_group_with).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct SetOptions {
     /// What the caller knows about its files, by their names as it gives them.
     pub hints: BTreeMap<String, FileHint>,
@@ -31,6 +35,8 @@ impl SetOptions {
 /// What a caller knows about one file. A field that is set counts more than what the file, the job
 /// file and the name say.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct FileHint {
     /// The layer a Gerber file draws. An inner layer keeps its number. A file on [`Layer::Drill`]
     /// gives holes when `plated` or `span` is set too, or its file function is that of a drill file.
@@ -50,6 +56,8 @@ pub struct FileHint {
 /// suit a desktop; a program that reads files of strangers can set less. A value above its default
 /// counts as the default.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct Limits {
     /// Objects of the Gerber files, copies counted. At the default, a set may have more when its
     /// text holds them without repeats.
@@ -87,6 +95,8 @@ impl Default for Limits {
 
 /// A set as it was read.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct SetRead {
     /// The board, and the problems.
@@ -119,6 +129,7 @@ impl From<SetRead> for Loaded {
 
 /// What one file of a set was read as.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct FileReport {
     /// The name of the file as the caller gave it.
@@ -128,6 +139,7 @@ pub struct FileReport {
     /// The file function it has, or else the one that the job file gives it.
     pub function: Option<String>,
     /// Whether it is a negative image.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub negative: bool,
     /// The copper layers its holes join, for a blind or buried drill file.
     pub span: Option<LayerSpan>,
@@ -135,5 +147,6 @@ pub struct FileReport {
     /// point.
     pub drill_format: Option<excellon::Format>,
     /// Whether [`FileReport::drill_format`] is a guess.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub drill_format_assumed: bool,
 }

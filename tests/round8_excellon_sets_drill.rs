@@ -5,12 +5,12 @@ use gerber_tools::{FileKind, SourceFile, identify, read_set};
 
 const HEADER: &str = "M48\nMETRIC,TZ\nT1C0.8\nT2C1.0\n%\n";
 
-fn codes(d: &DrillFile) -> Vec<&'static str> {
-    d.warnings.iter().map(|w| w.code).collect()
+fn codes(d: &DrillFile) -> Vec<String> {
+    d.warnings.iter().map(|w| w.code.to_string()).collect()
 }
 
 /// The start of each hole of a program body, and the codes of its warnings.
-fn holes(body: &str) -> (Vec<Point>, Vec<&'static str>) {
+fn holes(body: &str) -> (Vec<Point>, Vec<String>) {
     let d = excellon::read(&format!("{HEADER}{body}M30\n"));
     (d.holes.iter().map(|h| h.start).collect(), codes(&d))
 }
@@ -50,7 +50,7 @@ fn a_counted_pattern_repeat_copies_the_whole_pattern() {
     assert_eq!(codes(&d), ["gerber.drill.limit"]);
     assert_eq!(
         holes("T1\nX1.0Y1.0\nR2G05X1.0\n"),
-        (mm(&[(1., 1.)]), UNSUPPORTED.to_vec())
+        (mm(&[(1., 1.)]), UNSUPPORTED.map(str::to_owned).to_vec())
     );
 }
 

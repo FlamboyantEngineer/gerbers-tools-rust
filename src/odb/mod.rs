@@ -62,6 +62,8 @@ use crate::Error;
 use crate::aperture::Budget;
 use crate::source::with_file;
 use crate::warning::Warnings;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// One file of an unpacked ODB++ tree.
 #[derive(Debug, Clone, Copy)]
@@ -81,6 +83,8 @@ pub struct OdbFile<'a> {
 /// options.limits.unpacked = 100 << 20;
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct Options {
     /// The step to read (case-insensitive), a [`Step::name`]. `None` picks the
@@ -97,6 +101,8 @@ pub struct Options {
 /// What reading one job may cost. A program that takes files from others can lower the values to
 /// what its memory allows, and one with large jobs can raise them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 #[non_exhaustive]
 pub struct Limits {
     /// Bytes that the archive may unpack to, and as much again for the compressed files inside
@@ -122,6 +128,7 @@ impl Default for Limits {
 
 /// A step of a job: a board, or a panel of others.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
 pub struct Step {
     /// Its name, for [`Options::step`].
@@ -167,6 +174,7 @@ const JOB_FOLDERS: [&str; 5] = ["matrix", "misc", "steps", "symbols", "fonts"];
 /// The files of one unpacked ODB++ job. [`find_jobs`] makes them; give one to
 /// [`open_job`], or load [`JobFiles::files`] and give them to [`read_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct JobFiles {
     /// The folder of the job, empty when the paths start in it.
     pub root: String,

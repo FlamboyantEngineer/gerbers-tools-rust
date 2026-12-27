@@ -58,7 +58,7 @@ use ecad_model::{Design, SourceFormat};
 
 use crate::Error;
 use crate::aperture::Budget;
-use crate::source::{Lent, with_file};
+use crate::source::with_file;
 use crate::warning::Warnings;
 
 /// One file of an unpacked ODB++ tree.
@@ -603,7 +603,7 @@ pub fn open_job(
     source: &mut dyn SourceFiles,
     options: &Options,
 ) -> Result<Loaded, Error> {
-    let mut source = Tracked::new(Lent(source));
+    let mut source = Tracked::new(source);
     // Without its matrix there is no job: the caller learns why it cannot be read.
     with_file(&mut source, &job.matrix, |_| ()).map_err(Error::Unreadable)?;
     let files = job.files.iter().map(|p| (p.as_str(), Contents::At(p)));
@@ -624,7 +624,7 @@ pub fn open_archive(
     source: &mut dyn SourceFiles,
     options: &Options,
 ) -> Result<Loaded, Error> {
-    let mut source = Tracked::new(Lent(source));
+    let mut source = Tracked::new(source);
     let name = path.rsplit('/').next().unwrap_or(path);
     let design = with_file(&mut source, path, |bytes| {
         read_archive(name, bytes, options)

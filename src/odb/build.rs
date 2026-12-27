@@ -2251,6 +2251,7 @@ fn push_pad(
         }
     }
     board.pads.push(Pad {
+        id: None,
         component: Some(component),
         number: number.to_owned(),
         kind,

@@ -1439,11 +1439,9 @@ fn report(design: &mut Design, file: &str, warnings: &[Warning]) {
 
 fn report_into(diagnostics: &mut Vec<Diagnostic>, file: &str, warnings: &[Warning]) {
     for w in warnings {
-        diagnostics.push(Diagnostic {
-            severity: w.severity,
-            code: w.code.to_owned(),
-            message: format!("{file}: {}", w.text()),
-        });
+        let mut diagnostic = Diagnostic::warning(w.code, format!("{file}: {}", w.text()));
+        diagnostic.severity = w.severity;
+        diagnostics.push(diagnostic);
     }
 }
 

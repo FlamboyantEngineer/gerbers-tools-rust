@@ -7,8 +7,8 @@ fn img(body: &str) -> Image {
     read(&format!("%FSLAX24Y24*%%MOMM*%{body}M02*"))
 }
 
-fn codes(img: &Image) -> Vec<&'static str> {
-    img.warnings.iter().map(|w| w.code).collect()
+fn codes(img: &Image) -> Vec<&str> {
+    img.warnings.iter().map(|w| &*w.code).collect()
 }
 
 /// GB8-7

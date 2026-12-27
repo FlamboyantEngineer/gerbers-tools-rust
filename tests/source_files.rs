@@ -3,7 +3,7 @@
 
 use ecad_model::Severity;
 use gerber_tools::odb::{self, OdbFile, Options, find_jobs, open_archive, open_job, read_files};
-use gerber_tools::{Error, GerberGroup, SourceBytes, group_files, open_group, read_group_bytes};
+use gerber_tools::{Error, GerberGroup, SourceBytes, group_files, open_group, read_group};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
@@ -42,7 +42,7 @@ fn fabrication() -> Files {
 }
 
 fn groups(files: &Files) -> Vec<GerberGroup> {
-    let groups = group_files(&paths(files), |p| files.get(p).cloned());
+    let groups = group_files(&paths(files), &mut files.clone());
     assert_eq!(groups.len(), 2, "{groups:?}");
     groups
 }
@@ -69,7 +69,7 @@ fn a_group_from_a_source_is_the_group_from_memory() {
                 data: &files[name],
             })
             .collect();
-        let expected = read_group_bytes(&stored).unwrap();
+        let expected = read_group(&stored).unwrap();
         assert_eq!(expected.board.as_ref().unwrap().holes.len(), 1);
         let codes: Vec<_> = expected.diagnostics.iter().map(|d| &d.code).collect();
         assert_eq!(codes, ["gerber.drill.format-from-artwork"]);
@@ -123,16 +123,25 @@ fn a_group_without_a_readable_file_is_an_error() {
     let files = fabrication();
     let groups = groups(&files);
     let mut nothing = |_: &str| -> io::Result<Option<Vec<u8>>> { Ok(None) };
-    let unreadable = |text: &str| Err(Error::Unreadable(text.to_owned()));
-    let job = open_group(&groups[0], &mut nothing);
-    assert_eq!(job, unreadable("fab/amp.gbrjob is missing"));
+    let mut faults = |group| match open_group(group, &mut nothing) {
+        Err(Error::Unreadable(faults)) => faults,
+        other => panic!("{other:?}"),
+    };
+    let job = faults(&groups[0]);
+    assert_eq!(
+        (job[0].path.as_str(), job[0].kind),
+        ("fab/amp.gbrjob", None)
+    );
+    let job = Error::from(job[0].clone()).to_string();
+    assert_eq!(job, "fab/amp.gbrjob is missing");
     let loose = &groups[1];
     let all: Vec<_> = loose
         .documents
         .iter()
         .map(|p| format!("{p} is missing"))
         .collect();
-    assert_eq!(open_group(loose, &mut nothing), unreadable(&all.join("\n")));
+    let text = open_group(loose, &mut nothing).unwrap_err().to_string();
+    assert_eq!(text, all.join("\n"));
     let empty = GerberGroup {
         documents: Vec::new(),
         ..loose.clone()
@@ -206,7 +215,13 @@ fn a_file_of_a_job_out_of_reach_is_named() {
 
     let matrix = "fab/Amp/matrix/matrix";
     let message = format!("{matrix} cannot be read: locked");
-    assert_eq!(open(matrix), Err(Error::Unreadable(message)));
+    let error = open(matrix).unwrap_err();
+    assert_eq!(error.to_string(), message);
+    let Error::Unreadable(faults) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(faults[0].path, matrix);
+    assert_eq!(faults[0].kind, Some(io::ErrorKind::Other));
 }
 
 /// GT-ODB-1.8
@@ -233,8 +248,5 @@ fn an_archive_is_read_from_a_source() {
     assert_eq!(opened.design, expected);
     assert_eq!(opened.read, ["fab/amp.tar"]);
     let gone = open_archive("fab/gone.tar", &mut files, &options);
-    assert_eq!(
-        gone,
-        Err(Error::Unreadable("fab/gone.tar is missing".to_owned()))
-    );
+    assert_eq!(gone.unwrap_err().to_string(), "fab/gone.tar is missing");
 }

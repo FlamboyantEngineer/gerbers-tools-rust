@@ -51,7 +51,7 @@ fn a_fabrication_file_has_a_role_when_it_joins_a_group() {
             _ => None,
         };
         assert_eq!(role, expected, "{name}");
-        let grouped = !group_files(&[path], |_| None).is_empty();
+        let grouped = !group_files(&[path], &mut |_: &str| Ok(None)).is_empty();
         assert_eq!(role.is_some(), grouped, "{name}");
     }
     assert_eq!(role_of_name("a.drl"), Some(FileRole::Drill));

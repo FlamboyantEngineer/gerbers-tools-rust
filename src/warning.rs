@@ -1,26 +1,40 @@
 //! Problems found while reading one file, merged by kind.
 //!
 //! The readers of single files return [`Warning`]s. [`crate::read_set`] turns each into one
-//! diagnostic of the design, with the file name in front of [`Warning::text`]. All codes are in
+//! diagnostic of the design, with the file, the line and the count, and with the file name in front
+//! of [`Warning::text`] in the message. All codes are in
 //! the [specification](https://github.com/FlamboyantEngineer/gerbers-tools-rust/blob/main/specs/DIAGNOSTICS.md).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ecad_model::Severity;
 use ecad_model::geometry::NM_PER_MIL;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// One kind of problem found while reading a file. Repeats of the same problem are merged into
 /// one entry with a count, so a file with a thousand identical defects yields one warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
 pub struct Warning {
     /// Diagnostic code: `gerber.<gerber|drill|layers|netlist>.<kebab-name>`, or
     /// `odb.<area>.<kebab-name>` for an ODB++ job.
-    pub code: &'static str,
+    pub code: Cow<'static, str>,
     /// Severity of the diagnostic made from it.
     pub severity: Severity,
     /// Message of the first occurrence.
     pub message: String,
+    /// The line of the first occurrence in the text of the file, counted from 1; `None` when no
+    /// single line has it, such as a missing end.
+    pub line: Option<u32>,
+    /// The layer of an ODB++ job it is about, by its name in the matrix.
+    pub layer: Option<String>,
+    /// What it names, each once, such as symbols, components or steps. All of them, also those
+    /// that the message leaves out.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub items: Vec<String>,
     /// How many times it occurred (at least 1).
     pub count: usize,
     /// How many more problems of the same code, with other messages, were not kept.
@@ -39,6 +53,24 @@ impl Warning {
         }
         text
     }
+
+    /// Adds a name to [`Warning::items`].
+    pub(crate) fn about(&mut self, item: &str) -> &mut Self {
+        self.items.push(item.to_owned());
+        self
+    }
+
+    /// Names the layer. When the warning stands for several, those after the first are items.
+    pub(crate) fn on_layer(&mut self, layer: &str) -> &mut Self {
+        match &self.layer {
+            None => self.layer = Some(layer.to_owned()),
+            Some(first) if first == layer => {}
+            Some(_) => {
+                self.about(layer);
+            }
+        }
+        self
+    }
 }
 
 /// Most different messages kept for one code. A message may quote the file (a D code, a record
@@ -51,12 +83,25 @@ pub(crate) struct Warnings {
     list: Vec<Warning>,
     /// Where the entries of each code are in `list`, at most [`MAX_VARIANTS`].
     index: HashMap<&'static str, Vec<usize>>,
+    /// Where in the text the reader is; `None` where no place is to blame.
+    pub(crate) at: Option<usize>,
+    /// Where each entry of `list` first occurred.
+    places: Vec<Option<usize>>,
 }
 
 impl Warnings {
     /// Records a warning.
     pub(crate) fn warn(&mut self, code: &'static str, message: impl Into<String>) {
         self.warn_repeated(code, message, 1);
+    }
+
+    /// Records a warning and gives it to take what it is about.
+    pub(crate) fn warning(
+        &mut self,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> &mut Warning {
+        self.add(code, Severity::Warning, message.into(), 1)
     }
 
     /// Records identical warnings for a skipped run without expanding it.
@@ -73,7 +118,12 @@ impl Warnings {
 
     /// Records an informational note.
     pub(crate) fn info(&mut self, code: &'static str, message: impl Into<String>) {
-        self.add(code, Severity::Info, message.into(), 1);
+        self.note(code, message);
+    }
+
+    /// Records an informational note and gives it to take what it is about.
+    pub(crate) fn note(&mut self, code: &'static str, message: impl Into<String>) -> &mut Warning {
+        self.add(code, Severity::Info, message.into(), 1)
     }
 
     /// Records an error.
@@ -81,27 +131,73 @@ impl Warnings {
         self.add(code, Severity::Error, message.into(), 1);
     }
 
-    fn add(&mut self, code: &'static str, severity: Severity, message: String, count: usize) {
+    fn add(
+        &mut self,
+        code: &'static str,
+        severity: Severity,
+        message: String,
+        count: usize,
+    ) -> &mut Warning {
         let kept = self.index.entry(code).or_default();
-        if let Some(&i) = kept.iter().find(|&&i| self.list[i].message == message) {
+        let known = kept.iter().find(|&&i| self.list[i].message == message);
+        let at = if let Some(&i) = known {
             self.list[i].count = self.list[i].count.saturating_add(count);
+            i
         } else if let Some(&last) = kept.last().filter(|_| kept.len() >= MAX_VARIANTS) {
             self.list[last].others = self.list[last].others.saturating_add(count);
+            last
         } else {
             kept.push(self.list.len());
+            self.places.push(self.at);
             self.list.push(Warning {
-                code,
+                code: code.into(),
                 severity,
                 message,
+                line: None,
+                layer: None,
+                items: Vec::new(),
                 count,
                 others: 0,
             });
-        }
+            self.list.len() - 1
+        };
+        &mut self.list[at]
     }
 
     /// The warnings in order of first occurrence.
-    pub(crate) fn into_vec(self) -> Vec<Warning> {
+    pub(crate) fn into_vec(mut self) -> Vec<Warning> {
+        for warning in &mut self.list {
+            let mut seen = HashSet::new();
+            warning.items.retain(|item| seen.insert(item.clone()));
+        }
         self.list
+    }
+
+    /// [`Warnings::into_vec`] with the lines of their places in `text`, which ends lines with LF,
+    /// CR or both.
+    pub(crate) fn into_vec_of(mut self, text: &[u8]) -> Vec<Warning> {
+        let mut places: Vec<(usize, &mut Warning)> = self
+            .places
+            .iter()
+            .copied()
+            .zip(&mut self.list)
+            .filter_map(|(at, warning)| Some((at?, warning)))
+            .collect();
+        places.sort_by_key(|(at, _)| *at);
+        let (mut line, mut from) = (1u32, 0);
+        for (at, warning) in places {
+            for k in from..at.min(text.len()) {
+                let ends = match text[k] {
+                    b'\n' => true,
+                    b'\r' => text.get(k + 1) != Some(&b'\n'),
+                    _ => false,
+                };
+                line = line.saturating_add(u32::from(ends));
+            }
+            from = at;
+            warning.line = Some(line);
+        }
+        self.into_vec()
     }
 }
 

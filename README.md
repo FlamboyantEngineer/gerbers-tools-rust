@@ -6,8 +6,8 @@ A Rust library that reads the files a circuit board is made from: Gerber artwork
 files, IPC-D-356 netlists and ODB++ jobs. It returns one board model with layers, holes, outline and nets,
 the same [`ecad-model`](https://github.com/FlamboyantEngineer/pcb-viewer-rust) board that the
 KiCad and Altium readers of this family produce, and a list of everything it could not read or had to
-guess. It works on bytes in memory, has no unsafe code and also runs in a browser (WebAssembly). It does not write
-files.
+guess. It works on bytes in memory, has no unsafe code and also runs in a browser (WebAssembly). It also
+writes a layer of any such board as Gerber, and its holes as Excellon.
 
 <img src="docs/images/board-top.webp" width="587" alt="A round clock board and a USB board in one panel, seen from the top: red top copper, blue bottom copper, yellow silkscreen, drill holes and the board edge">
 
@@ -28,15 +28,22 @@ The panel is the clockblock board by Wiley Cousins, LLC, and its three pictures 
 | Format | Read | Not read |
 | --- | --- | --- |
 | Gerber RS-274X | All apertures with macros and blocks, regions, arcs, polarity, step and repeat, mirroring, rotation, scaling | Old image transforms (`%MI`, `%IR`, `%AS`), include files |
-| Gerber X2 | Layer function, polarity, net names, also as `G04 #@!` comments | Pin and component attributes, X3 components |
-| Gerber job (`.gbrjob`) | Files, functions, polarity, layer count, thickness, finish | Material stack-up, design rules |
+| Gerber X2 | Layer function, polarity, net names, component pins, pad functions, also as `G04 #@!` comments | Component attributes, X3 components |
+| Gerber job (`.gbrjob`) | Files, functions, polarity, layer count, thickness, finish, material stack-up | Design rules |
 | Excellon | Holes, `G85` slots, routes with arcs, repeats and patterns, plating, blind and buried spans, undeclared number formats | Mirrored patterns, cutter compensation, canned cycles |
 | IPC-D-356, IPC-D-356A | Test points, conductors, outlines, long names; gives nets to the copper, also through vias, and lines up a moved or mirrored netlist | Adjacency and test parameters, turned netlists |
 | ODB++ | Folder, `.tgz`, `.tar`, `.zip`; layers, features, standard and own symbols, nets, pads, vias, tracks, zones, components, outline, stack-up | Panels (one step is read), routs as holes, barcodes, own fonts, 3D models |
 | Layer names without X2 | KiCad, Altium, Protel, Eagle, OrCAD Layout, plain words | |
 
-A Gerber set has no pads, tracks or components, only graphics, holes and nets: the files do not say more. An
-ODB++ job does.
+A Gerber set gives no pads, tracks or components, only graphics, holes, nets and, where the files or a netlist name
+them, the places of component pins. An ODB++ job gives all.
+
+## What it writes
+
+| Format | Written | Not written |
+| --- | --- | --- |
+| Gerber X2 | One layer of a board: pads as apertures and macros, tracks, arcs, areas with holes, clear objects, outline; file function, polarity, nets, pads and components | Texts and unfilled zones (named in the diagnostics), negative planes that need clearances |
+| Excellon | Holes and routed slots, one file for each plating and span, functions of the tools | Job files, drill maps |
 
 ## Install
 
@@ -53,9 +60,10 @@ gerber-tools = { path = "../gerbers-tools-rust" }
 ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
 ```
 
-Rust 1.95 or newer. There are no feature flags. Three crates come from crates.io: `i_overlay` (polygon operations),
-`miniz_oxide` (gzip and ZIP) and `serde_json` (job files). To serialise a board, keep the default
-`serde` feature of `ecad-model`; this library does not need it.
+Rust 1.95 or newer. Three crates come from crates.io: `i_overlay` (polygon operations), `miniz_oxide` (gzip and
+ZIP) and `serde_json` (job files). The feature `serde`, off by default, lets a program store or send what a set was read
+as, the check of its netlist, the options and the notes, with the board in it. For the board alone the default `serde`
+feature of `ecad-model` is enough.
 
 ## Use
 
@@ -92,19 +100,58 @@ println!("{} parts, {} nets", board.components.len(), board.nets.len());
 Find the boards in a folder, with their job files, and read the first.
 
 ```rust,no_run
-use std::sync::Arc;
+use ecad_model::files::Folder;
 use gerber_tools::{group_files, open_group};
 
-let paths = ["out/amp-job.gbrjob", "out/amp-F_Cu.gbr", "out/amp-B_Cu.gbr", "out/amp-PTH.drl"]
-    .map(String::from);
-let groups = group_files(&paths, |job| std::fs::read(job).ok().map(Arc::new));
-let opened = open_group(&groups[0], &mut |path: &str| std::fs::read(path).map(Some))?;
+let paths = ["out/amp-job.gbrjob", "out/amp-F_Cu.gbr", "out/amp-B_Cu.gbr", "out/amp-PTH.drl"];
+let mut files = Folder::new("");
+let groups = group_files(&paths, &mut files);
+let opened = open_group(&groups[0], &mut files)?;
 let board = opened.design.board.unwrap();
 println!("{} copper layers from {} files", board.copper_layer_count, opened.read.len());
 # Ok::<(), gerber_tools::Error>(())
 ```
 
-To read one format without a board, see the modules `gerber`, `excellon` and `ipc356`.
+Say what the names and the files do not: the layer of a file, the number format of a drill file. The result also
+tells what each file was read as.
+
+```rust
+use ecad_model::Layer;
+use gerber_tools::{FileHint, SetOptions, SourceBytes, read_set_with};
+
+let data = b"%FSLAX46Y46*%%MOMM*%%ADD10C,1.6*%D10*X5000000Y2000000D03*M02*";
+let ground = FileHint { layer: Some(Layer::Copper(1)), ..FileHint::default() };
+let options = SetOptions::default().with_hint("L2_GND.art", ground);
+let set = read_set_with(&[SourceBytes { name: "L2_GND.art", data }], &options);
+for file in &set.files {
+    println!("{}: {:?}", file.name, file.kind);
+}
+```
+
+To read one format without a board, see the modules `gerber`, `excellon`, `ipc356` and `job`.
+
+## Write files
+
+```rust
+use ecad_model::{Board, Layer};
+use gerber_tools::write::{Options, drill, drill_sets, layer};
+
+let board = Board::new(2);
+let options = Options {
+    generator: Some(["Example", "Board maker", "1.0"].map(String::from)),
+    ..Options::default()
+};
+let mut files = vec![("top.gbr".to_owned(), layer(&board, Layer::TOP_COPPER, &options)?)];
+for (k, set) in drill_sets(&board).into_iter().enumerate() {
+    files.push((format!("holes-{k}.drl"), drill(&board, set, &options)?));
+}
+for (name, file) in &files {
+    println!("{name}: {} objects, {} notes", file.objects, file.diagnostics.len());
+}
+# Ok::<(), gerber_tools::write::WriteError>(())
+```
+
+The caller chooses the unit, the digits, the date and the names of the files. [What is written](specs/WRITE.md).
 
 ## Documentation
 

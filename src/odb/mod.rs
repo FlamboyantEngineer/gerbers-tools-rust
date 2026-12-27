@@ -23,7 +23,8 @@
 //!
 //! Diagnostics use `odb.<area>.<name>` codes, one per kind with a count.
 //!
-//! Panels are not expanded: [`Options::step`] picks the step to read, and [`steps`] lists them.
+//! Panels are not expanded: [`Options::step`] picks the step to read. [`steps`], [`job_steps`] and
+//! [`archive_steps`] list them.
 //!
 //! ```
 //! use gerber_tools::odb::{self, OdbFile, Options};
@@ -35,8 +36,9 @@
 //!     OdbFile { path: "job/matrix/matrix", data: matrix },
 //!     OdbFile { path: "job/steps/pcb/layers/top/features", data: features },
 //! ];
-//! assert_eq!(odb::steps(&files)?, ["pcb"]);
-//! let design = odb::read_files("job", &files, &Options::default())?;
+//! let options = Options::default();
+//! assert_eq!(odb::steps(&files, &options)?[0].name, "pcb");
+//! let design = odb::read_files("job", &files, &options)?;
 //! assert_eq!(design.board.unwrap().tracks[0].width, 250_000);
 //! # Ok::<(), gerber_tools::Error>(())
 //! ```
@@ -49,7 +51,7 @@ pub(crate) mod symbols;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::rc::Rc;
 
@@ -58,8 +60,10 @@ use ecad_model::{Design, SourceFormat};
 
 use crate::Error;
 use crate::aperture::Budget;
-use crate::source::{Lent, with_file};
+use crate::source::with_file;
 use crate::warning::Warnings;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// One file of an unpacked ODB++ tree.
 #[derive(Debug, Clone, Copy)]
@@ -72,11 +76,70 @@ pub struct OdbFile<'a> {
 }
 
 /// Reading options.
+///
+/// ```
+/// let mut options = gerber_tools::odb::Options::default();
+/// options.step = Some("panel".to_owned());
+/// options.limits.unpacked = 100 << 20;
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
 pub struct Options {
-    /// The step to read (case-insensitive). `None` picks the board step: the one with EDA
-    /// data or components that is not a panel, else the first.
+    /// The step to read (case-insensitive), a [`Step::name`]. `None` picks the
+    /// [preferred](Step::preferred) one.
     pub step: Option<String>,
+    /// The folder of the job to read (case-insensitive), a [`JobFiles::root`], for files with more
+    /// than one job. `None` picks the one with the shortest path, the first of several, with a
+    /// diagnostic that names the others.
+    pub root: Option<String>,
+    /// What reading may cost.
+    pub limits: Limits,
+}
+
+/// What reading one job may cost. A program that takes files from others can lower the values to
+/// what its memory allows, and one with large jobs can raise them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct Limits {
+    /// Bytes that the archive may unpack to, and as much again for the compressed files inside
+    /// the job. An archive past it is refused; the compressed files past it read as missing.
+    pub unpacked: usize,
+    /// Files of the archive. One with more is refused.
+    pub entries: usize,
+    /// Records of the text files, together: lines, attributes of features and layer names of
+    /// `eda/data`; what takes more memory counts more. The rest is not read, with a diagnostic.
+    /// A record takes up to some 400 bytes.
+    pub records: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            unpacked: archive::MAX_UNPACKED,
+            entries: archive::MAX_ENTRIES,
+            records: MAX_RECORDS,
+        }
+    }
+}
+
+/// A step of a job: a board, or a panel of others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct Step {
+    /// Its name, for [`Options::step`].
+    pub name: String,
+    /// It repeats other steps.
+    pub panel: bool,
+    /// It has EDA data or components.
+    pub parts: bool,
+    /// It is the one read without [`Options::step`]: the first with parts that is no panel, else
+    /// the first with parts, else the first that is no panel, else the first.
+    pub preferred: bool,
 }
 
 const MATRIX: &str = "matrix/matrix";
@@ -111,6 +174,7 @@ const JOB_FOLDERS: [&str; 5] = ["matrix", "misc", "steps", "symbols", "fonts"];
 /// The files of one unpacked ODB++ job. [`find_jobs`] makes them; give one to
 /// [`open_job`], or load [`JobFiles::files`] and give them to [`read_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct JobFiles {
     /// The folder of the job, empty when the paths start in it.
     pub root: String,
@@ -196,7 +260,7 @@ pub fn is_archive_name(name: &str) -> bool {
 /// Whether an archive holds an ODB++ job, from the names of its files
 /// ([`archive::entry_names`]). False for a damaged archive and for what is no archive.
 pub fn is_job_archive(name: &str, bytes: &[u8]) -> bool {
-    archive::entry_names(name, bytes)
+    archive::entry_names(name, bytes, &Limits::default())
         .is_ok_and(|names| is_odb_tree(names.iter().map(String::as_str)))
 }
 
@@ -221,16 +285,13 @@ pub fn is_job_archive_in(reader: impl Read + Seek) -> std::io::Result<bool> {
     entries::holds(reader, is_matrix)
 }
 
-/// What reading one job may cost.
+/// What reading one job may cost, with the budgets that no caller sets.
 #[derive(Debug, Clone, Copy)]
-struct Limits {
-    /// Bytes its compressed files may unpack to, together.
-    unpacked: usize,
+struct Costs {
+    limits: Limits,
     /// Work of combining the positive and negative features of user symbols, and as much
     /// again for cutting pads.
     exposure_vertices: usize,
-    /// See [`MAX_RECORDS`].
-    records: usize,
     /// See [`MAX_WORK`].
     work: usize,
 }
@@ -253,12 +314,11 @@ const TEXT_PER_RECORD: usize = 200;
 /// put everything in one place come near this.
 const MAX_WORK: usize = 500_000_000;
 
-impl Default for Limits {
-    fn default() -> Self {
+impl From<Limits> for Costs {
+    fn from(limits: Limits) -> Self {
         Self {
-            unpacked: archive::MAX_UNPACKED,
+            limits,
             exposure_vertices: Budget::MAX_VERTICES,
-            records: MAX_RECORDS,
             work: MAX_WORK,
         }
     }
@@ -348,13 +408,26 @@ impl Default for Quota {
 enum Contents<'a> {
     /// In memory.
     Held(&'a [u8]),
+    /// In a zip in memory. It is inflated when it is needed.
+    Zipped(archive::Zipped<'a>),
     /// In the source of the job, at this path.
     At(&'a str),
 }
 
+impl Contents<'_> {
+    /// Bytes of an archive that the file takes once unpacked.
+    fn size(&self) -> usize {
+        match self {
+            Self::Held(data) => data.len(),
+            Self::Zipped(file) => file.size,
+            Self::At(_) => 0,
+        }
+    }
+}
+
 /// The files of one job, keyed by their path under the job root.
 pub(crate) struct Job<'a> {
-    limits: Limits,
+    costs: Costs,
     /// Sorted, so that the files of a folder are found without a search. The flag tells one
     /// named as compressed.
     files: BTreeMap<String, (Contents<'a>, bool)>,
@@ -368,41 +441,96 @@ pub(crate) struct Job<'a> {
     shared: RefCell<HashMap<String, Option<Rc<str>>>>,
     /// Files that could not be read or unpacked.
     warnings: RefCell<Warnings>,
+    /// Why the archive cannot give a file that the board needs.
+    damage: RefCell<Option<Error>>,
+}
+
+/// The folder that the job with this matrix is in, normalized and as written: empty or ending
+/// with `/`.
+fn root_of(path: &str) -> Option<(String, String)> {
+    let (normalized, _) = normalize(path);
+    let root = normalized
+        .strip_suffix(MATRIX)
+        .filter(|r| r.is_empty() || r.ends_with('/'))?;
+    let mut written = path.replace('\\', "/");
+    while let Some(rest) = written.strip_prefix("./") {
+        written = rest.to_owned();
+    }
+    written.truncate(root.len());
+    Some((root.to_owned(), written))
+}
+
+/// A folder as [`root_of`] gives it, for a message.
+fn folder(root: &str) -> &str {
+    match root.trim_end_matches('/') {
+        "" => "the top folder",
+        name => name,
+    }
+}
+
+/// Whether the job in the folder `root` keeps the folder `other` in one of its own, such as an
+/// older job in `user`.
+fn keeps(root: &str, other: &str) -> bool {
+    let folder = other.strip_prefix(root).and_then(|p| p.split_once('/'));
+    folder.is_some_and(|(dir, _)| JOB_FOLDERS.contains(&dir) || matches!(dir, "user" | "input"))
 }
 
 impl<'a> Job<'a> {
-    fn new(files: &[OdbFile<'a>], limits: Limits) -> Result<Self, Error> {
+    /// The job in the folder `root`, or else the one that [`Options::root`] says.
+    fn new(files: &[OdbFile<'a>], root: Option<&str>, costs: Costs) -> Result<Self, Error> {
         let files = files.iter().map(|f| (f.path, Contents::Held(f.data)));
-        Self::of(files, None, limits)
+        Self::of(files, None, root, costs)
     }
 
     fn of(
-        files: impl Iterator<Item = (&'a str, Contents<'a>)>,
+        files: impl Iterator<Item = (&'a str, Contents<'a>)> + Clone,
         source: Option<&'a mut dyn SourceFiles>,
-        limits: Limits,
+        root: Option<&str>,
+        costs: Costs,
     ) -> Result<Self, Error> {
-        let normalized: Vec<(String, bool, Contents<'a>)> = files
-            .map(|(path, contents)| {
-                let (p, packed) = normalize(path);
-                (p, packed, contents)
-            })
+        let mut seen = HashSet::new();
+        let roots: Vec<(String, String)> = files
+            .clone()
+            .filter_map(|(path, _)| root_of(path))
+            .filter(|(root, _)| seen.insert(root.clone()))
             .collect();
-        let root = normalized
-            .iter()
-            .filter_map(|(p, _, _)| {
-                if p == MATRIX {
-                    Some(String::new())
-                } else {
-                    p.strip_suffix(MATRIX)
-                        .filter(|r| r.ends_with('/'))
-                        .map(str::to_owned)
+        let mut warnings = Warnings::default();
+        let root = if let Some(wanted) = root {
+            let wanted = wanted.replace('\\', "/").to_ascii_lowercase();
+            let wanted = wanted.trim_start_matches("./").trim_end_matches('/');
+            roots
+                .into_iter()
+                .map(|(root, _)| root)
+                .find(|root| root.trim_end_matches('/') == wanted)
+        } else {
+            let first = roots.iter().min_by_key(|(root, _)| root.len()).cloned();
+            first.map(|(root, written)| {
+                let others: Vec<&str> = roots
+                    .iter()
+                    .filter(|(other, _)| *other != root && !keeps(&root, other))
+                    .map(|(_, written)| folder(written))
+                    .collect();
+                if !others.is_empty() {
+                    let note = warnings.warning(
+                        "odb.job.several",
+                        format!(
+                            "there is more than one job; read the one in {}, not {}",
+                            folder(&written),
+                            build::name_list(&others)
+                        ),
+                    );
+                    for other in others {
+                        note.about(other);
+                    }
                 }
+                root
             })
-            .min_by_key(String::len)
-            .ok_or(Error::NotAJob)?;
+        }
+        .ok_or(Error::NotAJob)?;
         let mut map: BTreeMap<String, (Contents<'a>, bool)> = BTreeMap::new();
-        for (p, packed, contents) in normalized {
-            let Some(rel) = p.strip_prefix(&root) else {
+        for (path, contents) in files {
+            let (p, packed) = normalize(path);
+            let Some(rel) = p.strip_prefix(&root).filter(|rel| is_job_file("", rel)) else {
                 continue;
             };
             // A plain file wins over a compressed one of the same name.
@@ -413,15 +541,28 @@ impl<'a> Job<'a> {
                 }
             }
         }
+        let sizes = map.values().map(|(contents, _)| match contents {
+            Contents::Zipped(file) => file.size,
+            Contents::Held(_) | Contents::At(_) => 0,
+        });
+        if sizes.fold(0, usize::saturating_add) > costs.limits.unpacked {
+            return Err(entries::too_many_bytes(&costs.limits));
+        }
         Ok(Self {
-            limits,
+            costs,
             files: map,
             source: source.map(RefCell::new),
-            quota: Quota::new(limits.records, limits.work),
-            unpack_left: Cell::new(limits.unpacked),
+            quota: Quota::new(costs.limits.records, costs.work),
+            unpack_left: Cell::new(costs.limits.unpacked),
             shared: RefCell::default(),
-            warnings: RefCell::default(),
+            warnings: RefCell::new(warnings),
+            damage: RefCell::default(),
         })
+    }
+
+    /// `result`, or the damage of the archive that was met on the way to it.
+    fn intact<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        self.damage.take().map_or(result, Err)
     }
 
     /// The bytes of a file whose contents are `data`, unpacked when compressed. One that cannot
@@ -448,16 +589,19 @@ impl<'a> Job<'a> {
                     format!(
                         "the compressed files of the job unpack to more than {} bytes; the rest \
                          read as missing",
-                        self.limits.unpacked
+                        self.costs.limits.unpacked
                     ),
                 );
                 None
             }
             Err(archive::Fault::Damaged(why)) => {
-                self.warnings.borrow_mut().warn(
-                    "odb.job.damaged-file",
-                    format!("{rel} cannot be unpacked and reads as missing ({why})"),
-                );
+                self.warnings
+                    .borrow_mut()
+                    .warning(
+                        "odb.job.damaged-file",
+                        format!("{rel} cannot be unpacked and reads as missing ({why})"),
+                    )
+                    .about(rel);
                 None
             }
         }
@@ -484,11 +628,18 @@ impl<'a> Job<'a> {
         };
         match (self.files.get(rel)?.0, &self.source) {
             (Contents::Held(data), _) => decoded(data),
+            (Contents::Zipped(file), _) => match file.inflated(rel) {
+                Ok(data) => decoded(&data),
+                Err(error) => {
+                    self.damage.borrow_mut().get_or_insert(error);
+                    None
+                }
+            },
             (Contents::At(path), Some(source)) => {
                 with_file(&mut **source.borrow_mut(), path, decoded).unwrap_or_else(|why| {
                     self.warnings
                         .borrow_mut()
-                        .error("odb.job.unreadable-file", why);
+                        .error("odb.job.unreadable-file", why.to_string());
                     None
                 })
             }
@@ -511,40 +662,66 @@ impl<'a> Job<'a> {
     }
 }
 
-/// The steps of a job, in matrix order.
+/// The steps of a job, in matrix order. [`Options::step`] is not used.
 ///
 /// # Errors
 ///
-/// When the files hold no ODB++ job.
-pub fn steps(files: &[OdbFile<'_>]) -> Result<Vec<String>, Error> {
-    let job = Job::new(files, Limits::default())?;
-    let matrix = job.text(MATRIX).unwrap_or_default();
-    Ok(build::matrix_steps(&matrix, &job.quota))
+/// When the files hold no ODB++ job, or its matrix cannot be read.
+pub fn steps(files: &[OdbFile<'_>], options: &Options) -> Result<Vec<Step>, Error> {
+    build::steps(&Job::new(
+        files,
+        options.root.as_deref(),
+        options.limits.into(),
+    )?)
+}
+
+/// [`steps`] of an unpacked job in a source of files. Only the matrix and the headers of the steps
+/// are read.
+///
+/// # Errors
+///
+/// As [`steps`], and when the matrix is missing.
+pub fn job_steps(
+    job: &JobFiles,
+    source: &mut dyn SourceFiles,
+    options: &Options,
+) -> Result<Vec<Step>, Error> {
+    in_source(job, source, options, build::steps)
+}
+
+/// [`steps`] of an archive in memory. `name` is that of the archive.
+///
+/// # Errors
+///
+/// As [`steps`], and for an archive that is damaged or too large.
+pub fn archive_steps(name: &str, bytes: &[u8], options: &Options) -> Result<Vec<Step>, Error> {
+    in_archive(name, bytes, options, build::steps)
 }
 
 /// Reads an unpacked ODB++ tree. `name` is the name the design gets.
 ///
 /// # Errors
 ///
-/// When the files hold no ODB++ job (no `matrix/matrix`), or the step asked for is missing.
+/// When the files hold no ODB++ job (no `matrix/matrix`), or the job or step asked for is missing.
 pub fn read_files(name: &str, files: &[OdbFile<'_>], options: &Options) -> Result<Design, Error> {
-    read_limited(name, files, options, Limits::default())
+    read_within(name, files, options, options.limits.into())
 }
 
-fn read_limited(
+fn read_within(
     name: &str,
     files: &[OdbFile<'_>],
     options: &Options,
-    limits: Limits,
+    costs: Costs,
 ) -> Result<Design, Error> {
-    read_job(name, &Job::new(files, limits)?, options)
+    let job = Job::new(files, options.root.as_deref(), costs)?;
+    read_job(name, &job, options)
 }
 
 fn read_job(name: &str, job: &Job<'_>, options: &Options) -> Result<Design, Error> {
     let mut design = Design::new(SourceFormat::OdbPlusPlus, name);
-    build::read(job, options, &mut design)?;
+    job.intact(build::read(job, options, &mut design))?;
     let mut warnings = job.warnings.take();
-    job.quota.report(&job.limits, &mut warnings);
+    job.quota.report(&job.costs.limits, &mut warnings);
     crate::report(&mut design, "job", &warnings.into_vec());
     Ok(design)
 }
@@ -563,14 +740,40 @@ fn read_job(name: &str, job: &Job<'_>, options: &Options) -> Result<Design, Erro
 ///
 /// # Errors
 ///
-/// A damaged archive, one that holds no ODB++ job, or a missing step.
+/// A damaged archive, one past [`Options::limits`], one that holds no ODB++ job, or a missing step.
+/// Damage inside a file of a zip counts when the board needs the file.
 pub fn read_archive(name: &str, bytes: &[u8], options: &Options) -> Result<Design, Error> {
-    let entries = archive::unpack(name, bytes)?;
-    let files: Vec<OdbFile<'_>> = entries
+    in_archive(name, bytes, options, |job| read_job(name, job, options))
+}
+
+/// Gives `take` the job of an archive, whose files are not copied.
+fn in_archive<T>(
+    name: &str,
+    bytes: &[u8],
+    options: &Options,
+    take: impl FnOnce(&Job<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let (name, archive) = archive::opened(name, bytes, &options.limits)?;
+    let files = archive::files(name, &archive, &options.limits)?;
+    let files = files
         .iter()
-        .map(|(p, d)| OdbFile { path: p, data: d })
-        .collect();
-    read_files(name, &files, options)
+        .map(|(path, contents)| (path.as_str(), *contents));
+    let root = options.root.as_deref();
+    take(&Job::of(files, None, root, options.limits.into())?)
+}
+
+/// Gives `take` a job whose files are read from `source` when it needs them.
+fn in_source<T>(
+    job: &JobFiles,
+    source: &mut dyn SourceFiles,
+    options: &Options,
+    take: impl FnOnce(&Job<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    // Without its matrix there is no job: the caller learns why it cannot be read.
+    with_file(source, &job.matrix, |_| ())?;
+    let files = job.files.iter().map(|p| (p.as_str(), Contents::At(p)));
+    let root = Some(job.root.as_str());
+    take(&Job::of(files, Some(source), root, options.limits.into())?)
 }
 
 /// Reads an unpacked job, found with [`find_jobs`], from a source of files. `name` is the name
@@ -578,6 +781,7 @@ pub fn read_archive(name: &str, bytes: &[u8], options: &Options) -> Result<Desig
 /// is kept.
 ///
 /// A file that is missing or cannot be read is left out with an error diagnostic.
+/// [`Options::root`] is not used: `job` says which one.
 ///
 /// ```
 /// use std::collections::BTreeMap;
@@ -603,14 +807,10 @@ pub fn open_job(
     source: &mut dyn SourceFiles,
     options: &Options,
 ) -> Result<Loaded, Error> {
-    let mut source = Tracked::new(Lent(source));
-    // Without its matrix there is no job: the caller learns why it cannot be read.
-    with_file(&mut source, &job.matrix, |_| ()).map_err(Error::Unreadable)?;
-    let files = job.files.iter().map(|p| (p.as_str(), Contents::At(p)));
-    let design = {
-        let job = Job::of(files, Some(&mut source), Limits::default())?;
-        read_job(name, &job, options)?
-    };
+    let mut source = Tracked::new(source);
+    let design = in_source(job, &mut source, options, |job| {
+        read_job(name, job, options)
+    })?;
     Ok(source.loaded(design))
 }
 
@@ -624,12 +824,11 @@ pub fn open_archive(
     source: &mut dyn SourceFiles,
     options: &Options,
 ) -> Result<Loaded, Error> {
-    let mut source = Tracked::new(Lent(source));
+    let mut source = Tracked::new(source);
     let name = path.rsplit('/').next().unwrap_or(path);
     let design = with_file(&mut source, path, |bytes| {
         read_archive(name, bytes, options)
-    })
-    .map_err(Error::Unreadable)??;
+    })??;
     Ok(source.loaded(design))
 }
 
@@ -642,7 +841,7 @@ mod tests {
 
     /// A job of one step with one copper layer, `top`, that holds `features`, and `more`
     /// files.
-    fn read_job(features: &[u8], more: &[(&str, &[u8])], limits: Limits) -> Design {
+    fn read_job(features: &[u8], more: &[(&str, &[u8])], costs: Costs) -> Design {
         let matrix = b"STEP {\nCOL=1\nNAME=PCB\n}\nLAYER {\nROW=1\nCONTEXT=BOARD\nTYPE=SIGNAL\n\
             NAME=TOP\nPOLARITY=POSITIVE\n}\n";
         let mut files = vec![
@@ -656,7 +855,7 @@ mod tests {
             },
         ];
         files.extend(more.iter().map(|&(path, data)| OdbFile { path, data }));
-        read_limited("job", &files, &Options::default(), limits).unwrap()
+        read_within("job", &files, &Options::default(), costs).unwrap()
     }
 
     fn count(d: &Design, code: &str) -> usize {
@@ -675,14 +874,14 @@ mod tests {
         let d = read_job(
             top,
             &symbols,
-            Limits {
+            Costs {
                 exposure_vertices: 50_000,
-                ..Limits::default()
+                ..Limits::default().into()
             },
         );
         assert_eq!(count(&d, "odb.symbols.too-large"), 1, "{:?}", d.diagnostics);
         assert_eq!(d.board.unwrap().graphics.len(), 1);
-        let d = read_job(top, &symbols, Limits::default());
+        let d = read_job(top, &symbols, Limits::default().into());
         assert_eq!(count(&d, "odb.symbols.too-large"), 0, "{:?}", d.diagnostics);
         assert!(d.board.unwrap().graphics.len() > 1);
     }
@@ -699,7 +898,7 @@ mod tests {
                 unpacked,
                 ..Limits::default()
             };
-            read_job(&packed_top, &more, limits)
+            read_job(&packed_top, &more, limits.into())
         };
         let d = read(top.len() + hdr.len());
         assert_eq!(count(&d, "odb.job.too-large"), 0, "{:?}", d.diagnostics);
@@ -724,7 +923,7 @@ mod tests {
                 records,
                 ..Limits::default()
             };
-            read_job(top.as_bytes(), &more, limits)
+            read_job(top.as_bytes(), &more, limits.into())
         };
         // 1 of `misc/info`, 11 of the matrix, 2 000 of the layer.
         let d = read(2_012);
@@ -776,11 +975,12 @@ mod tests {
                 path,
                 data: text.as_bytes(),
             });
-            let limits = Limits {
+            let costs = Limits {
                 records: 100_000,
                 ..Limits::default()
-            };
-            read_limited("job", &files, &Options::default(), limits).unwrap()
+            }
+            .into();
+            read_within("job", &files, &Options::default(), costs).unwrap()
         };
         let d = read("SO8", 3, ".a");
         for code in ["odb.job.too-large", "odb.symbols.too-large"] {
@@ -830,11 +1030,11 @@ mod tests {
             data: data.as_bytes(),
         });
         for (work, limited) in [(10 * N * N, 0), (N * N, 1)] {
-            let limits = Limits {
+            let costs = Costs {
                 work,
-                ..Limits::default()
+                ..Limits::default().into()
             };
-            let d = read_limited("job", &files, &Options::default(), limits).unwrap();
+            let d = read_within("job", &files, &Options::default(), costs).unwrap();
             let n = count(&d, "odb.job.too-much-work");
             assert_eq!(n, limited, "{:?}", d.diagnostics);
             assert_eq!(d.board.unwrap().vias.len(), N);
@@ -843,7 +1043,7 @@ mod tests {
 
     #[test]
     fn a_damaged_compressed_file_is_named() {
-        let d = read_job(&[0x1F, 0x8B, 8, 0, 0], &[], Limits::default());
+        let d = read_job(&[0x1F, 0x8B, 8, 0, 0], &[], Limits::default().into());
         assert_eq!(count(&d, "odb.job.damaged-file"), 1, "{:?}", d.diagnostics);
         assert!(
             d.diagnostics

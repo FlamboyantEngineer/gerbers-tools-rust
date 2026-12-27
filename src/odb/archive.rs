@@ -8,15 +8,18 @@
 //! Paths come out as the archive has them. They may be absolute or hold `..`, so check them
 //! before writing files.
 
+use std::borrow::Cow;
+
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
-use super::entries;
+use super::entries::{self, ZipPacking};
+use super::{Contents, Limits};
 use crate::Error;
 
-/// Most bytes one job may unpack to, in total.
+/// Most bytes one job may unpack to, in total, unless [`Limits`] says otherwise.
 pub const MAX_UNPACKED: usize = 1 << 30;
-/// Most entries one archive may hold.
+/// Most entries one archive may hold, unless [`Limits`] says otherwise.
 pub const MAX_ENTRIES: usize = 500_000;
 
 /// What kind of container some bytes are.
@@ -59,7 +62,7 @@ pub fn decompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
 }
 
 fn damaged(why: impl Into<String>) -> Error {
-    Error::Archive(why.into())
+    Error::Damaged(why.into())
 }
 
 /// Why a compressed stream was not unpacked.
@@ -96,46 +99,89 @@ pub(super) fn expand(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Fault> {
 ///
 /// # Errors
 ///
-/// A damaged archive (also a checksum that does not match), or one that unpacks past
-/// [`MAX_UNPACKED`] bytes or [`MAX_ENTRIES`] entries.
-pub fn unpack(name: &str, bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
-    match sniff(bytes) {
-        Container::Gzip | Container::Compress => {
-            let inner = decompress(bytes, MAX_UNPACKED)?;
-            match sniff(&inner) {
-                Container::Tar | Container::Zip => unpack(name, &inner),
-                _ => Ok(vec![(strip_compressed_suffix(name).to_owned(), inner)]),
-            }
-        }
-        Container::Zip => unzip(bytes),
-        Container::Tar => untar(bytes),
-        Container::Plain => Ok(vec![(name.to_owned(), decompress(bytes, MAX_UNPACKED)?)]),
+/// A damaged archive (also a checksum that does not match), or one past [`Limits::unpacked`] or
+/// [`Limits::entries`].
+pub fn unpack(name: &str, bytes: &[u8], limits: &Limits) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    let (name, archive) = opened(name, bytes, limits)?;
+    let files = files(name, &archive, limits)?;
+    let sizes = files.iter().map(|(_, c)| c.size());
+    if sizes.fold(0, usize::saturating_add) > limits.unpacked {
+        return Err(entries::too_many_bytes(limits));
     }
+    files
+        .into_iter()
+        .map(|(name, contents)| {
+            let data = match contents {
+                Contents::Held(data) => data.to_vec(),
+                Contents::Zipped(file) => file.inflated(&name)?,
+                Contents::At(_) => Vec::new(),
+            };
+            Ok((name, data))
+        })
+        .collect()
+}
+
+/// The archive itself, as [`files`] takes it: what is inside one gzip or `compress` layer, or the
+/// bytes as they are, and the name for a single file.
+pub(super) fn opened<'a>(
+    name: &'a str,
+    bytes: &'a [u8],
+    limits: &Limits,
+) -> Result<(&'a str, Cow<'a, [u8]>), Error> {
+    Ok(match sniff(bytes) {
+        Container::Gzip | Container::Compress => {
+            let inner = decompress(bytes, limits.unpacked)?;
+            (strip_compressed_suffix(name), Cow::Owned(inner))
+        }
+        Container::Zip | Container::Tar | Container::Plain => (name, Cow::Borrowed(bytes)),
+    })
+}
+
+/// The files of an archive that is [`opened`], in archive order, without a copy of what they
+/// hold. Those of a zip are still packed. Bytes that are no archive are one file.
+pub(super) fn files<'a>(
+    name: &str,
+    bytes: &'a [u8],
+    limits: &Limits,
+) -> Result<Vec<(String, Contents<'a>)>, Error> {
+    if !matches!(sniff(bytes), Container::Zip | Container::Tar) {
+        return if bytes.len() > limits.unpacked {
+            Err(Error::TooLarge(Fault::TooLarge.text(limits.unpacked)))
+        } else {
+            Ok(vec![(name.to_owned(), Contents::Held(bytes))])
+        };
+    }
+    entries::list(bytes, limits)?
+        .into_iter()
+        .map(|e| {
+            let contents = if let Some(packing) = e.zip {
+                Contents::Zipped(Zipped {
+                    archive: bytes,
+                    at: e.at,
+                    size: e.size,
+                    packing,
+                })
+            } else {
+                let data = bytes.get(e.at..).and_then(|tail| tail.get(..e.size));
+                Contents::Held(data.ok_or_else(|| damaged("tar: archive is cut short"))?)
+            };
+            Ok((e.name, contents))
+        })
+        .collect()
 }
 
 /// The paths [`unpack`] would give, without unpacking the files: a zip is answered from its
 /// directory and a tar from its headers. Only a gzip or `compress` layer around the archive is
-/// undone, in memory.
+/// undone, in memory. Give them to [`find_jobs`](super::find_jobs) to list the jobs of an
+/// archive with several.
 ///
 /// # Errors
 ///
 /// As [`unpack`], except that damage inside a zip entry is not noticed.
-pub fn entry_names(name: &str, bytes: &[u8]) -> Result<Vec<String>, Error> {
-    let mut names = Vec::new();
-    match sniff(bytes) {
-        Container::Gzip | Container::Compress => {
-            let inner = decompress(bytes, MAX_UNPACKED)?;
-            match sniff(&inner) {
-                Container::Tar | Container::Zip => return entry_names(name, &inner),
-                _ => names.push(strip_compressed_suffix(name).to_owned()),
-            }
-        }
-        Container::Zip | Container::Tar => {
-            names.extend(entries::list(bytes)?.into_iter().map(|e| e.name));
-        }
-        Container::Plain => names.push(name.to_owned()),
-    }
-    Ok(names)
+pub fn entry_names(name: &str, bytes: &[u8], limits: &Limits) -> Result<Vec<String>, Error> {
+    let (name, archive) = opened(name, bytes, limits)?;
+    let files = files(name, &archive, limits)?;
+    Ok(files.into_iter().map(|(name, _)| name).collect())
 }
 
 fn strip_compressed_suffix(name: &str) -> &str {
@@ -145,20 +191,6 @@ fn strip_compressed_suffix(name: &str) -> &str {
         }
     }
     name
-}
-
-fn untar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
-    let entries = entries::list(bytes)?;
-    entries
-        .into_iter()
-        .map(|e| {
-            let data = bytes
-                .get(e.at..)
-                .and_then(|tail| tail.get(..e.size))
-                .ok_or_else(|| damaged("tar: archive is cut short"))?;
-            Ok((e.name, data.to_vec()))
-        })
-        .collect()
 }
 
 fn le16(b: &[u8], at: usize) -> Option<usize> {
@@ -171,54 +203,54 @@ fn le32(b: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?)).ok()
 }
 
-fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
-    let mut out = Vec::new();
-    let mut total = 0usize;
-    for (entry, packing) in entries::list(bytes)?
-        .into_iter()
-        .filter_map(|mut e| e.zip.take().map(|packing| (e, packing)))
-    {
-        let name = entry.name;
+/// A file of a zip as the archive has it.
+#[derive(Clone, Copy)]
+pub(super) struct Zipped<'a> {
+    archive: &'a [u8],
+    /// Where its local header is.
+    at: usize,
+    /// Its size once unpacked.
+    pub(super) size: usize,
+    packing: ZipPacking,
+}
+
+impl Zipped<'_> {
+    /// What the file holds, checked against its size and CRC-32. `name` is for messages.
+    pub(super) fn inflated(&self, name: &str) -> Result<Vec<u8>, Error> {
         let bad = || damaged(format!("zip: damaged entry {name}"));
-        if !bytes
-            .get(entry.at..)
-            .is_some_and(|b| b.starts_with(b"PK\x03\x04"))
-        {
+        let header = self.archive.get(self.at..).ok_or_else(bad)?;
+        if !header.starts_with(b"PK\x03\x04") {
             return Err(bad());
         }
-        let start = entry.at
-            + 30
-            + le16(bytes, entry.at + 26).ok_or_else(bad)?
-            + le16(bytes, entry.at + 28).ok_or_else(bad)?;
-        let raw = bytes
+        let start = 30 + le16(header, 26).ok_or_else(bad)? + le16(header, 28).ok_or_else(bad)?;
+        let raw = header
             .get(start..)
-            .and_then(|tail| tail.get(..packing.size))
+            .and_then(|tail| tail.get(..self.packing.size))
             .ok_or_else(bad)?;
-        total = total.saturating_add(entry.size);
-        if total > MAX_UNPACKED {
-            return Err(Error::TooLarge(format!(
-                "archive unpacks to more than {MAX_UNPACKED} bytes"
-            )));
+        if le16(header, 6).is_some_and(|flags| flags & 1 == 1) {
+            return Err(Error::Unsupported(format!("zip: {name} needs a password")));
         }
-        let data = match packing.method {
+        let data = match self.packing.method {
             0 => raw.to_vec(),
             8 => {
                 let mut out = Inflated::default();
-                out.member(raw, entry.size)
-                    .map_err(|f| damaged(format!("zip: {name}: {}", f.text(entry.size))))?;
+                out.member(raw, self.size)
+                    .map_err(|f| damaged(format!("zip: {name}: {}", f.text(self.size))))?;
                 out.finish()
             }
-            m => return Err(damaged(format!("zip: {name} uses compression method {m}"))),
+            m => {
+                let why = format!("zip: {name} uses compression method {m}");
+                return Err(Error::Unsupported(why));
+            }
         };
-        if data.len() != entry.size {
+        if data.len() != self.size {
             return Err(bad());
         }
-        if crc32(&data) as usize != packing.crc {
+        if crc32(&data) as usize != self.packing.crc {
             return Err(damaged(format!("zip: {name} does not match its checksum")));
         }
-        out.push((name, data));
+        Ok(data)
     }
-    Ok(out)
 }
 
 /// The output of one or more raw DEFLATE streams. `data[..len]` is inflated; the rest is room
@@ -456,21 +488,30 @@ pub(super) mod tests {
         let mut tar = tar_entry("job/matrix/matrix", b"STEP {\n}\n");
         tar.extend(tar_entry("job/misc/info", b"UNITS=MM\n"));
         tar.extend(vec![0u8; 1024]);
-        let files = unpack("job.tar", &tar).unwrap();
+        let files = unpack("job.tar", &tar, &Limits::default()).unwrap();
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].0, "job/matrix/matrix");
         assert_eq!(files[1].1, b"UNITS=MM\n");
-        let again = unpack("job.tgz", &gzip(&tar)).unwrap();
+        let again = unpack("job.tgz", &gzip(&tar), &Limits::default()).unwrap();
         assert_eq!(again, files);
         let names: Vec<String> = files.into_iter().map(|f| f.0).collect();
-        assert_eq!(entry_names("job.tar", &tar).unwrap(), names);
-        assert_eq!(entry_names("job.tgz", &gzip(&tar)).unwrap(), names);
-        assert!(entry_names("job.tar", &tar[..515]).is_err());
         assert_eq!(
-            entry_names("features.gz", &gzip(b"x")).unwrap(),
+            entry_names("job.tar", &tar, &Limits::default()).unwrap(),
+            names
+        );
+        assert_eq!(
+            entry_names("job.tgz", &gzip(&tar), &Limits::default()).unwrap(),
+            names
+        );
+        assert!(entry_names("job.tar", &tar[..515], &Limits::default()).is_err());
+        assert_eq!(
+            entry_names("features.gz", &gzip(b"x"), &Limits::default()).unwrap(),
             ["features"]
         );
-        assert_eq!(entry_names("notes", b"x").unwrap(), ["notes"]);
+        assert_eq!(
+            entry_names("notes", b"x", &Limits::default()).unwrap(),
+            ["notes"]
+        );
     }
 
     /// A gzip member of `data`: header, raw deflate, trailer.

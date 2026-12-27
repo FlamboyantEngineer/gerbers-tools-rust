@@ -15,7 +15,12 @@ categories = ["parser-implementations", "wasm"]
 ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0", default-features = false }
 i_overlay = { version = "9.3.0", default-features = false }
 miniz_oxide = "0.9"
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = "1"
+
+[features]
+# Stores options, reports and notes.
+serde = ["dep:serde", "ecad-model/serde"]
 
 [profile.dev]
 debug = 0

@@ -1,6 +1,6 @@
 //! Turns a parsed ODB++ step into an [`ecad_model`] board.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use ecad_model::board::{
@@ -17,7 +17,7 @@ use ecad_model::{Design, Diagnostic};
 
 use super::parse::{self, Block, Comp, Eda, Feature, Features, Kind, Orient, SubnetKind, Units};
 use super::symbols::Std;
-use super::{Job, Quota};
+use super::{Job, Quota, Step};
 use crate::Error;
 use crate::aperture::{Budget, Exposed, Piece, convex_hull, pieces_cost, stadium};
 use crate::protection::{self, Mark, Marks};
@@ -46,10 +46,27 @@ const MAX_WEIGHT_OZ: f64 = 10.0;
 /// Most layer names one message gives.
 const MAX_NAMES: usize = 10;
 
-/// The steps named in the matrix, in column order.
-pub(crate) fn matrix_steps(matrix: &str, quota: &Quota) -> Vec<String> {
-    let (_, blocks) = parse::structured(matrix, quota);
-    block_steps(&blocks)
+/// The steps of the job, in the column order of its matrix.
+pub(crate) fn steps(job: &Job<'_>) -> Result<Vec<Step>, Error> {
+    job.intact(matrix(job).map(|blocks| {
+        let names = block_steps(&blocks);
+        let preferred = preferred_step(job, &names);
+        let step = |(i, name): (usize, String)| Step {
+            panel: is_panel(job, &name),
+            parts: has_parts(job, &name),
+            preferred: preferred == Some(i),
+            name,
+        };
+        names.into_iter().enumerate().map(step).collect()
+    }))
+}
+
+/// The blocks of the matrix.
+fn matrix(job: &Job<'_>) -> Result<Vec<Block>, Error> {
+    let text = job
+        .text(super::MATRIX)
+        .ok_or(Error::Matrix("matrix/matrix cannot be read"))?;
+    Ok(parse::structured(&text, &job.quota).1)
 }
 
 fn block_steps(blocks: &[Block]) -> Vec<String> {
@@ -92,6 +109,8 @@ struct MLayer {
     start: Option<String>,
     end: Option<String>,
     add_type: String,
+    /// `TYPE`, with `ADD_TYPE` behind a comma, for a layer the model has no name for.
+    function: String,
     /// `DIELECTRIC_TYPE`.
     kind: Option<DielectricKind>,
     /// `DIELECTRIC_NAME`: the material.
@@ -127,6 +146,11 @@ fn matrix_layers(blocks: &[Block], board: &mut Board) -> Vec<MLayer> {
         .iter()
         .filter_map(|(_, b)| {
             let name = b.get("NAME")?.to_owned();
+            let kinds = ["TYPE", "ADD_TYPE"].into_iter().filter_map(|k| b.get(k));
+            let kinds: Vec<String> = kinds
+                .filter(|k| !k.is_empty())
+                .map(str::to_ascii_uppercase)
+                .collect();
             let nonempty = |k: &str| {
                 b.get(k)
                     .filter(|v| !v.is_empty())
@@ -144,6 +168,7 @@ fn matrix_layers(blocks: &[Block], board: &mut Board) -> Vec<MLayer> {
                     .is_some_and(|p| p.eq_ignore_ascii_case("NEGATIVE")),
                 start: nonempty("START_NAME"),
                 end: nonempty("END_NAME"),
+                function: kinds.join(","),
                 add_type: b.get("ADD_TYPE").unwrap_or("").to_ascii_uppercase(),
                 kind: match b.get("DIELECTRIC_TYPE").map(str::to_ascii_uppercase) {
                     Some(k) if k == "CORE" => Some(DielectricKind::Core),
@@ -209,9 +234,10 @@ fn matrix_layers(blocks: &[Block], board: &mut Board) -> Vec<MLayer> {
             && !board.layers.iter().any(|i| i.layer == layer)
         {
             board.layers.push(LayerInfo {
-                layer,
-                name: l.name.clone(),
-                color: None,
+                function: matches!(layer, Layer::User(_))
+                    .then(|| l.function.clone())
+                    .filter(|f| !f.is_empty()),
+                ..LayerInfo::new(layer, l.name.clone())
             });
         }
         if l.negative
@@ -242,25 +268,32 @@ fn choose_step(job: &Job<'_>, steps: &[String], options: &super::Options) -> Res
                 available: steps.to_vec(),
             });
     }
-    let with_data = |s: &String| {
-        let k = s.to_ascii_lowercase();
-        job.has(&format!("steps/{k}/eda/data"))
-            || job.has_dir(&format!("steps/{k}/layers/comp_+_top"))
-            || job.has_dir(&format!("steps/{k}/layers/comp_+_bot"))
-    };
-    let is_panel = |s: &String| {
-        let k = s.to_ascii_lowercase();
-        job.shared_text(&format!("steps/{k}/stephdr"))
-            .is_some_and(|t| t.contains("STEP-REPEAT"))
-    };
-    steps
-        .iter()
-        .find(|s| with_data(s) && !is_panel(s))
-        .or_else(|| steps.iter().find(|s| with_data(s)))
-        .or_else(|| steps.iter().find(|s| !is_panel(s)))
-        .or_else(|| steps.first())
-        .cloned()
+    preferred_step(job, steps)
+        .and_then(|i| steps.get(i).cloned())
         .ok_or(Error::Matrix("the matrix names no step"))
+}
+
+/// Whether a step has EDA data or components.
+fn has_parts(job: &Job<'_>, step: &str) -> bool {
+    let k = step.to_ascii_lowercase();
+    job.has(&format!("steps/{k}/eda/data"))
+        || job.has_dir(&format!("steps/{k}/layers/comp_+_top"))
+        || job.has_dir(&format!("steps/{k}/layers/comp_+_bot"))
+}
+
+/// Whether a step repeats others.
+fn is_panel(job: &Job<'_>, step: &str) -> bool {
+    job.shared_text(&format!("steps/{}/stephdr", step.to_ascii_lowercase()))
+        .is_some_and(|t| t.contains("STEP-REPEAT"))
+}
+
+/// The step that is read when the caller names none.
+fn preferred_step(job: &Job<'_>, steps: &[String]) -> Option<usize> {
+    let first = |wanted: &dyn Fn(&str) -> bool| steps.iter().position(|s| wanted(s));
+    first(&|s| has_parts(job, s) && !is_panel(job, s))
+        .or_else(|| first(&|s| has_parts(job, s)))
+        .or_else(|| first(&|s| !is_panel(job, s)))
+        .or_else(|| first(&|_| true))
 }
 
 /// Symbol geometry, cached by name.
@@ -323,10 +356,12 @@ impl Symbols<'_, '_> {
         let user = format!("symbols/{name}/features");
         let result: Option<Rc<[Exposed]>> = if self.job.has(&user) {
             if self.busy.len() >= MAX_SYMBOL_DEPTH || !self.busy.insert(name.to_owned()) {
-                self.warnings.warn(
-                    "odb.symbols.recursive",
-                    format!("symbol {name} contains itself or nests too deep"),
-                );
+                self.warnings
+                    .warning(
+                        "odb.symbols.recursive",
+                        format!("symbol {name} contains itself or nests too deep"),
+                    )
+                    .about(name);
                 None
             } else {
                 self.user.insert(name.to_owned());
@@ -346,24 +381,24 @@ impl Symbols<'_, '_> {
                 }
                 self.busy.remove(name);
                 if too_large {
-                    self.warnings.warn(
+                    self.warnings.warning(
                         "odb.symbols.too-large",
                         format!(
                             "symbol {name} expands to more than {MAX_SYMBOL_SEGMENTS} pieces and \
                              segments; it is not drawn"
                         ),
-                    );
+                    ).about(name);
                     None
                 } else {
                     let resolved = crate::aperture::resolve_exposure(out, &mut self.exposure_left);
                     if resolved.is_none() {
-                        self.warnings.warn(
+                        self.warnings.warning(
                             "odb.symbols.too-large",
                             format!(
                                 "the positive and negative features of the symbols take too much \
                                  work to combine; symbol {name} is not drawn"
                             ),
-                        );
+                        ).about(name);
                     }
                     resolved.map(Rc::from)
                 }
@@ -743,6 +778,8 @@ struct Land {
     shape: PadShape,
     size: Size,
     rotation: f64,
+    /// The `ID` of its feature.
+    id: Option<String>,
 }
 
 /// A drilled feature.
@@ -753,6 +790,8 @@ struct Drilled {
     diameter: Coord,
     plated: bool,
     span: Option<LayerSpan>,
+    /// The `ID` of its feature.
+    id: Option<String>,
 }
 
 impl Drilled {
@@ -766,6 +805,11 @@ impl Drilled {
 
 fn diag(design: &mut Design, code: &str, message: String) {
     design.diagnostics.push(Diagnostic::warning(code, message));
+}
+
+/// Adds the names of what a note is about.
+fn naming<'n>(note: Diagnostic, names: impl IntoIterator<Item = &'n str>) -> Diagnostic {
+    names.into_iter().fold(note, Diagnostic::about)
 }
 
 /// The copper layers a drill layer runs between; `None` for a through drill. An end that is no
@@ -792,23 +836,25 @@ fn span_of(
     };
     let Some(span) = ends() else {
         let name = |n: &Option<String>| n.clone().unwrap_or_default();
-        warnings.warn(
-            "odb.drill.span",
-            format!(
-                "drill layer {} runs from `{}` to `{}`, which names no copper; it is read as \
+        warnings
+            .warning(
+                "odb.drill.span",
+                format!(
+                    "drill layer {} runs from `{}` to `{}`, which names no copper; it is read as \
                  drilled through",
-                l.name,
-                name(&l.start),
-                name(&l.end)
-            ),
-        );
+                    l.name,
+                    name(&l.start),
+                    name(&l.end)
+                ),
+            )
+            .on_layer(&l.name);
         return None;
     };
     (span != LayerSpan::THROUGH).then_some(span)
 }
 
 /// Up to [`MAX_NAMES`] names, and how many more there are.
-fn name_list(names: &[&str]) -> String {
+pub(super) fn name_list(names: &[&str]) -> String {
     let more = names.len().saturating_sub(MAX_NAMES);
     let list = names[..names.len() - more].join(", ");
     if more > 0 {
@@ -831,24 +877,25 @@ fn report_missing_layers(job: &Job<'_>, sdir: &str, layers: &[MLayer], design: &
     };
     let copper = missing(true);
     if !copper.is_empty() {
-        diag(
-            design,
+        let note = Diagnostic::warning(
             "odb.layers.missing",
             format!(
                 "copper layers of the matrix have no features file and are empty: {}",
                 name_list(&copper)
             ),
         );
+        design.diagnostics.push(naming(note, copper));
     }
     let other = missing(false);
     if !other.is_empty() {
-        design.diagnostics.push(Diagnostic::info(
+        let note = Diagnostic::info(
             "odb.layers.missing",
             format!(
                 "mask and drill layers of the matrix have no features file and are empty: {}",
                 name_list(&other)
             ),
-        ));
+        );
+        design.diagnostics.push(naming(note, other));
     }
 }
 
@@ -945,22 +992,20 @@ pub(crate) fn read(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let matrix = job
-        .text(super::MATRIX)
-        .ok_or(Error::Matrix("matrix/matrix cannot be read"))?;
-    let (_, blocks) = parse::structured(&matrix, &job.quota);
+    let blocks = matrix(job)?;
     let steps = block_steps(&blocks);
     let step = choose_step(job, &steps, options)?;
     if steps.len() > 1 && options.step.is_none() {
-        design.diagnostics.push(Diagnostic::info(
+        let note = Diagnostic::info(
             "odb.job.step",
             format!("the job has steps {}; read `{step}`", steps.join(", ")),
-        ));
+        );
+        let others = steps.iter().map(|s| &**s).filter(|s| *s != step);
+        let names = std::iter::once(step.as_str()).chain(others);
+        design.diagnostics.push(naming(note, names));
     }
     let sdir = format!("steps/{}", step.to_ascii_lowercase());
-    if let Some(hdr) = job.shared_text(&format!("{sdir}/stephdr"))
-        && hdr.contains("STEP-REPEAT")
-    {
+    if is_panel(job, &step) {
         design.diagnostics.push(Diagnostic::info(
             "odb.job.panel",
             format!("step `{step}` repeats other steps (a panel); only its own features are read"),
@@ -980,8 +1025,8 @@ pub(crate) fn read(
         same: HashMap::new(),
         warnings: Warnings::default(),
         placed_left: MAX_PLACED_SEGMENTS,
-        exposure_left: Budget::new(job.limits.exposure_vertices),
-        cuts_left: Budget::new(job.limits.exposure_vertices),
+        exposure_left: Budget::new(job.costs.exposure_vertices),
+        cuts_left: Budget::new(job.costs.exposure_vertices),
         user: HashSet::new(),
     };
 
@@ -990,7 +1035,12 @@ pub(crate) fn read(
         let text = job.text(&format!("{sdir}/layers/{}/features", l.key))?;
         let mut w = Warnings::default();
         let f = parse::features(&text, job_units, &job.quota, &mut w);
-        crate::report(design, &l.name, &w.into_vec());
+        let warnings = w.into_vec();
+        let first = design.diagnostics.len();
+        crate::report(design, &l.name, &warnings);
+        for note in &mut design.diagnostics[first..] {
+            note.layer = Some(l.name.clone());
+        }
         Some(f)
     };
     // How many features each layer has, for the references of `eda/data`.
@@ -1001,13 +1051,14 @@ pub(crate) fn read(
         .map(|l| l.name.as_str())
         .collect();
     if !misc.is_empty() {
-        design.diagnostics.push(Diagnostic::info(
+        let note = Diagnostic::info(
             "odb.layers.misc",
             format!(
                 "documentation (misc) layers are not read: {}",
                 misc.join(", ")
             ),
-        ));
+        );
+        design.diagnostics.push(naming(note, misc));
     }
     report_missing_layers(job, &sdir, &mlayers, design);
 
@@ -1024,6 +1075,7 @@ pub(crate) fn read(
             "no eda/data in the step: copper has no nets and pins are not pads".to_owned(),
         );
     }
+    let has_eda = eda.is_some();
     let eda = eda.unwrap_or_default();
     let mut interner = NetInterner::new(&board);
     let net_ids: Vec<Option<NetId>> = eda
@@ -1059,23 +1111,27 @@ pub(crate) fn read(
         for (i, c) in comps.into_iter().enumerate() {
             if c.unreadable {
                 // It keeps its number, so later components keep theirs; its pins have no part.
-                warnings.warn(
-                    "odb.components.record",
-                    format!(
-                        "component record {i} on {} has no readable position and is left out",
-                        l.name
-                    ),
-                );
+                warnings
+                    .warning(
+                        "odb.components.record",
+                        format!(
+                            "component record {i} on {} has no readable position and is left out",
+                            l.name
+                        ),
+                    )
+                    .on_layer(&l.name);
                 comp_ids.insert((bottom, i), None);
                 continue;
             }
             let id = board.components.len();
             comp_ids.insert((bottom, i), Some(id));
             if c.mirror && !bottom {
-                warnings.warn(
-                    "odb.components.mirror",
-                    "mirrored component on the top component layer is placed unmirrored",
-                );
+                warnings
+                    .warning(
+                        "odb.components.mirror",
+                        "mirrored component on the top component layer is placed unmirrored",
+                    )
+                    .about(&c.name);
             }
             comp_pins.push(ComponentPins {
                 package: c.package,
@@ -1218,6 +1274,7 @@ pub(crate) fn read(
                         diameter: d,
                         plated,
                         span,
+                        id: feature_id(item, &job.quota),
                     }
                 }),
                 Kind::Line { start, end, symbol } => width(*symbol).map(|d| Drilled {
@@ -1226,6 +1283,7 @@ pub(crate) fn read(
                     diameter: d,
                     plated,
                     span,
+                    id: feature_id(item, &job.quota),
                 }),
                 _ => {
                     warnings.warn(
@@ -1278,7 +1336,7 @@ pub(crate) fn read(
     // Every drawing layer.
     let mut pin_lands: HashMap<(usize, usize), (Option<NetId>, Vec<Land>)> = HashMap::new();
     let mut via_lands: HashMap<usize, (Option<NetId>, Vec<Land>)> = HashMap::new();
-    let mut late_copper: Vec<String> = Vec::new();
+    let mut late_copper: Vec<(&str, usize)> = Vec::new();
     let mut uncut_lands = 0usize;
     let mut marks: Vec<(&str, Marks)> = Vec::new();
     for l in &mlayers {
@@ -1377,7 +1435,8 @@ pub(crate) fn read(
                             // Drawn in file order, where the negative features erase it.
                             Some(CutLand::Gone) | None => None,
                         };
-                        if let Some(land) = land {
+                        if let Some(mut land) = land {
+                            land.id = feature_id(item, &job.quota);
                             let e = pin_lands.entry((c, p)).or_insert((net, Vec::new()));
                             e.1.push(land);
                             continue;
@@ -1396,7 +1455,8 @@ pub(crate) fn read(
                             }
                             Some(CutLand::Gone) | None => None,
                         };
-                        if let Some(land) = land {
+                        if let Some(mut land) = land {
+                            land.id = feature_id(item, &job.quota);
                             via_lands
                                 .entry(v)
                                 .or_insert_with(|| (net, Vec::new()))
@@ -1417,6 +1477,7 @@ pub(crate) fn read(
                                 },
                                 net,
                                 component: pin_component(tag),
+                                id: feature_id(item, &job.quota),
                             });
                             continue;
                         }
@@ -1439,6 +1500,7 @@ pub(crate) fn read(
                                 shape: arc_shape(*start, *end, *center, *cw),
                                 net,
                                 component: pin_component(tag),
+                                id: feature_id(item, &job.quota),
                             });
                             continue;
                         }
@@ -1446,6 +1508,7 @@ pub(crate) fn read(
                     (_, Kind::Surface(polys)) if net.is_some() && !late => {
                         for p in polys {
                             board.zones.push(Zone {
+                                settings: None,
                                 layer,
                                 net,
                                 outline: p.outline.clone(),
@@ -1455,6 +1518,7 @@ pub(crate) fn read(
                                 keepout: None,
                                 component: None,
                                 name: None,
+                                id: feature_id(item, &job.quota),
                             });
                         }
                         continue;
@@ -1465,35 +1529,43 @@ pub(crate) fn read(
             emit(&mut board, &mut symbols, &mut warnings, f, item, layer, net);
         }
         if late_on_layer > 0 {
-            late_copper.push(format!("{} ({late_on_layer})", l.name));
+            late_copper.push((l.name.as_str(), late_on_layer));
         }
     }
     if !late_copper.is_empty() {
-        design.diagnostics.push(Diagnostic::info(
+        let list = |&(name, n): &(&str, usize)| format!("{name} ({n})");
+        let note = Diagnostic::info(
             "odb.layers.negative-order",
             format!(
                 "copper drawn after a negative feature stays in file order as graphics, not \
                  tracks or zones, so the clearance does not erase it: {}",
-                late_copper.join(", ")
+                late_copper.iter().map(list).collect::<Vec<_>>().join(", ")
             ),
-        ));
+        );
+        let names = late_copper.iter().map(|(name, _)| *name);
+        design.diagnostics.push(naming(note, names));
     }
 
     if uncut_lands > 0 {
-        diag(
-            design,
+        let note = Diagnostic::warning(
             "odb.layers.negative-land",
             format!(
                 "{uncut_lands} lands of vias or pins are cut by a later negative feature but \
                  are drawn whole"
             ),
         );
+        design
+            .diagnostics
+            .push(note.times(crate::counted(uncut_lands)));
     }
     if via_slots > 0 {
-        design.diagnostics.push(Diagnostic::info(
+        let note = Diagnostic::info(
             "odb.vias.slot",
             format!("{via_slots} slots belong to vias; they are read as slots without a net"),
-        ));
+        );
+        design
+            .diagnostics
+            .push(note.times(crate::counted(via_slots)));
     }
     for (layer, tagged) in &tags {
         if let Some(&n) = feature_counts.get(layer) {
@@ -1501,14 +1573,16 @@ pub(crate) fn read(
         }
     }
     if dangling > 0 {
-        diag(
-            design,
+        let note = Diagnostic::warning(
             "odb.eda.reference",
             format!(
                 "{dangling} references of eda/data name a component, layer or feature that does \
                  not exist, or a feature of another net"
             ),
         );
+        design
+            .diagnostics
+            .push(note.times(crate::counted(dangling)));
     }
 
     // Pins become pads.
@@ -1542,27 +1616,34 @@ pub(crate) fn read(
         }
     }
     if odd_vias > 0 {
-        diag(
-            design,
+        let note = Diagnostic::warning(
             "odb.vias.shape",
             format!("{odd_vias} via lands are not round; drawn as circles of their larger side"),
         );
+        design
+            .diagnostics
+            .push(note.times(crate::counted(odd_vias)));
     }
     for h in free_holes {
         board.holes.push(hole_of(&h));
     }
+    open_vias(&mut board, &job.quota);
     for (name, layer) in &marks {
         let missed = protection::apply(layer, &mut board);
         if missed > 0 {
-            diag(
-                design,
+            let note = Diagnostic::warning(
                 "odb.vias.no-hole-to-protect",
                 format!("layer {name}: {missed} mark(s) of protected vias are at no plated hole"),
             );
+            let note = note.on_layer(*name).times(crate::counted(missed));
+            design.diagnostics.push(note);
         }
     }
 
     read_profile(job, &sdir, job_units, &mut board, design);
+    if has_eda {
+        name_negative_planes(&mlayers, &tags, &mut board, design);
+    }
     let kicad = parse::get(&info_fields, "ODB_SOURCE") == Some("KiCad EDA");
     stackup(
         job,
@@ -1577,8 +1658,7 @@ pub(crate) fn read(
     if !symbols.unknown.is_empty() {
         let n: usize = symbols.unknown.values().sum();
         let names: Vec<&str> = symbols.unknown.keys().take(5).map(String::as_str).collect();
-        diag(
-            design,
+        let note = Diagnostic::warning(
             "odb.symbols.unknown",
             format!(
                 "{n} features use {} symbols that are neither standard nor in symbols/ ({}); \
@@ -1587,10 +1667,19 @@ pub(crate) fn read(
                 names.join(", ")
             ),
         );
+        let all = symbols.unknown.keys().map(String::as_str);
+        design
+            .diagnostics
+            .push(naming(note.times(crate::counted(n)), all));
     }
     crate::report(design, "symbols", &symbols.warnings.into_vec());
     crate::report(design, &step, &warnings.into_vec());
-    board.update_lengths();
+    // What names nothing is about the step.
+    for note in &mut design.diagnostics {
+        if note.layer.is_none() && note.items.is_empty() {
+            note.items.push(step.clone());
+        }
+    }
     design.board = Some(board);
     Ok(())
 }
@@ -1652,6 +1741,7 @@ fn land_of(
                     shape,
                     size,
                     rotation,
+                    id: None,
                 });
             }
             // Free-form: the pieces in the pad's own frame (mirror only; the rotation is the
@@ -1710,6 +1800,7 @@ fn custom_land(layer: Layer, at: Point, rotation: f64, polygons: Vec<Polygon>) -
         shape: PadShape::Custom { polygons },
         size: Size::new(b.width(), b.height()),
         rotation,
+        id: None,
     })
 }
 
@@ -1736,7 +1827,10 @@ fn land_graphic(board: &mut Board, land: &Land, net: Option<NetId>) {
             land.rotation,
             false,
         );
-        board.graphics.push(filled(land.layer, shape, net, false));
+        board.graphics.push(Graphic {
+            id: land.id.clone(),
+            ..filled(land.layer, shape, net, false)
+        });
     }
 }
 
@@ -1753,6 +1847,7 @@ fn filled(layer: Layer, shape: Shape, net: Option<NetId>, clear: bool) -> Graphi
         net,
         clear,
         keepout: None,
+        id: None,
     }
 }
 
@@ -1788,34 +1883,38 @@ fn emit(
     net: Option<NetId>,
 ) {
     let clear = item.negative;
+    let job = symbols.job;
+    let id = || feature_id(item, &job.quota);
     match &item.kind {
-        Kind::Line { start, end, symbol } => match Symbols::std(f, *symbol)
-            .and_then(Std::line_width)
-        {
-            Some((w, false)) => board.graphics.push(Graphic {
-                layer,
-                shape: Shape::Line {
-                    start: *start,
-                    end: *end,
-                },
-                stroke: Stroke {
-                    width: w,
-                    ..Stroke::default()
-                },
-                filled: false,
-                component: None,
-                net,
-                clear,
-                keepout: None,
-            }),
-            Some((w, true)) => {
-                let p = stroke_outline(*start, *end, w, true);
-                board
-                    .graphics
-                    .push(filled(layer, Shape::Polygon(piece_polygon(&p)), net, clear));
+        Kind::Line { start, end, symbol } => {
+            match Symbols::std(f, *symbol).and_then(Std::line_width) {
+                Some((w, false)) => board.graphics.push(Graphic {
+                    layer,
+                    shape: Shape::Line {
+                        start: *start,
+                        end: *end,
+                    },
+                    stroke: Stroke {
+                        width: w,
+                        ..Stroke::default()
+                    },
+                    filled: false,
+                    component: None,
+                    net,
+                    clear,
+                    keepout: None,
+                    id: id(),
+                }),
+                Some((w, true)) => {
+                    let p = stroke_outline(*start, *end, w, true);
+                    board.graphics.push(Graphic {
+                        id: id(),
+                        ..filled(layer, Shape::Polygon(piece_polygon(&p)), net, clear)
+                    });
+                }
+                None => warn_line_symbol(f, *symbol, warnings),
             }
-            None => warn_line_symbol(f, *symbol, warnings),
-        },
+        }
         Kind::Arc {
             start,
             end,
@@ -1839,6 +1938,7 @@ fn emit(
                 net,
                 clear,
                 keepout: None,
+                id: id(),
             });
         }
         Kind::Pad {
@@ -1863,21 +1963,27 @@ fn emit(
                     Piece::Circle { center, radius } => Shape::Circle { center, radius },
                     p @ Piece::Outline { .. } => Shape::Polygon(piece_polygon(&p)),
                 };
-                board.graphics.push(filled(layer, shape, net, clear));
+                board.graphics.push(Graphic {
+                    id: id(),
+                    ..filled(layer, shape, net, clear)
+                });
             }
         }
         Kind::Surface(polys) => {
             for p in polys {
-                board
-                    .graphics
-                    .push(filled(layer, Shape::Polygon(p.clone()), net, clear));
+                board.graphics.push(Graphic {
+                    id: id(),
+                    ..filled(layer, Shape::Polygon(p.clone()), net, clear)
+                });
             }
         }
         // The model can only draw such a text cut out of a filled box, which would add copper.
-        Kind::Text { .. } if clear => warnings.warn(
-            "odb.features.negative-text",
-            "negative text is not drawn: what it erases stays",
-        ),
+        Kind::Text { .. } if clear => {
+            warnings.warn(
+                "odb.features.negative-text",
+                "negative text is not drawn: what it erases stays",
+            );
+        }
         Kind::Text {
             at,
             orient,
@@ -1906,9 +2012,12 @@ fn emit(
                 component: None,
                 knockout: false,
                 frame: None,
+                id: id(),
             });
         }
-        Kind::Barcode => warnings.warn("odb.features.barcode", "barcodes are not drawn"),
+        Kind::Barcode => {
+            warnings.warn("odb.features.barcode", "barcodes are not drawn");
+        }
         Kind::Bad => {}
     }
 }
@@ -1942,11 +2051,13 @@ fn bottom_from_top_view(c: &Comp, eda: &Eda, warnings: &mut Warnings) -> bool {
         (true, true, false) => false,
         (true, false, true) => true,
         (true, false, false) => {
-            warnings.warn(
-                "odb.components.frame",
-                "bottom component whose pins fit its package neither as seen from below nor \
+            warnings
+                .warning(
+                    "odb.components.frame",
+                    "bottom component whose pins fit its package neither as seen from below nor \
                  from the top; placed by its mirror flag",
-            );
+                )
+                .about(&c.name);
             c.mirror
         }
         _ => c.mirror,
@@ -1980,7 +2091,12 @@ fn add_component(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("value"))
         .map_or_else(|| c.part.clone(), |(_, v)| v.clone());
-    let mut properties: BTreeMap<String, String> = c.properties.into_iter().collect();
+    // System attributes start with a dot; the others are the user's own.
+    let own = c.attributes.iter().filter(|(k, _)| !k.starts_with('.'));
+    let mut properties: BTreeMap<String, String> = own
+        .map(|(k, v)| (k.clone(), v.clone().unwrap_or_else(|| "true".to_owned())))
+        .chain(c.properties)
+        .collect();
     if !c.part.is_empty() {
         properties.insert("part_name".to_owned(), c.part.clone());
     }
@@ -1991,6 +2107,11 @@ fn add_component(
     {
         properties.entry("description".to_owned()).or_insert(d);
     }
+    // A Boolean attribute that is set has no value.
+    let do_not_populate = c
+        .attributes
+        .iter()
+        .any(|(k, v)| k == ".no_pop" && v.as_deref() != Some("0"));
     let height = c
         .attributes
         .iter()
@@ -2009,6 +2130,8 @@ fn add_component(
         side,
         properties,
         height,
+        do_not_populate,
+        id: c.id.clone(),
         uid: c.id,
         ..Component::default()
     };
@@ -2032,6 +2155,7 @@ fn add_component(
                 net: None,
                 clear: false,
                 keepout: None,
+                id: None,
             });
         }
         if !board
@@ -2039,14 +2163,12 @@ fn add_component(
             .iter()
             .any(|l| l.layer == Layer::Fabrication(side))
         {
-            board.layers.push(LayerInfo {
-                layer: Layer::Fabrication(side),
-                name: format!(
-                    "package outlines ({})",
-                    if bottom { "bottom" } else { "top" }
-                ),
-                color: None,
-            });
+            let name = format!(
+                "package outlines ({})",
+                if bottom { "bottom" } else { "top" }
+            );
+            let layer = Layer::Fabrication(side);
+            board.layers.push(LayerInfo::new(layer, name));
         }
     }
     board.components.push(component);
@@ -2251,6 +2373,12 @@ fn push_pad(
         }
     }
     board.pads.push(Pad {
+        id: match (group.first(), hole) {
+            (Some(land), _) => land.id.clone(),
+            (None, Some(hole)) => hole.id.clone(),
+            (None, None) => None,
+        },
+        function: None,
         component: Some(component),
         number: number.to_owned(),
         kind,
@@ -2292,13 +2420,19 @@ fn drill_of(h: &Drilled, position: Point, rotation: f64) -> Drill {
     }
 }
 
+/// A copy of the `ID` of a feature.
+fn feature_id(item: &Feature, quota: &Quota) -> Option<String> {
+    quota.copy(item.attrs.id.as_deref()?)
+}
+
 fn hole_of(h: &Drilled) -> Hole {
     let position = h.center();
     Hole {
         position,
         drill: drill_of(h, position, 0.0),
         span: h.span,
-        protection: ViaProtection::default(),
+        id: h.id.clone(),
+        ..Hole::default()
     }
 }
 
@@ -2347,6 +2481,8 @@ fn add_vias(
             mask: [ViaMask::Covered; 2],
             layer_diameters,
             protection: ViaProtection::default(),
+            component: None,
+            id: h.id.clone(),
         });
     }
     for (i, l) in lands.iter().enumerate() {
@@ -2355,6 +2491,76 @@ fn add_vias(
         }
     }
     odd
+}
+
+/// How far the centre of a mask opening may lie from that of its via: 3 um, as files round
+/// differently.
+const CENTRED: f64 = 3_000.0;
+
+/// Sets the mask over the vias from the openings that the mask layers draw, in their order.
+fn open_vias(board: &mut Board, quota: &Quota) {
+    let grid = Grid::new(board.vias.iter().map(|v| v.position));
+    for g in board.graphics.iter().filter(|g| g.filled) {
+        let Layer::SolderMask(side) = g.layer else {
+            continue;
+        };
+        let outer = match side {
+            Side::Top => Layer::TOP_COPPER,
+            Side::Bottom => Layer::BOTTOM_COPPER,
+        };
+        let b = g.shape.bbox();
+        let near = grid.near(b.center(), b.width().max(b.height()) / 2 + 1, quota);
+        let mut contours = Vec::new();
+        for i in near {
+            let via = &mut board.vias[i];
+            if !via.span.contains(outer) {
+                continue;
+            }
+            let land = via
+                .diameter_on(outer)
+                .filter(|&d| d > 0)
+                .unwrap_or(via.drill);
+            let diameter = if let Shape::Circle { center, radius } = &g.shape {
+                let distance = center.distance(via.position);
+                if distance > *radius as f64 {
+                    continue;
+                }
+                if distance <= CENTRED {
+                    radius.saturating_mul(2)
+                } else {
+                    land
+                }
+            } else {
+                let Shape::Polygon(p) = &g.shape else {
+                    continue;
+                };
+                if contours.is_empty() {
+                    contours.extend(
+                        std::iter::once(&p.outline)
+                            .chain(&p.holes)
+                            .map(|c| c.flatten(1_000.0)),
+                    );
+                }
+                if !quota.work(contours.iter().map(Vec::len).sum()) {
+                    return;
+                }
+                let inside =
+                    |c: &Vec<Point>| ecad_model::outline::point_in_polygon(via.position, c);
+                if !contours.first().is_some_and(inside) || contours[1..].iter().any(inside) {
+                    continue;
+                }
+                land
+            };
+            let mask = &mut via.mask[side as usize];
+            *mask = match *mask {
+                _ if g.clear => ViaMask::Covered,
+                ViaMask::Open { diameter: before } => ViaMask::Open {
+                    diameter: diameter.max(before),
+                },
+                ViaMask::Covered => ViaMask::Open { diameter },
+            };
+        }
+    }
 }
 
 /// The board outline from the step profile.
@@ -2395,15 +2601,72 @@ fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, desi
                 net: None,
                 clear: false,
                 keepout: None,
+                id: None,
             });
         }
         if !board.layers.iter().any(|l| l.layer == Layer::BoardOutline) {
-            board.layers.push(LayerInfo {
-                layer: Layer::BoardOutline,
-                name: "profile".to_owned(),
-                color: None,
+            board
+                .layers
+                .push(LayerInfo::new(Layer::BoardOutline, "profile"));
+        }
+    }
+}
+
+/// Gives each negative copper layer with one plane net a zone of that net over the board. Its
+/// features are the gaps of the plane, so there is no copper that could hold the net.
+fn name_negative_planes(
+    layers: &[MLayer],
+    tags: &HashMap<&str, HashMap<usize, Tag>>,
+    board: &mut Board,
+    design: &mut Design,
+) {
+    let mut unnamed = Vec::new();
+    for l in layers {
+        let Some(layer) = l
+            .layer
+            .filter(|_| l.negative && l.class == Class::Copper && l.board)
+        else {
+            continue;
+        };
+        let nets: BTreeSet<NetId> = tags
+            .get(l.key.as_str())
+            .into_iter()
+            .flat_map(HashMap::values)
+            .filter(|t| t.role == Role::Plane)
+            .filter_map(|t| t.net)
+            .collect();
+        let (Some(&net), 1) = (nets.first(), nets.len()) else {
+            unnamed.push((l.name.as_str(), nets.len()));
+            continue;
+        };
+        for outline in &board.outlines {
+            board.zones.push(Zone {
+                settings: None,
+                layer,
+                net: Some(net),
+                outline: outline.clone(),
+                holes: board.cutouts.clone(),
+                fill: Vec::new(),
+                priority: 0,
+                keepout: None,
+                component: None,
+                name: None,
+                id: None,
             });
         }
+    }
+    if !unnamed.is_empty() {
+        let list = |&(name, n): &(&str, usize)| format!("{name} ({n})");
+        let note = Diagnostic::info(
+            "odb.layers.negative-plane-net",
+            format!(
+                "negative planes get no net unless eda/data names exactly one; layers with the \
+                 number of nets named: {}",
+                unnamed.iter().map(list).collect::<Vec<_>>().join(", ")
+            ),
+        );
+        let names = unnamed.iter().map(|(name, _)| *name);
+        design.diagnostics.push(naming(note, names));
     }
 }
 
@@ -2412,14 +2675,14 @@ fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, desi
 fn copper_thickness(weight: f64, units: Units, layer: &str, warnings: &mut Warnings) -> Coord {
     let ounces = units == Units::Inch || weight < MIN_FOIL_UM;
     if units == Units::Mm && weight <= MAX_WEIGHT_OZ {
-        warnings.info(
+        warnings.note(
             "odb.stackup.copper-weight",
             format!(
                 "the metric copper weight {weight} of {layer} can be ounces or micrometres; read \
                  as {}",
                 if ounces { "ounces" } else { "micrometres" }
             ),
-        );
+        ).on_layer(layer);
     }
     crate::warning::to_coord(weight * if ounces { COPPER_OZ } else { 1_000.0 })
 }

@@ -1,23 +1,27 @@
 //! Group fabrication files by manifest and board name, without opening artwork.
 
 use crate::{
-    Error, SetBudget, SetReader, SourceBytes, SourceFile,
+    Error, InputFile, JobProblem, SetOptions, SetRead, SetReader, SourceBytes, counted,
+    job::{self, Job, JobFile},
     layers::{
-        NAME_SEPARATORS as SEP, altium_layer, from_words, is_board_image_extension,
-        is_drill_extension, is_gerber_extension, is_job_extension, is_netlist_extension,
+        NAME_SEPARATORS as SEP, altium_layer, is_board_image_extension, is_drill_extension,
+        is_gerber_extension, is_job_extension, is_netlist_extension, split_words,
     },
-    source::{Lent, with_file},
+    source::with_file,
 };
 use ecad_model::files::{Loaded, SourceFiles, Tracked};
-use ecad_model::{Design, Diagnostic, Layer};
-use serde_json::Value;
+use ecad_model::{Design, Diagnostic};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::io;
 
-/// One board's ordered fabrication sources, relative to the workspace root. [`group_files`]
-/// makes them; give one to [`open_group`], or load [`GerberGroup::documents`] in order and give
-/// them to [`read_group_bytes`].
+/// One board's ordered fabrication sources, with their paths as the caller spells them.
+/// [`group_files`] makes them; give one to [`open_group`], or load [`GerberGroup::documents`] in
+/// order and give them to [`read_group`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct GerberGroup {
     /// Manifest or first loose layer.
     pub path: String,
@@ -42,9 +46,14 @@ fn is_job(path: &str) -> bool {
 fn is_netlist(path: &str) -> bool {
     is_netlist_extension(ext(path))
 }
-fn valid_path(path: &str) -> bool {
-    !path.contains([':', '\\', '\0'])
-        && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+
+/// A path with `/` between its folders and without empty and `.` parts, so that every spelling of
+/// it is the same.
+fn plain(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let root = if path.starts_with('/') { "/" } else { "" };
+    let parts = path.split('/').filter(|p| !matches!(*p, "" | "."));
+    format!("{root}{}", parts.collect::<Vec<_>>().join("/"))
 }
 
 fn digits(s: &str) -> bool {
@@ -167,7 +176,7 @@ fn board_name(path: &str) -> &str {
 /// The board names of artwork (not drill files or maps) by folder, lowercase.
 fn artwork_names<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<(&'a str, String)> {
     paths
-        .filter(|p| valid_path(p) && is_gerber_extension(ext(p)) && !is_drill_like(p))
+        .filter(|p| is_gerber_extension(ext(p)) && !is_drill_like(p))
         .map(|p| (folder(p), board_name(p).to_lowercase()))
         .collect()
 }
@@ -203,8 +212,8 @@ fn board_name_of_layer(path: &str) -> &str {
         return board;
     }
     let is_layer = !is_job(path) && !is_netlist(path);
-    if is_layer && from_words(stem).is_some() {
-        return "";
+    if is_layer && let Some((board, _)) = split_words(stem) {
+        return board;
     }
     if is_layer && let Some(board) = strip_via_work(stem) {
         return board;
@@ -224,9 +233,6 @@ fn board_name_of_layer(path: &str) -> &str {
     let last = last.to_ascii_lowercase();
     if is_job(path) {
         return if last == "job" { head } else { stem };
-    }
-    if is_layer && let Some(board) = strip_side_and_kind(head, &last) {
-        return board;
     }
     if last == "drl" {
         // KiCad's Gerber drill files: `<board>-PTH-drl`, `<board>-NPTH-drl`, or a layer pair.
@@ -272,28 +278,6 @@ fn board_name_of_layer(path: &str) -> &str {
     }
 }
 
-/// The board in a name such as `amp_copper_top`, `amp_top_copper`, `amp_solder_mask_top` or
-/// `amp-TopSilk`, split at its last word: what is left of the longest generic layer name at its
-/// end. `None` when it ends in none.
-fn strip_side_and_kind<'a>(head: &'a str, last: &str) -> Option<&'a str> {
-    let mut tail = last.to_owned();
-    let mut rest = head;
-    // `board_outline` is not looked for: `my_board` may be the name before `outline`.
-    let names_side = |tail: &str| from_words(tail).is_some_and(|l| l != Layer::BoardOutline);
-    let mut found = names_side(&tail).then_some(rest);
-    for _ in 0..2 {
-        let Some((before, word)) = rest.rsplit_once(SEP).filter(|(s, _)| !s.is_empty()) else {
-            break;
-        };
-        tail.insert_str(0, word);
-        rest = before;
-        if names_side(&tail) {
-            found = Some(rest);
-        }
-    }
-    found
-}
-
 // Never open arbitrary manifest references. Resolve against supplied files,
 // accepting a case-insensitive match only when unambiguous.
 #[derive(Default)]
@@ -319,7 +303,7 @@ impl<'a> Sources<'a> {
                     .or_insert(Some(dir));
             }
         }
-        for path in paths.clone().filter(|p| valid_path(p)) {
+        for path in paths.clone() {
             let dir = folder(path);
             let sub = file_name(dir);
             let drill = sub.eq_ignore_ascii_case("NC Drill") && is_drill_extension(ext(path));
@@ -346,7 +330,7 @@ impl<'a> Sources<'a> {
                             .iter()
                             .any(|n| artwork.contains(&(folder(p), n.to_lowercase()))))
         };
-        for path in paths.filter(|p| valid_path(p) && !is_job(p)) {
+        for path in paths.filter(|p| !is_job(p)) {
             if sources.all.insert(path) {
                 sources
                     .folded
@@ -378,105 +362,98 @@ impl<'a> Sources<'a> {
             .copied()
             .unwrap_or_else(|| folder(path))
     }
-    /// The file a job names. One that is `described` (by a file function) may have any
-    /// extension; else it must be one of a fabrication file.
-    fn resolve(&self, job: &str, reference: &str, described: bool) -> Option<&'a str> {
-        if reference.starts_with(['/', '\\']) || reference.contains([':', '\0']) {
-            return None;
-        }
-        let mut parts = Vec::new();
-        for part in folder(job).split('/').chain(reference.split(['/', '\\'])) {
-            match part {
-                "" | "." => (),
-                ".." => {
-                    parts.pop()?;
-                }
-                _ => parts.push(part),
-            }
-        }
-        let path = parts.join("/");
+    /// The file at a path that a job names. One that is `described` (by a file function) may have
+    /// any extension; else it must be one of a fabrication file.
+    fn find(&self, path: &str, described: bool) -> Option<&'a str> {
         self.all
-            .get(path.as_str())
+            .get(path)
             .copied()
             .or_else(|| self.folded.get(&path.to_lowercase()).copied().flatten())
             .filter(|p| described || self.paths.contains(p))
     }
 }
 
-struct Manifest<'a> {
-    paths: Vec<&'a str>,
-    functions: BTreeMap<&'a str, crate::JobEntry>,
-    specs: crate::JobSpecs,
+/// The path that `reference` leads to from the folder of `job`; `None` when it is absolute or
+/// leaves the root.
+fn locate(job: &str, reference: &str) -> Option<String> {
+    if reference.starts_with(['/', '\\']) || reference.contains([':', '\0']) {
+        return None;
+    }
+    let root = if job.starts_with('/') { "/" } else { "" };
+    let mut parts: Vec<&str> = folder(job).split('/').filter(|p| !p.is_empty()).collect();
+    for part in reference.split(['/', '\\']) {
+        match part {
+            "" | "." => (),
+            ".." => {
+                // Neither a drive nor a folder above the root has one that is known.
+                parts.pop().filter(|p| *p != ".." && !p.ends_with(':'))?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(format!("{root}{}", parts.join("/")))
 }
 
-fn manifest<'a>(job: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manifest<'a>, Error> {
-    let value: Value = serde_json::from_str(&crate::warning::decode(bytes))
-        .map_err(|_| Error::Manifest(format!("{job} must contain valid JSON")))?;
-    let entries = value
-        .get("FilesAttributes")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            Error::Manifest(format!(
-                "{job} must list its fabrication layers in FilesAttributes"
-            ))
-        })?;
+/// A file that a job lists and that is not there.
+struct Missing {
+    /// Where it should be; `None` when the job may not name a file there.
+    path: Option<String>,
+    /// The path in the job file.
+    reference: String,
+    function: Option<String>,
+}
+
+struct Manifest<'a> {
+    paths: Vec<&'a str>,
+    entries: BTreeMap<&'a str, JobFile>,
+    missing: Vec<Missing>,
+    job: Job,
+}
+
+fn manifest<'a>(path: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manifest<'a>, Error> {
+    let problem = |problem| Error::Manifest {
+        path: path.to_owned(),
+        problem,
+    };
+    let mut job = job::read(bytes).map_err(problem)?;
     let mut paths = Vec::new();
-    let mut functions = BTreeMap::new();
-    for item in entries {
-        let described = item.get("FileFunction").is_some();
-        let Some(path) = item
-            .get("Path")
-            .and_then(Value::as_str)
-            .and_then(|p| sources.resolve(job, p, described))
-        else {
+    let mut entries = BTreeMap::new();
+    let mut missing = Vec::new();
+    let mut named = BTreeSet::new();
+    for entry in std::mem::take(&mut job.files) {
+        let described = entry.function.is_some();
+        let place = locate(path, &entry.path);
+        let found = place.as_ref().and_then(|p| sources.find(p, described));
+        if let Some(found) = found {
+            if entries.insert(found, entry).is_none() {
+                paths.push(found);
+            }
             continue;
-        };
-        let polarity = item
-            .get("FilePolarity")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let function = match item.get("FileFunction") {
-            Some(Value::String(v)) => Some(v.clone()),
-            Some(Value::Array(v)) => v
-                .iter()
-                .map(Value::as_str)
-                .collect::<Option<Vec<_>>>()
-                .map(|tokens| tokens.join(",")),
-            _ => None,
-        };
-        if functions
-            .insert(path, crate::JobEntry { function, polarity })
-            .is_none()
-        {
-            paths.push(path);
+        }
+        // Another document that the job lists, such as a readme, is not looked for.
+        let extension = ext(&entry.path);
+        let artwork = is_gerber_extension(extension)
+            || is_netlist(&entry.path)
+            || is_drill_extension(extension) && !extension.eq_ignore_ascii_case("txt");
+        if !is_job(&entry.path) && (described || artwork) {
+            let key = place.clone().unwrap_or_else(|| entry.path.clone());
+            if named.insert(key) {
+                missing.push(Missing {
+                    path: place,
+                    reference: entry.path,
+                    function: entry.function,
+                });
+            }
         }
     }
     if paths.is_empty() {
-        return Err(Error::Manifest(format!(
-            "{job} has no available fabrication layers"
-        )));
+        return Err(problem(JobProblem::NoFilesPresent));
     }
-    let general = value.get("GeneralSpecs");
-    let specs = crate::JobSpecs {
-        layer_count: general
-            .and_then(|g| g.get("LayerNumber"))
-            .and_then(Value::as_u64)
-            .and_then(|n| u8::try_from(n).ok()),
-        thickness: general
-            .and_then(|g| g.get("BoardThickness"))
-            .and_then(Value::as_f64)
-            .filter(|t| t.is_finite() && *t > 0.0 && *t < 1000.0)
-            .map(|t| (t * 1_000_000.0).round() as i64),
-        finish: general
-            .and_then(|g| g.get("Finish"))
-            .and_then(Value::as_str)
-            .filter(|f| !f.is_empty())
-            .map(str::to_owned),
-    };
     Ok(Manifest {
         paths,
-        functions,
-        specs,
+        entries,
+        missing,
+        job,
     })
 }
 
@@ -561,38 +538,39 @@ impl<'a> Companions<'a> {
     }
 }
 
-/// Discovers jobs and loose sets from workspace-relative, slash-separated paths.
-/// Only job manifests are fetched, with `read_job`. Broken jobs are kept individually, so
-/// [`read_group`] reports their errors when opened. Jobs can share artwork.
+/// Discovers jobs and loose sets among paths, which may be relative or absolute and have `/` or `\\`
+/// between folders. The groups give them back as they were spelled. Of the files, only job files
+/// are read, from `source`. Broken jobs are kept individually, so [`open_group`] reports their
+/// errors. Jobs can share artwork.
 ///
 /// ```
 /// use gerber_tools::group_files;
 ///
-/// let paths = ["out/amp-F_Cu.gbr", "out/amp-PTH.drl", "out/psu-F_Cu.gbr", "out/psu-B_Cu.gbr"]
-///     .map(String::from);
-/// let groups = group_files(&paths, |_job| None);
+/// let paths = ["out/amp-F_Cu.gbr", "out/amp-PTH.drl", "out/psu-F_Cu.gbr", "out/psu-B_Cu.gbr"];
+/// let groups = group_files(&paths, &mut |job: &str| std::fs::read(job).map(Some));
 /// assert_eq!(groups[0].name, "amp");
 /// assert_eq!(groups[0].documents, ["out/amp-F_Cu.gbr", "out/amp-PTH.drl"]);
 /// assert_eq!(groups[1].name, "psu");
 /// ```
-pub fn group_files(
-    paths: &[String],
-    mut read_job: impl FnMut(&str) -> Option<Arc<Vec<u8>>>,
-) -> Vec<GerberGroup> {
-    let sources = Sources::new(paths.iter().map(String::as_str));
+pub fn group_files<P: AsRef<str>>(paths: &[P], source: &mut dyn SourceFiles) -> Vec<GerberGroup> {
+    let mut spelled: BTreeMap<String, &str> = BTreeMap::new();
+    for path in paths {
+        let path = path.as_ref();
+        spelled.entry(plain(path)).or_insert(path);
+    }
+    let sources = Sources::new(spelled.keys().map(String::as_str));
     let mut groups = Vec::new();
     let mut claimed = BTreeSet::new();
     let mut jobs = Vec::new();
     let mut jobs_per_folder = BTreeMap::new();
-    for path in paths
-        .iter()
-        .map(String::as_str)
-        .filter(|p| valid_path(p) && is_job(p))
-    {
-        let layers = read_job(path)
-            .and_then(|b| manifest(path, &b, &sources).ok())
-            .map(|m| m.paths)
-            .unwrap_or_default();
+    for (path, original) in spelled.iter().filter(|(p, _)| is_job(p)) {
+        let path = path.as_str();
+        // Why a job cannot be read is told when it is opened.
+        let layers = with_file(source, original, |bytes| manifest(path, bytes, &sources))
+            .map_or_else(
+                |_| Vec::new(),
+                |m| m.map_or_else(|_| Vec::new(), |m| m.paths),
+            );
         claimed.extend(layers.iter().copied());
         *jobs_per_folder.entry(folder(path)).or_insert(0usize) += 1;
         jobs.push((path, layers));
@@ -696,11 +674,18 @@ pub fn group_files(
             });
         }
     }
+    for group in &mut groups {
+        for path in std::iter::once(&mut group.path).chain(&mut group.documents) {
+            if let Some(original) = spelled.get(path) {
+                (*original).clone_into(path);
+            }
+        }
+    }
     groups.sort_by(|a, b| a.path.cmp(&b.path));
     groups
 }
 
-/// Reads one [`GerberGroup`] from its ordered workspace-relative documents.
+/// Reads one [`GerberGroup`] whose documents are in memory, in their order.
 /// A job file must come first. X2 attributes take precedence over manifest file functions.
 ///
 /// ```
@@ -720,42 +705,35 @@ pub fn group_files(
 ///
 /// Returns an error for no files, a second job, malformed JSON, or a job none of whose layers
 /// is among the files.
-pub fn read_group(files: &[SourceFile<'_>]) -> Result<Design, Error> {
-    read_group_into(&stored(files), None)
+pub fn read_group<'a, F>(files: &[F]) -> Result<Design, Error>
+where
+    F: Copy + Into<SourceBytes<'a>>,
+{
+    let mut held = Held(files.iter().map(|&f| f.into()).collect());
+    let documents: Vec<String> = held.0.iter().map(|f| f.name.to_owned()).collect();
+    let group = GerberGroup {
+        path: String::new(),
+        name: String::new(),
+        documents,
+    };
+    open_group_with(&group, &mut held, &SetOptions::default()).map(|set| set.design)
 }
 
-/// [`read_group`] for files as they are stored, without a copy of them as text.
-///
-/// # Errors
-///
-/// As [`read_group`].
-pub fn read_group_bytes(files: &[SourceBytes<'_>]) -> Result<Design, Error> {
-    read_group_into(files, None)
-}
+/// Files in memory. Each is given once, so that two of one name are two files.
+struct Held<'a>(Vec<SourceBytes<'a>>);
 
-fn stored<'a>(files: &[SourceFile<'a>]) -> Vec<SourceBytes<'a>> {
-    files.iter().copied().map(SourceBytes::from).collect()
-}
-
-/// Reads a group and returns the IPC-D-356 test points used for this board.
-/// Point positions remain in the input coordinate system. Net names include
-/// both NNAME expansion and unambiguous KiCad X2 matches on the copper.
-///
-/// # Errors
-///
-/// Returns the same group and manifest errors as [`read_group`].
-pub fn read_group_with_test_points(
-    files: &[SourceFile<'_>],
-) -> Result<(Design, Vec<crate::ipc356::TestPoint>), Error> {
-    let mut points = Vec::new();
-    let design = read_group_into(&stored(files), Some(&mut points))?;
-    Ok((design, points))
+impl SourceFiles for Held<'_> {
+    fn read(&mut self, path: &str) -> io::Result<Option<Cow<'_, [u8]>>> {
+        let at = self.0.iter().position(|f| f.name == path);
+        Ok(at.map(|at| Cow::Borrowed(self.0.remove(at).data)))
+    }
 }
 
 /// Reads one [`GerberGroup`] from a source of files. Its documents are read one after another,
 /// and none is kept, so a large set takes no more memory than its largest file.
 ///
-/// A document that is missing or cannot be read is left out with an error diagnostic.
+/// A document that is missing or cannot be read is left out with an error diagnostic, and a file
+/// that only the job file names with a warning.
 ///
 /// ```
 /// use std::collections::BTreeMap;
@@ -766,7 +744,7 @@ pub fn read_group_with_test_points(
 ///     ("fab/amp.gbl".to_owned(), b"%FSLAX46Y46*%%MOMM*%M02*".to_vec()),
 /// ]);
 /// let paths: Vec<String> = files.keys().cloned().collect();
-/// let groups = group_files(&paths, |_| None);
+/// let groups = group_files(&paths, &mut files);
 /// let opened = open_group(&groups[0], &mut files)?;
 /// assert_eq!(opened.read, paths);
 /// assert_eq!(opened.design.board.unwrap().copper_layer_count, 2);
@@ -777,32 +755,91 @@ pub fn read_group_with_test_points(
 ///
 /// As [`read_group`], and when the job file or every document is missing or cannot be read.
 pub fn open_group(group: &GerberGroup, source: &mut dyn SourceFiles) -> Result<Loaded, Error> {
-    let mut source = Tracked::new(Lent(source));
-    let paths: Vec<&str> = group.documents.iter().map(String::as_str).collect();
-    let plan = match paths.first() {
-        Some(first) if is_job(first) => {
-            with_file(&mut source, first, |job| plan(&paths, job)).map_err(Error::Unreadable)?
-        }
+    open_group_with(group, source, &SetOptions::default()).map(Loaded::from)
+}
+
+/// [`open_group`] with what the caller knows about the files, by their paths in
+/// [`GerberGroup::documents`]. The result also tells what each file was read as, and has the
+/// records of the netlists.
+///
+/// # Errors
+///
+/// As [`open_group`].
+pub fn open_group_with(
+    group: &GerberGroup,
+    source: &mut dyn SourceFiles,
+    options: &SetOptions,
+) -> Result<SetRead, Error> {
+    let mut source = Tracked::new(source);
+    let documents = &group.documents;
+    let paths: Vec<String> = documents.iter().map(|p| plain(p)).collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let plan = match documents.first() {
+        Some(first) if is_job(first) => with_file(&mut source, first, |job| plan(&paths, job))?,
         _ => plan(&paths, &[]),
     }?;
-    let mut set = SetReader::new(plan.name, SetBudget::default());
+    let mut set = SetReader::new(plan.name, options);
     let mut failed = Vec::new();
     for file in &plan.files {
-        let read = with_file(&mut source, paths[file.at], |data| {
+        let path = documents[file.at].as_str();
+        let input = InputFile {
+            name: file.name,
+            path,
+            job: file.job.as_ref(),
+        };
+        let read = with_file(&mut source, path, |data| {
             set.budget.allow(data.len());
-            set.add(file.name, data, file.job.as_ref());
+            set.add(input, data);
         });
         failed.extend(read.err());
     }
     if failed.len() == plan.files.len() {
-        return Err(Error::Unreadable(failed.join("\n")));
+        return Err(Error::Unreadable(failed));
     }
-    let mut design = set.finish(&plan.specs, None);
-    let unreadable = |text| Diagnostic::error("gerber.layers.unreadable-file", text);
-    design
-        .diagnostics
-        .extend(failed.into_iter().map(unreadable));
-    Ok(source.loaded(design))
+    let mut set = set.finish(&plan.job);
+    let problems = &mut set.design.diagnostics;
+    report_missing(problems, plan.name, &plan.missing);
+    problems.extend(failed.into_iter().map(|fault| {
+        Diagnostic::error("gerber.layers.unreadable-file", fault.to_string()).in_file(fault.path)
+    }));
+    let Loaded {
+        design,
+        read,
+        mut missing,
+        ..
+    } = source.loaded(set.design);
+    missing.extend(plan.missing.into_iter().filter_map(|m| m.path));
+    missing.sort();
+    missing.dedup();
+    Ok(SetRead {
+        design,
+        read,
+        missing,
+        ..set
+    })
+}
+
+/// Most files that a job lists and that are missing to name; the last one counts the rest.
+const MAX_MISSING: usize = 8;
+
+fn report_missing(diagnostics: &mut Vec<Diagnostic>, job: &str, missing: &[Missing]) {
+    for (k, file) in missing.iter().take(MAX_MISSING).enumerate() {
+        let mut text = format!("{job}: {}", file.reference);
+        if let Some(function) = &file.function {
+            text = format!("{text} ({})", crate::shown(function));
+        }
+        text.push_str(" is listed, but not among the files");
+        let more = missing.len().saturating_sub(MAX_MISSING);
+        let note = |text| {
+            let path = file.path.as_ref().unwrap_or(&file.reference);
+            Diagnostic::warning("gerber.layers.missing-file", text).in_file(path)
+        };
+        diagnostics.push(if more > 0 && k + 1 == MAX_MISSING {
+            note(format!("{text}; and {more} more of this kind")).times(counted(more + 1))
+        } else {
+            note(text)
+        });
+    }
 }
 
 /// One file of a [`Plan`].
@@ -812,14 +849,15 @@ struct Planned<'a> {
     /// Its place in the group.
     at: usize,
     /// What the job file says about it.
-    job: Option<crate::JobEntry>,
+    job: Option<JobFile>,
 }
 
 /// What of a group is read, in order.
 struct Plan<'a> {
     name: &'a str,
     files: Vec<Planned<'a>>,
-    specs: crate::JobSpecs,
+    missing: Vec<Missing>,
+    job: Job,
 }
 
 /// Plans the reading of the documents `paths`. `first` is what the first one holds; only a job
@@ -841,44 +879,30 @@ fn plan<'a>(paths: &[&'a str], first: &[u8]) -> Result<Plan<'a>, Error> {
         return Ok(Plan {
             name,
             files: files.collect(),
-            specs: crate::JobSpecs::default(),
+            missing: Vec::new(),
+            job: Job::default(),
         });
     }
     let sources = Sources::new(paths.iter().copied());
-    let mut job = manifest(head, first, &sources)?;
+    let mut listed = manifest(head, first, &sources)?;
     let unlisted = sources
         .paths
         .iter()
         .copied()
-        .filter(|p| !job.functions.contains_key(p) && sources.directory(p) == folder(head));
-    let found = Companions::new(unlisted).of_job(&sources, head, &job.paths, true);
-    job.paths.extend(found);
+        .filter(|p| !listed.entries.contains_key(p) && sources.directory(p) == folder(head));
+    let found = Companions::new(unlisted).of_job(&sources, head, &listed.paths, true);
+    listed.paths.extend(found);
     let places: BTreeMap<_, _> = paths.iter().enumerate().map(|(at, &p)| (p, at)).collect();
     let base = head.strip_suffix(name).unwrap_or("");
-    let files = job.paths.iter().map(|&path| Planned {
+    let files = listed.paths.iter().map(|&path| Planned {
         name: path.strip_prefix(base).unwrap_or(path),
         at: places[path],
-        job: job.functions.remove(path),
+        job: listed.entries.remove(path),
     });
     Ok(Plan {
         name,
         files: files.collect(),
-        specs: job.specs,
+        missing: listed.missing,
+        job: listed.job,
     })
-}
-
-fn read_group_into(
-    files: &[SourceBytes<'_>],
-    points: Option<&mut Vec<crate::ipc356::TestPoint>>,
-) -> Result<Design, Error> {
-    let paths: Vec<&str> = files.iter().map(|f| f.name).collect();
-    let plan = plan(&paths, files.first().map_or(&[], |f| f.data))?;
-    let layers = plan.files.iter().map(|file| {
-        let layer = SourceBytes {
-            name: file.name,
-            data: files[file.at].data,
-        };
-        (layer, file.job.as_ref())
-    });
-    Ok(crate::read_layers(plan.name, layers, &plan.specs, points))
 }

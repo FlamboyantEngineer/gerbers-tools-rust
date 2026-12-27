@@ -1,17 +1,20 @@
 //! Excellon drill files: tools, holes, slots, repeats and routed paths.
 //!
-//! [`read`] gives a [`DrillFile`]; [`read_named`] also uses the file name and the function a job
-//! file gives it for the plating and the layer pair. A file that does not declare the number
-//! format of its integer coordinates is read with the default of the program that wrote it, with
-//! a note. Only a set ([`crate::read_set`]) can check that guess, against the artwork.
+//! [`read`] gives a [`DrillFile`]; [`read_with`] also uses the file name and the function a job
+//! file gives it for the plating and the layer pair, or a number format of the caller. A file that
+//! does not declare the number format of its integer coordinates is read with the default of the
+//! program that wrote it, and [`DrillFile::format_assumed`] says so. Only a set
+//! ([`crate::read_set`]) can check that guess, against the artwork.
 //!
 //! ```
-//! use gerber_tools::excellon;
+//! use gerber_tools::excellon::{self, ReadOptions};
 //!
-//! let file = excellon::read_named(
-//!     "board-NPTH.drl",
+//! let file = excellon::read_with(
 //!     b"M48\nMETRIC,TZ\nT1C1.0\n%\nT1\nX2.0Y3.0\nX5.0Y3.0G85X7.0\nM30\n",
-//!     None,
+//!     &ReadOptions {
+//!         name: "board-NPTH.drl",
+//!         ..ReadOptions::default()
+//!     },
 //! );
 //! let slot = &file.holes[1];
 //! assert_eq!((slot.start.x, slot.end.x, slot.diameter), (5_000_000, 7_000_000, 1_000_000));
@@ -19,7 +22,7 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ecad_model::board::ViaProtection;
 use ecad_model::geometry::{Coord, NM_PER_MIL, NM_PER_MM, Point};
@@ -27,6 +30,8 @@ use ecad_model::layer::Side;
 
 use crate::layers;
 use crate::warning::{self, COORD_LIMIT, NM_PER_INCH, Warning, Warnings, to_coord};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// Most holes and slot segments one drill file may produce. More is reported once and dropped.
 pub const MAX_HOLES: usize = 1_000_000;
@@ -49,6 +54,25 @@ pub struct Drilled {
     pub plated: Option<bool>,
     /// What closes the hole, for a via whose tool says so (`TA.AperFunction,…,ViaDrill,VII`).
     pub protection: ViaProtection,
+    /// The number of the tool (`T3`), one of [`DrillFile::tools`]; 0 when it has none, as in a
+    /// Gerber drill file.
+    pub tool: u32,
+    /// For a piece of a routed path, the number of the path: pieces with the same number are one
+    /// cut, from where the tool goes down to where it goes up. `None` for a hole and for a slot
+    /// drilled as one (`G85`).
+    pub route: Option<u32>,
+}
+
+/// A tool of a drill file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Tool {
+    /// Its number.
+    pub number: u32,
+    /// Its diameter; the last one when the file defines the number again.
+    pub diameter: Coord,
+    /// Whether its holes are plated, when the file says so for the tool or as a whole.
+    pub plated: Option<bool>,
 }
 
 /// The result of reading one drill file.
@@ -62,37 +86,69 @@ pub struct DrillFile {
     /// The copper layer pair the holes connect, numbered from 1 at the top, from the
     /// `FileFunction` attribute (`Plated,1,2,…`) or a name ending in `-<from>-<to>`.
     pub layers: Option<(u8, u8)>,
+    /// The tools, in the order in which the file names them.
+    pub tools: Vec<Tool>,
+    /// The format its coordinates without a decimal point were read with; `None` when it has none.
+    pub format: Option<Format>,
+    /// Whether some of [`DrillFile::format`] is a guess, because the file does not declare it.
+    pub format_assumed: bool,
     /// Problems found while reading, one entry per kind.
     pub warnings: Vec<Warning>,
+}
+
+/// What a caller knows about a drill file, for [`read_with`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadOptions<'a> {
+    /// File name, which may tell the plating and the layer pair.
+    pub name: &'a str,
+    /// The `FileFunction` a job file gives it, comma-separated, which counts where the file has
+    /// none.
+    pub job_function: Option<&'a str>,
+    /// The unit and the number format, in place of what the file declares or the reader would
+    /// assume. To change a guess, take [`DrillFile::format`] and change what is wrong.
+    pub format: Option<Format>,
 }
 
 /// Parses an Excellon drill file. Never fails: what cannot be read is left out and named in
 /// [`DrillFile::warnings`].
 pub fn read(text: &str) -> DrillFile {
-    read_named("", text.as_bytes(), None)
+    read_bytes(text.as_bytes())
 }
 
 /// Parses an Excellon drill file given as bytes. A UTF-8 byte order mark is skipped and bytes
 /// outside ASCII are ignored.
 pub fn read_bytes(bytes: &[u8]) -> DrillFile {
-    read_named("", bytes, None)
+    read_with(bytes, &ReadOptions::default())
 }
 
-/// Parses an Excellon drill file, also using its file `name` and the `FileFunction` a job
-/// file gives it (comma-separated) for plating and layer span.
-pub fn read_named(name: &str, bytes: &[u8], job_function: Option<&str>) -> DrillFile {
-    read_with_format(name, bytes, job_function, None, MAX_HOLES).0
+/// Parses an Excellon drill file with what the caller knows about it.
+///
+/// ```
+/// use gerber_tools::excellon::{self, Format, ReadOptions};
+///
+/// let text = b"M48\nMETRIC,TZ\nT1C0.8\n%\nT1\nX10000Y0\nM30\n";
+/// let guess = excellon::read_bytes(text);
+/// assert_eq!(guess.holes[0].start.x, 10_000_000);
+/// assert!(guess.format_assumed);
+///
+/// let format = Format { int_digits: 4, dec_digits: 2, ..guess.format.unwrap() };
+/// let options = ReadOptions { format: Some(format), ..ReadOptions::default() };
+/// assert_eq!(excellon::read_with(text, &options).holes[0].start.x, 100_000_000);
+/// ```
+pub fn read_with(bytes: &[u8], options: &ReadOptions<'_>) -> DrillFile {
+    read_within(bytes, options, None, MAX_HOLES).0
 }
 
-/// A drill file as [`read_with_format`] gives it: the file, the number format that was
-/// assumed or forced, and whether its layer pair comes from its name only (which a set must
-/// confirm, since a date or a revision can look like one).
+/// A drill file as [`read_within`] gives it: the file, the number format that a set may try to
+/// improve on, and whether its layer pair comes from its name only (which a set must confirm,
+/// since a date or a revision can look like one).
 pub(crate) type ReadDrill = (DrillFile, Option<Format>, bool);
 
 /// The number format of integer coordinates in a drill file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Format {
-    /// Millimetres (else inches); only for messages, a forced format keeps the file's unit.
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct Format {
+    /// Millimetres (else inches).
     pub metric: bool,
     /// Digits before the decimal point.
     pub int_digits: usize,
@@ -119,23 +175,37 @@ impl std::fmt::Display for Format {
     }
 }
 
-/// Parses a drill file. When the file does not declare the format of its integer
-/// coordinates, `forced` (if any) is used in place of the assumed default, without the
-/// `undeclared-format` note. Also returns the format that was assumed or forced, `None` when
-/// the file declares its own (or writes no integer coordinates). At most `max_holes` holes are
-/// read: a set gives what its other files have left.
-pub(crate) fn read_with_format(
-    name: &str,
+/// [`read_with`] for a file of a set. When the file does not declare the digits of its integer
+/// coordinates, `forced` (if any) is used in place of the assumed default, in the file's unit and
+/// without the `undeclared-format` note. The format in the result is the one assumed or forced,
+/// `None` when the caller or the file gives the digits (or writes no integer coordinates). At most
+/// `max_holes` holes are read: a set gives what its other files have left.
+pub(crate) fn read_within(
     bytes: &[u8],
-    job_function: Option<&str>,
+    options: &ReadOptions<'_>,
     forced: Option<Format>,
     max_holes: usize,
 ) -> ReadDrill {
     let text = String::from_utf8_lossy(warning::strip_bom(bytes));
     let mut r = Reader::new(&text);
+    if let Some(given) = options.format {
+        r.metric = given.metric;
+        r.int_digits = given.int_digits.min(9);
+        r.dec_digits = given.dec_digits.min(9);
+        r.leading_kept = given.leading_kept;
+        (r.digits_declared, r.zeros_declared) = (true, true);
+        r.given = true;
+    }
     r.forced = forced;
     r.max_holes = max_holes.min(MAX_HOLES);
-    let ended = lines(&text).any(|raw| !r.line(raw.trim()));
+    let mut at = 0;
+    let ended = lines(&text).any(|raw| {
+        r.warnings.at = Some(at);
+        // One byte ended the line; a CR LF leaves an empty line between its two.
+        at += raw.len() + 1;
+        !r.line(raw.trim())
+    });
+    r.warnings.at = None;
     if !ended && r.has_blocks {
         r.warnings.warn(
             "gerber.drill.no-end",
@@ -143,7 +213,7 @@ pub(crate) fn read_with_format(
         );
     }
     let assumed = r.assumed;
-    let (file, pair_from_name) = r.finish(name, job_function);
+    let (file, pair_from_name) = r.finish(options, &text);
     (file, assumed, pair_from_name)
 }
 
@@ -209,6 +279,17 @@ struct Reader {
     has_blocks: bool,
     /// Most holes to read, up to [`MAX_HOLES`].
     max_holes: usize,
+    /// Whether the caller gave the format: what the file says about it does not count.
+    given: bool,
+    /// Whether the digits or the zeros in use are a guess.
+    guessed: bool,
+    /// Whether some coordinate has no decimal point.
+    has_integers: bool,
+    /// The tools in the order they are named.
+    tool_order: Vec<u32>,
+    /// The routed paths so far, and whether the last goes on.
+    routes: u32,
+    routing: bool,
 }
 
 /// The lines of a program, ended by LF, CR or both. Between CR and LF lies an empty line.
@@ -437,10 +518,19 @@ impl Reader {
             plunged: false,
             has_blocks: false,
             max_holes: MAX_HOLES,
+            given: false,
+            guessed: false,
+            has_integers: false,
+            tool_order: Vec::new(),
+            routes: 0,
+            routing: false,
         }
     }
 
     fn set_units(&mut self, metric: bool) {
+        if self.given {
+            return;
+        }
         self.metric = metric;
         if !self.digits_declared {
             (self.int_digits, self.dec_digits) = if metric { (3, 3) } else { (2, 4) };
@@ -471,13 +561,17 @@ impl Reader {
             "%" | "M95" => self.in_header = false,
             "M71" => self.set_units(true),
             "M72" => self.set_units(false),
-            "M15" => self.plunged = !matches!(self.motion, Motion::Drill),
+            "M15" => {
+                self.plunged = !matches!(self.motion, Motion::Drill);
+                self.routing = false;
+            }
             // Tool up ends the routed path, so later bare coordinates are drill hits again. A
             // tool that went down and up without a cut left a round hole.
             "M16" | "M17" => {
                 self.motion = Motion::Drill;
+                self.routing = false;
                 if std::mem::take(&mut self.plunged) {
-                    self.push(self.pos, self.pos);
+                    self.push(self.pos, self.pos, None);
                 }
             }
             "M25" => {
@@ -589,8 +683,15 @@ impl Reader {
             self.pattern_offset = shift(self.pattern_offset, step, n);
             return;
         }
+        // Each copy of a routed path is a path of its own.
+        let copied = self.out.holes[start..end].iter().filter_map(|h| h.route);
+        let (first, last) = copied.fold((u32::MAX, 0), |(a, b), r| (a.min(r), b.max(r)));
         for _ in 0..n {
             self.pattern_offset = shift(self.pattern_offset, step, 1);
+            let moved = (self.routes + 1).saturating_sub(first);
+            if first <= last {
+                self.routes = last + moved;
+            }
             for k in start..end {
                 if self.at_limit() {
                     return;
@@ -599,6 +700,7 @@ impl Reader {
                 let copy = Drilled {
                     start: shift(h.start, self.pattern_offset, 1),
                     end: shift(h.end, self.pattern_offset, 1),
+                    route: h.route.map(|r| r + moved),
                     ..h.clone()
                 };
                 self.out.holes.push(copy);
@@ -652,6 +754,7 @@ impl Reader {
         {
             // Allegro: ;T03 Holesize 1. = 0.203200 … PLATED MM Quantity = 224
             let n: u32 = rest[..digits].parse().unwrap_or(0);
+            self.tool_order.push(n);
             let words: Vec<&str> = rest[digits..].split_whitespace().collect();
             if words.contains(&"NON_PLATED") || words.contains(&"NONPLATED") {
                 self.comment_plated.insert(n, false);
@@ -683,6 +786,9 @@ impl Reader {
     }
 
     fn declare_digits(&mut self, a: &str, b: &str) {
+        if self.given {
+            return;
+        }
         if let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
             self.int_digits = a.min(9);
             self.dec_digits = b.min(9);
@@ -691,6 +797,9 @@ impl Reader {
     }
 
     fn declare_zeros(&mut self, leading_kept: bool) {
+        if self.given {
+            return;
+        }
         self.leading_kept = leading_kept;
         self.zeros_declared = true;
     }
@@ -705,6 +814,7 @@ impl Reader {
                 _ => {
                     if let Some((a, b)) = field.split_once('.')
                         && a.bytes().chain(b.bytes()).all(|c| c == b'0')
+                        && !self.given
                     {
                         self.int_digits = a.len().min(9);
                         self.dec_digits = b.len().min(9);
@@ -727,6 +837,7 @@ impl Reader {
             } else if !self.digits_declared && text.iter().any(|c| matches!(c, b'1'..=b'9')) {
                 self.assume_digits();
             }
+            self.has_integers = true;
         }
         let v = warning::fixed_point(text, self.int_digits, self.dec_digits, self.leading_kept)
             * self.to_nm();
@@ -746,6 +857,7 @@ impl Reader {
         // Only a file that declares neither its digits nor its zeros has a format to guess
         // as a whole (and to retry with another one).
         let undeclared = !self.digits_declared;
+        self.guessed = true;
         if let Some(f) = self.forced.filter(|_| undeclared) {
             (self.int_digits, self.dec_digits) = (f.int_digits, f.dec_digits);
             self.leading_kept = f.leading_kept;
@@ -797,6 +909,7 @@ impl Reader {
     /// That is common and usually right, so it is not reported; a set checks it against the
     /// artwork.
     fn assume_digits(&mut self) {
+        self.guessed = true;
         if let Some(f) = self.forced {
             (self.int_digits, self.dec_digits) = (f.int_digits, f.dec_digits);
             self.digits_declared = true;
@@ -822,6 +935,7 @@ impl Reader {
             let value = value[..end].trim_end_matches(',').replace(',', ".");
             let dia = warning::finite(&value).map_or(0, |v| to_coord(v * self.to_nm()));
             self.tools.insert(n, dia);
+            self.tool_order.push(n);
             self.tool_protection.insert(n, self.current_protection);
             if let Some(t) = self.current_type {
                 self.tool_plated.insert(n, t);
@@ -832,6 +946,7 @@ impl Reader {
             // Outside the header a definition also selects the tool.
             if !self.in_header {
                 self.tool = n;
+                self.routing = false;
             }
         } else {
             // A header holds no bare tool selection: one ends a header not closed by `%`.
@@ -852,6 +967,7 @@ impl Reader {
     /// Selects the tool with these digits. Four digits may be a tool and its compensation index
     /// (`T0302`): then the first two count, unless the whole number is a tool.
     fn select(&mut self, digits: &str) {
+        self.routing = false;
         let n: u32 = digits.parse().unwrap_or(0);
         let known = |n| self.tools.contains_key(&n) || self.comment_sizes.contains_key(&n);
         self.tool = if digits.len() == 4 && !known(n) && known(n / 100) {
@@ -948,23 +1064,34 @@ impl Reader {
         false
     }
 
-    fn push(&mut self, start: Point, end: Point) {
+    /// Adds a piece of the routed path, a new one when the last has ended.
+    fn cut(&mut self, start: Point, end: Point) {
+        if !std::mem::replace(&mut self.routing, true) {
+            self.routes += 1;
+        }
+        self.push(start, end, Some(self.routes));
+    }
+
+    /// Whether the holes of a tool are plated, when the file says so for the tool.
+    fn plating(&self, tool: u32) -> Option<bool> {
+        let of = |map: &HashMap<u32, bool>| map.get(&tool).copied();
+        of(&self.tool_plated).or_else(|| of(&self.comment_plated))
+    }
+
+    fn push(&mut self, start: Point, end: Point, route: Option<u32>) {
         let Some(diameter) = self.checked_diameter(1) else {
             return;
         };
         if self.at_limit() {
             return;
         }
-        let plated = self
-            .tool_plated
-            .get(&self.tool)
-            .or_else(|| self.comment_plated.get(&self.tool))
-            .copied();
         self.out.holes.push(Drilled {
             start,
             end,
             diameter,
-            plated,
+            plated: self.plating(self.tool),
+            tool: self.tool,
+            route,
             protection: self
                 .tool_protection
                 .get(&self.tool)
@@ -1002,7 +1129,7 @@ impl Reader {
                 return;
             }
             self.pos = shift(self.pos, step, 1);
-            self.push(self.pos, self.pos);
+            self.push(self.pos, self.pos, None);
         }
     }
 
@@ -1094,7 +1221,8 @@ impl Reader {
             let end = self.read_xy(end, start);
             self.pos = end;
             self.plunged = false;
-            self.push(start, end);
+            self.routing = false;
+            self.push(start, end, None);
             return;
         }
         // A standalone mode selection has no movement. An arc with only
@@ -1109,9 +1237,12 @@ impl Reader {
         self.pos = to;
         self.plunged = false;
         match self.motion {
-            Motion::Drill => self.push(to, to),
-            Motion::Rapid => {}
-            Motion::Linear => self.push(from, to),
+            Motion::Drill => {
+                self.routing = false;
+                self.push(to, to, None);
+            }
+            Motion::Rapid => self.routing = false,
+            Motion::Linear => self.cut(from, to),
             Motion::Arc { ccw } => self.arc(cmd, from, to, ccw),
         }
     }
@@ -1164,24 +1295,24 @@ impl Reader {
                     center.y as f64 + radius * a.sin(),
                 )
             };
-            self.push(prev, p);
+            self.cut(prev, p);
             prev = p;
         }
     }
 
     /// The file, and whether its layer pair comes from its name.
-    fn finish(mut self, name: &str, job_function: Option<&str>) -> (DrillFile, bool) {
-        let functions = [self.file_function.as_deref(), job_function];
+    fn finish(mut self, options: &ReadOptions<'_>, text: &str) -> (DrillFile, bool) {
+        let functions = [self.file_function.as_deref(), options.job_function];
         self.out.plated = functions
             .iter()
             .flatten()
             .find_map(|f| layers::plating_from_function(f))
-            .or_else(|| layers::plating_from_name(name));
+            .or_else(|| layers::plating_from_name(options.name));
         let from_function = functions
             .iter()
             .flatten()
             .find_map(|f| layers::layer_pair_from_function(f));
-        self.out.layers = from_function.or_else(|| layers::layer_pair_from_name(name));
+        self.out.layers = from_function.or_else(|| layers::layer_pair_from_name(options.name));
         let pair_from_name = from_function.is_none() && self.out.layers.is_some();
         let file = self.out.plated;
         for h in &mut self.out.holes {
@@ -1191,7 +1322,27 @@ impl Reader {
             self.warnings
                 .warn("gerber.drill.no-tools", "no tool definitions found");
         }
-        self.out.warnings = self.warnings.into_vec();
+        let mut listed = HashSet::new();
+        for number in std::mem::take(&mut self.tool_order) {
+            let known = self.tools.get(&number).or(self.comment_sizes.get(&number));
+            if let Some(&diameter) = known
+                && listed.insert(number)
+            {
+                self.out.tools.push(Tool {
+                    number,
+                    diameter,
+                    plated: self.plating(number).or(file),
+                });
+            }
+        }
+        self.out.format = self.has_integers.then_some(Format {
+            metric: self.metric,
+            int_digits: self.int_digits,
+            dec_digits: self.dec_digits,
+            leading_kept: self.leading_kept,
+        });
+        self.out.format_assumed = self.guessed;
+        self.out.warnings = self.warnings.into_vec_of(text.as_bytes());
         (self.out, pair_from_name)
     }
 }
@@ -1222,6 +1373,16 @@ fn center_from_radius(from: Point, to: Point, r: f64, ccw: bool) -> Point {
     // Counter-clockwise short arcs have their centre on the left of the chord.
     let side = if ccw { 1.0 } else { -1.0 };
     warning::point(mx + side * h * nx, my + side * h * ny)
+}
+
+#[cfg(test)]
+fn read_named(name: &str, bytes: &[u8], job_function: Option<&str>) -> DrillFile {
+    let options = ReadOptions {
+        name,
+        job_function,
+        format: None,
+    };
+    read_with(bytes, &options)
 }
 
 #[cfg(test)]
@@ -1269,8 +1430,8 @@ mod tests {
 mod review_tests {
     use super::*;
 
-    fn codes(d: &DrillFile) -> Vec<&'static str> {
-        d.warnings.iter().map(|w| w.code).collect()
+    fn codes(d: &DrillFile) -> Vec<&str> {
+        d.warnings.iter().map(|w| &*w.code).collect()
     }
 
     /// GB1: repeats along X, Y and both, one after another, and after a tool change.

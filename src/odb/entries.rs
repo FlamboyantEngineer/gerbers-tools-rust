@@ -7,7 +7,8 @@ use std::ops::ControlFlow;
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
-use super::archive::{Container, MAX_ENTRIES, MAX_UNPACKED, entry_names, sniff};
+use super::Limits;
+use super::archive::{Container, MAX_UNPACKED, entry_names, sniff};
 use crate::Error;
 
 /// One file of an archive.
@@ -22,6 +23,7 @@ pub(super) struct Entry {
 }
 
 /// What the central directory of a zip says about the contents of a file.
+#[derive(Clone, Copy)]
 pub(super) struct ZipPacking {
     pub(super) method: usize,
     pub(super) crc: usize,
@@ -43,18 +45,29 @@ fn refused(error: Error) -> io::Error {
 }
 
 fn damaged(why: impl Into<String>) -> io::Error {
-    refused(Error::Archive(why.into()))
+    refused(Error::Damaged(why.into()))
+}
+
+pub(super) fn too_many_bytes(limits: &Limits) -> Error {
+    Error::TooLarge(format!(
+        "archive unpacks to more than {} bytes",
+        limits.unpacked
+    ))
+}
+
+fn too_many_files(limits: &Limits) -> Error {
+    Error::TooLarge(format!("archive holds more than {} files", limits.entries))
 }
 
 /// The error of an archive that is in memory, where reading itself cannot fail.
 fn archive_error(error: io::Error) -> Error {
     error
         .downcast::<Error>()
-        .unwrap_or_else(|e| Error::Archive(e.to_string()))
+        .unwrap_or_else(|e| Error::Damaged(e.to_string()))
 }
 
 /// The files of a tar or zip in memory, in archive order; none for other bytes.
-pub(super) fn list(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
+pub(super) fn list(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Error> {
     let mut found = Vec::new();
     let mut keep = |entry| {
         found.push(entry);
@@ -62,8 +75,8 @@ pub(super) fn list(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
     };
     let mut source = Source::new(io::Cursor::new(bytes)).map_err(archive_error)?;
     match sniff(bytes) {
-        Container::Zip => zip_entries(&mut source, &mut keep),
-        Container::Tar => tar_entries(&mut source, &mut keep),
+        Container::Zip => zip_entries(&mut source, limits, &mut keep),
+        Container::Tar => tar_entries(&mut source, limits, &mut keep),
         Container::Gzip | Container::Compress | Container::Plain => Ok(()),
     }
     .map_err(archive_error)?;
@@ -90,23 +103,24 @@ pub(super) fn holds(
             ControlFlow::Continue(())
         }
     };
+    let limits = &Limits::default();
     let mut source = Source::new(reader)?;
     let mut head = [0; BLOCK];
     let filled = fill(&mut source, &mut head)?;
     source.go_to(0)?;
     let result = match sniff(&head[..filled]) {
-        Container::Zip => zip_entries(&mut source, &mut look),
-        Container::Tar => tar_entries(&mut source, &mut look),
+        Container::Zip => zip_entries(&mut source, limits, &mut look),
+        Container::Tar => tar_entries(&mut source, limits, &mut look),
         Container::Gzip => {
             let mut inflated = Gunzip::new(&mut source);
             match inflated.fill_buf().map(sniff) {
-                Ok(Container::Tar) => tar_entries(&mut inflated, &mut look),
-                Ok(Container::Zip) => whole(&mut source, &mut look),
+                Ok(Container::Tar) => tar_entries(&mut inflated, limits, &mut look),
+                Ok(Container::Zip) => whole(&mut source, limits, &mut look),
                 Ok(Container::Gzip | Container::Compress | Container::Plain) => Ok(()),
                 Err(e) => Err(e),
             }
         }
-        Container::Compress => whole(&mut source, &mut look),
+        Container::Compress => whole(&mut source, limits, &mut look),
         Container::Plain => Ok(()),
     };
     match result {
@@ -127,15 +141,16 @@ pub(super) fn holds(
 /// Gives the names of an archive that has to be in memory.
 fn whole<R: Read + Seek>(
     source: &mut Source<R>,
+    limits: &Limits,
     file: &mut impl FnMut(Entry) -> ControlFlow<()>,
 ) -> io::Result<()> {
-    if source.len > MAX_UNPACKED as u64 {
+    if source.len > limits.unpacked as u64 {
         return Ok(());
     }
     source.go_to(0)?;
     let mut bytes = Vec::new();
     source.read_to_end(&mut bytes)?;
-    for name in entry_names("", &bytes).map_err(refused)? {
+    for name in entry_names("", &bytes, limits).map_err(refused)? {
         let entry = Entry {
             name,
             at: 0,
@@ -450,6 +465,7 @@ fn pax_record(data: &[u8], key: &str) -> Option<String> {
 /// Gives `file` every file of a tar, until it breaks.
 fn tar_entries(
     source: &mut impl Stream,
+    limits: &Limits,
     file: &mut impl FnMut(Entry) -> ControlFlow<()>,
 ) -> io::Result<()> {
     let cut = || damaged("tar: archive is cut short");
@@ -503,15 +519,11 @@ fn tar_entries(
                 }
                 let name = pax_path.take().or(long_name.take()).unwrap_or(name);
                 total = total.saturating_add(size);
-                if total > MAX_UNPACKED {
-                    return Err(refused(Error::TooLarge(format!(
-                        "archive unpacks to more than {MAX_UNPACKED} bytes"
-                    ))));
+                if total > limits.unpacked {
+                    return Err(refused(too_many_bytes(limits)));
                 }
-                if count >= MAX_ENTRIES {
-                    return Err(refused(Error::TooLarge(format!(
-                        "archive holds more than {MAX_ENTRIES} files"
-                    ))));
+                if count >= limits.entries {
+                    return Err(refused(too_many_files(limits)));
                 }
                 count += 1;
                 let entry = Entry {
@@ -545,9 +557,13 @@ fn tar_entries(
 /// until it breaks.
 fn zip_entries<R: Read + Seek>(
     source: &mut Source<R>,
+    limits: &Limits,
     file: &mut impl FnMut(Entry) -> ControlFlow<()>,
 ) -> io::Result<()> {
-    let unsupported = || damaged("zip: ZIP64 archives are not supported");
+    let unsupported = || {
+        let why = "zip: ZIP64 archives are not supported".to_owned();
+        refused(Error::Unsupported(why))
+    };
     // The end of central directory record is in the last 64 KiB + 22 bytes.
     source.go_to(source.len.saturating_sub(65_557))?;
     let mut tail = Vec::new();
@@ -563,6 +579,7 @@ fn zip_entries<R: Read + Seek>(
     }
     source.go_to(at as u64)?;
     let mut h = [0; 46];
+    let mut files = 0;
     for _ in 0..count {
         let bad = || damaged("zip: damaged central directory");
         if fill(source, &mut h)? < h.len() || !h.starts_with(b"PK\x01\x02") {
@@ -591,6 +608,10 @@ fn zip_entries<R: Read + Seek>(
         if le32(&h, 20) == 0xFFFF_FFFF || entry.size == 0xFFFF_FFFF {
             return Err(unsupported());
         }
+        if files >= limits.entries {
+            return Err(refused(too_many_files(limits)));
+        }
+        files += 1;
         if file(entry).is_break() {
             break;
         }
@@ -616,7 +637,7 @@ mod tests {
         let packed = super::super::archive::tests::gzip(&tar);
         let mut inflated = Gunzip::new(&packed[..]);
         let mut names = Vec::new();
-        tar_entries(&mut inflated, &mut |e| {
+        tar_entries(&mut inflated, &Limits::default(), &mut |e| {
             names.push((e.name, e.size));
             ControlFlow::Continue(())
         })

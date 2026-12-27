@@ -3,12 +3,12 @@
 Code: `src/odb/mod.rs` (the job), `parse.rs` (files), `symbols.rs` (standard symbols), `build.rs` (the
 board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb::is_job_archive`,
 `odb::is_job_archive_in`, `odb::is_odb_tree`, `odb::find_jobs`, `odb::is_job_file`, `odb::open_job`,
-`odb::open_archive`. Archives are in [ARCHIVES.md](ARCHIVES.md).
+`odb::open_archive`, `odb::job_steps`, `odb::archive_steps`. Archives are in [ARCHIVES.md](ARCHIVES.md).
 
 ## GT-ODB-1 The job
 
 - **1.1** A job is a set of paths with a `matrix/matrix` file, at the root or below one leading folder path
-  (the shortest one counts). Paths ignore case and may use `\`.
+  (the shortest one counts, the first of several). Paths ignore case and may use `\`. Only the folders of GT-ODB-1.6 are read.
 - **1.2** A file may be packed by gzip or `compress`, with the suffix `.z`, `.Z` or `.gz` or without one: its
   first bytes decide. A plain file wins over a packed one of the same name. A file that cannot be unpacked
   is missing for the reader, with `odb.job.damaged-file`.
@@ -27,6 +27,11 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   `odb.job.unreadable-file`, which says why; when it is the matrix, the job is an error (`Unreadable`).
   `open_archive` does the same for an archive.
 
+- **1.9** When there are more jobs than the one read, `odb.job.several` names their folders. One that the job keeps in
+  a folder of its own, such as `user` or `input`, is not named. `Options::root` picks a job by its
+  folder (`JobFiles::root`), in any case of letters; without a job there it is `NotAJob`. The jobs of an archive are listed by `find_jobs` over
+  `archive::entry_names`.
+
 ## GT-ODB-2 Step
 
 - **2.1** `Options::step` names the step, in any case of letters. Without it: the first step with `eda/data` or
@@ -35,6 +40,10 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   the note `odb.job.step` names them.
 - **2.2** A panel (a `STEP-REPEAT` in `stephdr`) is not expanded: only its own features are read, with the
   note `odb.job.panel`.
+
+- **2.3** `steps`, `job_steps` and `archive_steps` list the steps in matrix order for a tree in memory, a source of files and an
+  archive. A `Step` says whether it is a panel, whether it has `eda/data` or a component layer (`parts`), and whether
+  it is the one that 2.1 reads by itself (`preferred`).
 
 ## GT-ODB-3 Units
 
@@ -115,6 +124,17 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   `covering_front|back` hold a pad at each via that is closed that way. It is set as the `protection` of the via or
   plated hole there (within 3 µm); the first two only on those with the span of the layer. Pads at none give
   `odb.vias.no-hole-to-protect`. The layers are drawn too.
+- **7.7** The features of a negative copper layer are its gaps, so none can hold the net of the plane. When the
+  `PLN` subnets of `eda/data` name one net there, the layer gets a zone of that net without a fill, with the outline and the
+  openings of the board. With several nets (a split plane) or none it gets no zone, and the note
+  `odb.layers.negative-plane-net` names it.
+- **7.8** `Via::mask` comes from the filled features of the mask layer on each side the via reaches, in the order of
+  the file. A round opening centred on it (within 3 µm) gives its diameter, another one over its centre the
+  diameter of its land; a negative one covers it again. Without an opening the via is covered. Openings of
+  pads are drawings only: `Pad::mask` and `Pad::paste` are off, since setting them would draw each twice.
+- **7.9** `Board::lengths` is empty. A host that wants them calls `Board::update_lengths`.
+- **7.10** Components and what is made from one feature have the `ID` of the record in `id`. A pad has that of its
+  uppermost land, or of its hole without one; a via that of its hole. Several areas of one feature have the same.
 
 ## GT-ODB-8 Drills
 
@@ -129,19 +149,25 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   `odb.drill.backdrill`.
 - **8.5** Rout layers are drawings, not holes or cut-outs. A rout is a tool path: whether it cuts out the board,
   an opening or a slot, on which side of the path the material goes and whether the wall is plated depend on
-  optional attributes and on conventions of the shop. Openings of the board come from the step profile.
+  optional attributes and on conventions of the shop. Openings of the board come from the step profile. A layer
+  that the model has no name for, such as this one or a document, has its `TYPE` in `LayerInfo::function`, with
+  `ADD_TYPE` behind a comma.
 
 ## GT-ODB-9 Components
 
 - **9.1** `CMP` records of the component layers give designator, position, rotation, side, footprint (the package
   name) and properties. The value is the property `VALUE`, else the part name; the part name is also the
-  property `part_name`. `.comp_height` gives the height.
+  property `part_name`. `.comp_height` gives the height, and a part with `.no_pop` is not fitted
+  (`Component::do_not_populate`), unless its value is 0.
 - **9.2** A record without a readable position is left out, with `odb.components.record`; later ones keep their
   numbers. `COMP_+_TOP` is the top and `COMP_+_BOT` the bottom, wherever their rows are.
 - **9.3** Packages of bottom parts are written as seen from below or from the top. The positions of the
   component's pins decide which; when they do not, the mirror flag does, and `odb.components.frame` warns when
   neither fits within 5 µm.
 - **9.4** Package outlines are drawn on the fabrication layer of the side. There are no 3D models.
+- **9.5** Attributes of a component whose name has no dot in front are the user's own. They become properties, with
+  the name in lower case and the value `true` when they have none. A `PRP` record of the same name wins. A
+  whole number that is also the index of a text is read as that text.
 
 ## GT-ODB-10 Outline and stack-up
 
@@ -166,4 +192,6 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 
 - Not read: `netlists/`, `bom`, `extents`, `wheels`, `forms`, `flows`, the job's fonts, and symbol attributes.
 - Panels are not expanded, routs are not holes, barcodes, negative text and resizing are not drawn.
+- Of the system attributes of components only `.comp_height` and `.no_pop` are read. `.comp_ignore` says that a
+  program may pass over a part, not that the part is left off the board.
 - Of closed vias, only KiCad's layer names are known, not how other programs write them.

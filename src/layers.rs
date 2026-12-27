@@ -9,9 +9,13 @@ use ecad_model::board::Ipc4761;
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
 use crate::excellon;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// What a file is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum FileKind {
     /// A Gerber file for this layer, when it can be told.
     Gerber(Option<Layer>),
@@ -28,6 +32,8 @@ pub enum FileKind {
 
 /// What the name of a file says it is for, before it is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum FileRole {
     /// Gerber artwork ([`is_gerber_extension`]).
     Artwork,
@@ -540,7 +546,12 @@ pub(crate) fn from_name(name: &str) -> Option<Layer> {
         }
         _ => {}
     }
-    from_extension(ext).or_else(|| from_words(stem))
+    from_extension(ext).or_else(|| {
+        // `my_board_top` is the top of a board, or a board with this name.
+        let (board, layer) = split_words(stem)?;
+        let tail = stem[board.len()..].trim_start_matches(NAME_SEPARATORS);
+        (board.is_empty() || !matches!(tail, "top" | "bottom" | "bot")).then_some(layer)
+    })
 }
 
 /// Whether an extension names a layer that is made on the board.
@@ -564,7 +575,7 @@ fn is_board_image(layer: Layer) -> bool {
 
 /// Generic names of up to three words that tools without X2 use: `copper_top`, `TopSilk`,
 /// `solder_mask_bottom`, `Bottom`, `BoardOutline`, Allegro's `TOP.art`.
-pub(crate) fn from_words(stem: &str) -> Option<Layer> {
+fn from_words(stem: &str) -> Option<Layer> {
     let words: Vec<&str> = stem
         .split(NAME_SEPARATORS)
         .filter(|w| !w.is_empty())
@@ -597,13 +608,39 @@ pub(crate) fn from_words(stem: &str) -> Option<Layer> {
                 }
             }
             "mask" | "soldermask" => Layer::SolderMask(side),
-            "silk" | "silkscreen" | "legend" => Layer::Silkscreen(side),
+            "silk" | "silkscreen" | "legend" | "overlay" => Layer::Silkscreen(side),
             "paste" | "solderpaste" => Layer::SolderPaste(side),
             _ => continue,
         };
         return Some(layer);
     }
     None
+}
+
+/// The longest [generic layer name](from_words) that `stem` ends in (`amp_copper_top`,
+/// `amp_solder_mask_top`, `amp-TopSilk`), and the board name before it, which is empty when all of
+/// it names a layer. `None` when it ends in none.
+pub(crate) fn split_words(stem: &str) -> Option<(&str, Layer)> {
+    if let Some(layer) = from_words(stem) {
+        return Some(("", layer));
+    }
+    let mut found = None;
+    let mut board = stem;
+    for _ in 0..3 {
+        let Some((before, _)) = board.rsplit_once(NAME_SEPARATORS) else {
+            break;
+        };
+        if before.is_empty() {
+            break;
+        }
+        board = before;
+        // `board_outline` is not looked for: `my_board` may be the name before `outline`.
+        if let Some(layer) = from_words(&stem[board.len()..]).filter(|l| *l != Layer::BoardOutline)
+        {
+            found = Some((board, layer));
+        }
+    }
+    found
 }
 
 /// Protel / Altium, Eagle and `OrCAD` Layout (`.smt`, `.sst`, `.spt`, `.ast` and their

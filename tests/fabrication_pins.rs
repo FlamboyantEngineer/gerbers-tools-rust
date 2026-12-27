@@ -1,7 +1,7 @@
 //! The component pins of a fabrication set (specs/NETLIST.md, GT-NET-8).
 
 use ecad_model::{Point, layer::Side};
-use gerber_tools::{SourceBytes, read_group_bytes};
+use gerber_tools::{SourceBytes, read_group};
 
 /// Four lands on the top of a board with two layers.
 const TOP: &str = "%FSLAX46Y46*%%MOMM*%%ADD10C,1.6*%D10*X10000000Y10000000D03*\
@@ -21,7 +21,7 @@ type Pin = (String, String, Option<String>, Point, Option<Side>);
 
 fn pins(records: &str) -> Vec<Pin> {
     let netlist = format!("P  UNITS CUST 1\n{records}999\n");
-    let design = read_group_bytes(&[
+    let design = read_group(&[
         SourceBytes {
             name: "amp.gtl",
             data: TOP.as_bytes(),
@@ -101,7 +101,7 @@ fn pins_lie_on_the_board_of_a_shifted_netlist() {
 /// A set without a netlist names no pins.
 #[test]
 fn artwork_alone_has_no_pins() {
-    let design = read_group_bytes(&[SourceBytes {
+    let design = read_group(&[SourceBytes {
         name: "amp.gtl",
         data: TOP.as_bytes(),
     }])

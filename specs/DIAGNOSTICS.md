@@ -3,7 +3,7 @@
 ## GT-DIAG-1 Form
 
 - **1.1** A diagnostic has a severity, a code and a message that names the file or, for a job, the layer or
-  step. Codes are `gerber.<gerber|drill|layers|netlist>.<name>` and `odb.<area>.<name>`; they are stable, the
+  step. Codes are `gerber.<gerber|drill|layers|netlist|write>.<name>` and `odb.<area>.<name>`; they are stable, the
   messages are not.
 - **1.2** Note is `Severity::Info`: the input was read as intended, or a guess was made and named. A warning
   means something is missing or may be wrong. Errors are `odb.job.too-large`,
@@ -11,6 +11,13 @@
 - **1.3** Equal messages of one file merge into one with a count. At most 8 different messages of one code are
   kept for a file; the last one counts the rest (`Warning::others`).
 - **1.4** Text quoted from a file is cut at 40 characters where it can be long.
+- **1.5** A diagnostic about one file has it in `Diagnostic::file`, by the name or path the caller gave. Where one line is
+  to blame, `line` is that of the first occurrence, counted from 1; `count` tells how often it was found, when more
+  than once. A program goes by these and the code, never by the message.
+- **1.6** A diagnostic about one layer of an ODB++ job has its matrix name in `layer`. `items` has every name that the
+  others are about, also those that the message leaves out: layers, steps (the one read first), symbols, designators,
+  packed files or other jobs, and for a netlist the nets, or the files when there are several. An ODB++ diagnostic with
+  neither is about the step, which is then the only item, or about the job.
 
 ## GT-DIAG-2 Gerber files
 
@@ -61,12 +68,15 @@
 | --- | --- | --- |
 | `gerber.layers.duplicate-layer` | warning | Two files draw one layer |
 | `gerber.layers.layer-order` | warning | The order of the inner layers is a guess |
+| `gerber.layers.missing-file` | warning | A file that a job file lists is not among the files, or may not be followed |
 | `gerber.layers.negative-image` | warning | A negative image drawn as positive |
 | `gerber.layers.no-hole-to-protect` | warning | Marks of filled, capped, plugged or covered vias at no plated hole |
 | `gerber.layers.open-outline` | warning | The board outline does not close |
 | `gerber.layers.outline-from-mechanical` | note | The outline comes from mechanical layer 1 |
 | `gerber.layers.positive-mask` | warning | A mask that shows the material drawn as openings |
-| `gerber.layers.unidentified` | note | Artwork kept on a user layer |
+| `gerber.layers.stackup-mismatch` | note | The stack-up of the job file has another number of copper layers than the set; left out |
+| `gerber.layers.unidentified` | note | Artwork of an unknown layer kept on a user layer |
+| `gerber.layers.unmapped-function` | note | Artwork whose file function has no layer in the model kept on a user layer |
 | `gerber.layers.unknown-file` | note | A file that is none of the formats, or a job file outside a group, left out |
 | `gerber.layers.unreadable-file` | error | A file of a group that is missing or cannot be read left out |
 | `gerber.layers.flat-outline` | warning | Closed drawings of the profile without an area left out |
@@ -110,9 +120,11 @@
 | `odb.features.unknown-record` | warning | A record that is no feature |
 | `odb.job.damaged-file` | warning | A compressed file that cannot be unpacked |
 | `odb.job.panel` | note | A panel step; its copies are not read |
+| `odb.job.several` | warning | Other jobs beside the one read |
 | `odb.job.step` | note | Which of several steps was read |
 | `odb.job.too-large` | error | The compressed files, or the records of all files, pass their limit |
 | `odb.layers.misc` | note | Rows outside the board context not read |
+| `odb.layers.negative-plane-net` | note | Negative planes for which `eda/data` names no net or several |
 | `odb.layers.negative-order` | note | Copper after a negative feature kept as graphics |
 | `odb.profile.empty` | warning | A profile without an outline |
 | `odb.profile.missing` | warning | No profile |
@@ -131,6 +143,16 @@
 | `odb.layers.missing` | warning or note | A copper row (warning), or a mask or drill row, without a features file |
 | `odb.layers.negative-land` | warning | Lands cut by a negative feature but drawn whole |
 | `odb.vias.slot` | note | Slots of vias read as slots without a net |
+
+## GT-DIAG-7 Written files
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `gerber.write.dashed-line` | warning | Dashed or dotted lines written as continuous ones |
+| `gerber.write.line-ending` | warning | Lines written without the figures at their ends |
+| `gerber.write.unchecked-holes` | warning | Areas too complex to find out whether their holes overlap |
+| `gerber.write.text` | warning | Texts left out |
+| `gerber.write.unfilled-zone` | warning | Zones without a stored fill left out |
 
 ## GT-LIMIT-1 Limits
 
@@ -180,8 +202,11 @@ diagnostic; an archive is refused.
 | Objects of the images of a set | 4 000 000, and one for 3 bytes of its files | `MAX_SET_ITEMS` |
 | Objects and segments of the images of a set | 20 000 000, and one for 3 bytes of its files | `MAX_SET_SEGMENTS` |
 
-- **1.1** Only `MAX_ITEMS`, `MAX_SEGMENTS`, `MAX_HOLES`, `MAX_UNPACKED` and `MAX_ENTRIES` are public. No limit can
-  be changed by the caller.
+- **1.1** `MAX_ITEMS`, `MAX_SEGMENTS`, `MAX_HOLES`, `MAX_UNPACKED` and `MAX_ENTRIES` are public. For an ODB++ job
+  the caller can set the bytes, files and records (`odb::Limits`, in `odb::Options`); the constants are its defaults.
+  For a set of files `Limits`, in `SetOptions`, lowers the objects, segments and holes of the set and, by `work`, the
+  budgets for exposure, sweeps, macros and netlist painting. A value above the default counts as the default. No other
+  limit can be changed.
 - **1.2** A set has limits of its own, because each of its files can stay within those of one file. The bytes count
   so that a set without repeats is never cut. Files past the limit keep their layer, with `gerber.gerber.limit` or
   `gerber.drill.limit`. A file is read only up to what the files before it left.

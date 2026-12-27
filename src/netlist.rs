@@ -17,6 +17,8 @@
 //!    found on islands that nothing joins is reported as open.
 //!
 //! Negative planes are left as they are: their items are removed copper.
+//!
+//! [`check`] returns what it found as a [`NetlistReport`]; the diagnostics are sentences about it.
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -27,6 +29,8 @@ use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::{Diagnostic, Point, outline};
 
 use crate::ipc356::{Netlist, TestPoint};
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// The most pixels one copper layer is rasterised into (64 MiB of owners).
 const MAX_PIXELS: f64 = 16.0e6;
@@ -46,7 +50,7 @@ const MAX_SEARCH_PIXELS: usize = 200_000_000;
 
 /// Most work spent on painting the copper of a set, in pixels visited (about 6 s, and far more
 /// than real artwork needs, whose objects hardly overlap).
-const MAX_PAINT: f64 = 4.0e9;
+pub(crate) const MAX_PAINT: f64 = 4.0e9;
 /// What the outline of one stroke segment costs, in pixels.
 const STROKE_COST: f64 = 1_000.0;
 /// What one object costs whatever its size, in pixels.
@@ -60,8 +64,10 @@ const MAX_RAISED_PITCH: f64 = 200_000.0;
 /// each island it is on.
 const MAX_PARTS: usize = 10_000_000;
 
-/// Most pairs of nets kept to name examples of split objects.
-const MAX_SPLIT_PAIRS: usize = 1_000;
+/// Most examples a message gives.
+const MAX_EXAMPLES: usize = 5;
+/// Most nets of one example.
+const MAX_EXAMPLE_NETS: usize = 4;
 
 /// How many different pads or holes must agree before a netlist is shifted. Any one or two
 /// points can be laid on some pads.
@@ -206,37 +212,146 @@ impl Stack<'_> {
     }
 }
 
-/// How the netlists of a set lie on the board, from [`assign`].
-#[derive(Default)]
-pub(crate) struct Assigned<'a> {
-    /// The IPC names that were unambiguously reconciled to X2 nets.
-    pub(crate) aliases: HashMap<&'a str, NetId>,
-    /// One for each netlist.
-    transforms: Vec<Transform>,
+/// How the copper of a set compares with its IPC-D-356 netlists. The diagnostics
+/// `gerber.netlist.*` say the same with a few examples; everything is here.
+///
+/// Nets are indices into [`Board::nets`], places are on the board.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct NetlistReport {
+    /// The netlists, in the order of the files.
+    pub netlists: Vec<CheckedNetlist>,
+    /// Joined copper that has more than one net.
+    pub shorts: Vec<Short>,
+    /// Nets on copper that nothing joins, by net. Not looked for, and so empty, on a board with
+    /// negative planes, whose copper is not followed.
+    pub opens: Vec<Open>,
+    /// Copper objects that clearances cut into parts on different nets, by graphic.
+    pub split: Vec<SplitObject>,
+    /// Points with a net that are on no copper.
+    pub unplaced: Vec<NetlistPoint>,
 }
 
-impl Assigned<'_> {
-    /// The component pins of the netlists [`assign`] was given: one for each net of a pin, where
-    /// its first point is. Vias, which writers call `VIA`, are not pins.
-    pub(crate) fn test_points(
-        &self,
-        board: &Board,
-        netlists: &[(&str, Netlist)],
-    ) -> Vec<board::TestPoint> {
+/// A netlist of a [`NetlistReport`].
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct CheckedNetlist {
+    /// The name of its file, as the caller gave it.
+    pub name: String,
+    /// Its records, at the positions of the file. The names of nets are those of
+    /// [`Board::nets`]: a name that the file has shortened is the full one.
+    pub netlist: Netlist,
+    /// Where it lies on the board.
+    pub placement: Placement,
+}
+
+/// How the coordinates of a netlist become those of the board: mirrored first, then shifted.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct Placement {
+    /// X changes its sign.
+    pub mirror_x: bool,
+    /// Y changes its sign.
+    pub mirror_y: bool,
+    /// Added after that.
+    pub shift: Point,
+    /// The share of the points looked at that are on a pad or hole, from 0 to 1. Below one half
+    /// the netlist fits nowhere and lies as its file has it. `None` when there was nothing to
+    /// compare.
+    pub matched: Option<f64>,
+}
+
+impl Placement {
+    /// A position of the netlist on the board.
+    pub fn apply(&self, p: Point) -> Point {
+        let x = if self.mirror_x { -p.x } else { p.x };
+        let y = if self.mirror_y { -p.y } else { p.y };
+        Point::new(x + self.shift.x, y + self.shift.y)
+    }
+}
+
+/// A place where copper is known to have a net: a point of a netlist, or an object of a file that
+/// names its nets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct NetPlace {
+    /// The net.
+    pub net: NetId,
+    /// The copper layer.
+    pub layer: Layer,
+    /// The position on the board.
+    pub at: Point,
+}
+
+impl NetPlace {
+    fn key(&self) -> (NetId, Layer, Coord, Coord) {
+        (self.net, self.layer, self.at.x, self.at.y)
+    }
+}
+
+/// Joined copper that has more than one net.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct Short {
+    /// One place for each net on the copper, by net.
+    pub places: Vec<NetPlace>,
+}
+
+/// A net on copper that nothing joins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct Open {
+    /// The net.
+    pub net: NetId,
+    /// One place on each separate part of its copper.
+    pub places: Vec<NetPlace>,
+}
+
+/// A copper object whose parts are on different nets, and which therefore has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct SplitObject {
+    /// Its index in [`Board::graphics`].
+    pub graphic: usize,
+    /// The nets of its parts.
+    pub nets: Vec<NetId>,
+}
+
+/// A point of one of the netlists of a [`NetlistReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct NetlistPoint {
+    /// Index in [`NetlistReport::netlists`].
+    pub netlist: usize,
+    /// Index in [`Netlist::points`].
+    pub point: usize,
+}
+
+impl NetlistReport {
+    /// The component pins of the netlists: one for each net of a pin, where its first point is.
+    /// Vias, which writers call `VIA`, are not pins.
+    pub(crate) fn test_points(&self, board: &Board) -> Vec<board::TestPoint> {
         let nets = NetInterner::new(board);
         let count = board.copper_layer_count.max(1);
         let mut seen = HashSet::new();
         let mut pins = Vec::new();
-        for ((_, netlist), transform) in netlists.iter().zip(&self.transforms) {
-            let physical = has_physical_access(netlist, count);
-            for p in &netlist.points {
+        for file in &self.netlists {
+            let physical = has_physical_access(&file.netlist, count);
+            for p in &file.netlist.points {
                 if p.refdes.is_empty() || p.pin.is_empty() || p.refdes.eq_ignore_ascii_case("VIA") {
                     continue;
                 }
-                let net = p
-                    .net
-                    .as_deref()
-                    .and_then(|name| self.aliases.get(name).copied().or_else(|| nets.get(name)));
+                let net = p.net.as_deref().and_then(|name| nets.get(name));
                 if !seen.insert((p.refdes.as_str(), p.pin.as_str(), net)) {
                     continue;
                 }
@@ -244,7 +359,7 @@ impl Assigned<'_> {
                     designator: p.refdes.clone(),
                     pin: p.pin.clone(),
                     net,
-                    position: transform.apply(p.position),
+                    position: file.placement.apply(p.position),
                     side: match p.access {
                         Some(1) => Some(Side::Top),
                         Some(2) if !physical => Some(Side::Bottom),
@@ -267,27 +382,34 @@ fn has_physical_access(netlist: &Netlist, count: u8) -> bool {
     })
 }
 
-/// Assigns the nets of `netlists` to the copper graphics of `board` and adds the netlist's
-/// diagnostics.
-pub(crate) fn assign<'a>(
+/// Assigns the nets of `netlists` to the copper graphics of `board`, adds the netlist's
+/// diagnostics and returns all that they are about; `None` without a netlist. `paint` is the most
+/// pixels to visit, up to [`MAX_PAINT`].
+pub(crate) fn check(
     board: &mut Board,
-    netlists: &'a [(&str, Netlist)],
+    netlists: Vec<(&str, Netlist)>,
     kicad: bool,
+    paint: f64,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Assigned<'a> {
+) -> Option<NetlistReport> {
     if netlists.is_empty() {
-        return Assigned::default();
+        return None;
     }
+    let mut report = NetlistReport::default();
     let file = netlists
         .iter()
         .map(|(n, _)| *n)
         .collect::<Vec<_>>()
         .join(", ");
     if netlists.len() > 1 {
-        diagnostics.push(Diagnostic::warning(
+        let note = Diagnostic::warning(
             "gerber.netlist.several",
             format!("{file}: more than one netlist; all are used"),
-        ));
+        );
+        let note = netlists
+            .iter()
+            .fold(note, |note, (name, _)| note.about(*name));
+        diagnostics.push(note);
     }
     let count = board.copper_layer_count.max(1);
     // Plated holes join the layers they cross.
@@ -307,7 +429,7 @@ pub(crate) fn assign<'a>(
     let anchors = anchors(board);
     let anchor_set = PointSet::new(anchors.iter().copied());
     let tried = (MAX_ANCHORS * FULL_SEARCHES / netlists.len().max(FULL_SEARCHES)).max(1);
-    let transforms: Vec<Transform> = netlists
+    let placements: Vec<Placement> = netlists
         .iter()
         .map(|(name, n)| {
             let points: Vec<&TestPoint> = n.points.iter().filter(|p| electrical(p)).collect();
@@ -315,7 +437,7 @@ pub(crate) fn assign<'a>(
         })
         .collect();
 
-    let mut seeds: Vec<Seed<'a>> = Vec::new();
+    let mut seeds: Vec<Seed<'_>> = Vec::new();
     let positive: Vec<Layer> = copper_layers(board);
     let stack = Stack {
         count,
@@ -323,22 +445,26 @@ pub(crate) fn assign<'a>(
         holes: &holes,
         hole_set: PointSet::new(holes.iter().map(|h| h.at)),
     };
-    // The seeds of each point.
+    // Each point with its seeds.
     let mut ranges = Vec::new();
-    for ((_, netlist), transform) in netlists.iter().zip(&transforms) {
+    for (file, ((_, netlist), placement)) in netlists.iter().zip(&placements).enumerate() {
         let physical_access = has_physical_access(netlist, count);
-        for p in netlist.points.iter().filter(|p| electrical(p)) {
-            let Some(net) = p.net.as_deref() else {
+        for (k, p) in netlist.points.iter().enumerate() {
+            let Some(net) = p.net.as_deref().filter(|_| electrical(p)) else {
                 continue;
             };
-            let at = transform.apply(p.position);
+            let at = placement.apply(p.position);
             let first = seeds.len();
             stack.seed_point(p, net, at, physical_access, &mut seeds);
-            ranges.push(first..seeds.len());
+            let point = NetlistPoint {
+                netlist: file,
+                point: k,
+            };
+            ranges.push((point, first..seeds.len()));
         }
     }
     let mut without_layer = 0;
-    for ((_, netlist), transform) in netlists.iter().zip(&transforms) {
+    for ((_, netlist), placement) in netlists.iter().zip(&placements) {
         for c in &netlist.conductors {
             let Some(net) = c.net.as_deref() else {
                 continue;
@@ -355,7 +481,7 @@ pub(crate) fn assign<'a>(
             for path in &c.paths {
                 seeds.extend(path.iter().map(|&p| Seed {
                     layer,
-                    at: transform.apply(p),
+                    at: placement.apply(p),
                     near: c.width / 2,
                     far: c.width / 2,
                     net,
@@ -376,7 +502,7 @@ pub(crate) fn assign<'a>(
     let mut coverage = Vec::new();
     let mut seed_owner: Vec<Option<Found>> = vec![None; seeds.len()];
     let mut hole_owners = vec![None; holes.len()];
-    let pitches = pitches(board, &positive);
+    let pitches = pitches(board, &positive, paint);
     let base = pitch(board, &positive);
     let used = || pitches.iter().flatten().copied();
     let pitch = used().fold(MIN_PITCH, f64::max);
@@ -440,7 +566,7 @@ pub(crate) fn assign<'a>(
     }
     // Copper that a point only comes near counts when the point has none of its own.
     let seed_owner: Vec<Option<usize>> = {
-        for range in &ranges {
+        for (_, range) in &ranges {
             let found = &mut seed_owner[range.start..range.end];
             if found.iter().flatten().any(|o| o.near) {
                 for o in found {
@@ -470,16 +596,22 @@ pub(crate) fn assign<'a>(
     }
 
     // 4. Seeds per island.
-    let mut nets_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut nets_of: IslandNets = HashMap::new();
     for &(i, island) in &coverage {
-        if let Some(net) = board.graphics[i].net {
-            add_net(&mut nets_of, islands.find(island), net);
+        let g = &board.graphics[i];
+        if let Some(net) = g.net {
+            let place = NetPlace {
+                net,
+                layer: g.layer,
+                at: point_of(&g.shape),
+            };
+            add_net(&mut nets_of, islands.find(island), place);
         }
     }
     let placed: Vec<_> = seeds
         .iter()
         .zip(&seed_owner)
-        .filter_map(|(s, &owner)| Some((islands.find(owner?), s.net)))
+        .filter_map(|(s, &owner)| Some((islands.find(owner?), s)))
         .collect();
     let mut interner = NetInterner::new(board);
     let aliases = if kicad && !nets_of.is_empty() {
@@ -489,66 +621,72 @@ pub(crate) fn assign<'a>(
     };
     // List every IPC net, including unplaced ones, but don't duplicate X2 nets
     // under the abbreviated names written to the IPC file.
-    for (_, n) in netlists {
+    for (_, n) in &netlists {
         for name in n.nets() {
             if !aliases.contains_key(name) {
                 interner.intern(board, name);
             }
         }
     }
-    for (root, name) in placed {
-        if let Some(net) = aliases.get(name).copied().or_else(|| interner.get(name)) {
-            add_net(&mut nets_of, root, net);
+    for (root, seed) in placed {
+        if let Some(net) = aliases
+            .get(seed.net)
+            .copied()
+            .or_else(|| interner.get(seed.net))
+        {
+            let place = NetPlace {
+                net,
+                layer: seed.layer,
+                at: seed.at,
+            };
+            add_net(&mut nets_of, root, place);
         }
     }
-    let missed = ranges
+    report.unplaced = ranges
         .iter()
-        .filter(|range| {
+        .filter(|(_, range)| {
             seed_owner[range.start..range.end]
                 .iter()
                 .all(Option::is_none)
         })
-        .count();
-    if missed > 0 {
-        diagnostics.push(Diagnostic::warning(
-            "gerber.netlist.unplaced",
-            format!(
-                "{file}: {missed} of {} netlist points are not on copper",
-                ranges.len()
-            ),
-        ));
+        .map(|(point, _)| *point)
+        .collect();
+    if !report.unplaced.is_empty() {
+        diagnostics.push(
+            Diagnostic::warning(
+                "gerber.netlist.unplaced",
+                format!(
+                    "{file}: {} of {} netlist points are not on copper",
+                    report.unplaced.len(),
+                    ranges.len()
+                ),
+            )
+            .times(crate::counted(report.unplaced.len())),
+        );
     }
 
-    // 5. Assign.
-    let mut shorts: Vec<String> = Vec::new();
-    let mut short_count = 0;
-    for nets in nets_of.values() {
-        if nets.len() > 1 {
-            short_count += 1;
-            let mut names: Vec<&str> = nets.iter().map(|n| board.nets[*n].name.as_str()).collect();
-            names.sort_unstable();
-            let more = names.len().saturating_sub(4);
-            let mut text = names[..names.len().min(4)].join(" + ");
-            if more > 0 {
-                text.push_str(" + ");
-                text.push_str(&more.to_string());
-                text.push_str(" more");
-            }
-            shorts.push(text);
-        }
-    }
-    // The islands come in hash order: name the same five on every read.
-    shorts.sort_unstable();
-    shorts.truncate(5);
+    // 5. Assign. The islands come in hash order: sort them for the same report on every read.
+    report.shorts = nets_of
+        .values()
+        .filter(|places| places.len() > 1)
+        .map(|places| {
+            let mut places = places.clone();
+            places.sort_unstable_by_key(NetPlace::key);
+            Short { places }
+        })
+        .collect();
+    report.shorts.sort_unstable_by(|a, b| {
+        let keys = |s: &Short| s.places.iter().map(NetPlace::key).collect::<Vec<_>>();
+        keys(a).cmp(&keys(b))
+    });
     // Whether more than one object is on an island.
     let mut shared: HashMap<usize, (usize, bool)> = HashMap::new();
     for &(i, island) in &coverage {
         let seen = shared.entry(islands.find(island)).or_insert((i, false));
         seen.1 |= seen.0 != i;
     }
-    // Pairs of nets on the parts of one object, and objects with a part that no point names.
-    let mut split: BTreeSet<(usize, usize)> = BTreeSet::new();
-    let (mut split_count, mut guessed, mut unsure) = (0, 0, 0);
+    // Objects with a part that no point names.
+    let (mut guessed, mut unsure) = (0, 0);
     for parts in coverage.chunk_by(|a, b| a.0 == b.0) {
         let g = &mut board.graphics[parts[0].0];
         if g.net.is_some() {
@@ -556,25 +694,26 @@ pub(crate) fn assign<'a>(
         }
         // A clearance can cut a single drawing in two. The model has one net
         // per graphic, so only assign it when all named parts agree.
-        let (mut net, mut other) = (None, None);
+        let mut nets: Vec<NetId> = Vec::new();
         let (mut shorted, mut unnamed) = (false, false);
         for &(_, island) in parts {
             let root = islands.find(island);
             match nets_of.get(&root).map(Vec::as_slice) {
-                Some(&[n]) if net.is_none_or(|net| net == n) => net = Some(n),
-                Some(&[n]) => other = Some(n),
+                Some([place]) => nets.push(place.net),
                 Some(_) => shorted = true,
                 // A speck that is left of this object alone, such as the inside of a clear
                 // letter, says nothing. Other copper on it may be of any net.
                 None => unnamed |= shared.get(&root).is_some_and(|s| s.1),
             }
         }
-        let Some(net) = net else { continue };
-        if let Some(other) = other {
-            split_count += 1;
-            if split.len() < MAX_SPLIT_PAIRS {
-                split.insert((net.min(other), net.max(other)));
-            }
+        nets.sort_unstable();
+        nets.dedup();
+        let Some(&net) = nets.first() else { continue };
+        if nets.len() > 1 {
+            report.split.push(SplitObject {
+                graphic: parts[0].0,
+                nets,
+            });
         } else if shorted {
             // Reported as a short.
         } else if unnamed && !g.filled {
@@ -584,24 +723,28 @@ pub(crate) fn assign<'a>(
             g.net = Some(net);
         }
     }
-    if split_count > 0 {
-        let mut pairs: Vec<String> = split
-            .iter()
-            .map(|&(a, b)| {
-                let mut names = [board.nets[a].name.as_str(), board.nets[b].name.as_str()];
-                names.sort_unstable();
-                names.join(" | ")
-            })
-            .collect();
-        pairs.sort_unstable();
-        pairs.truncate(5);
-        diagnostics.push(Diagnostic::warning(
-            "gerber.netlist.split",
-            format!(
-                "{file}: {split_count} copper object(s) are cut into parts on different nets and \
-                 are left without a net: {}",
-                pairs.join("; ")
-            ),
+    report.split.sort_unstable_by_key(|s| s.graphic);
+    if !report.split.is_empty() {
+        let mut nets: Vec<&[NetId]> = report.split.iter().map(|s| s.nets.as_slice()).collect();
+        nets.sort_unstable();
+        nets.dedup();
+        let examples = nets
+            .into_iter()
+            .map(|nets| net_names(board, nets.iter().copied(), " | "));
+        let named = report.split.iter().flat_map(|s| s.nets.iter().copied());
+        diagnostics.push(about_nets(
+            board,
+            named,
+            Diagnostic::warning(
+                "gerber.netlist.split",
+                format!(
+                    "{file}: {} copper object(s) are cut into parts on different nets and are \
+                     left without a net: {}",
+                    report.split.len(),
+                    first_names(examples.collect()).join("; ")
+                ),
+            )
+            .times(crate::counted(report.split.len())),
         ));
     }
     if guessed + unsure > 0 {
@@ -614,44 +757,62 @@ pub(crate) fn assign<'a>(
             ),
         ));
     }
-    if short_count > 0 {
-        diagnostics.push(Diagnostic::warning(
-            "gerber.netlist.short",
-            format!(
-                "{file}: {short_count} copper island(s) touch more than one net and are left \
-                 without a net: {}",
-                shorts.join("; ")
-            ),
+    if let Some(short) = report.shorts.first() {
+        let examples = report
+            .shorts
+            .iter()
+            .map(|s| net_names(board, s.places.iter().map(|p| p.net), " + "));
+        let places = report.shorts.iter().flat_map(|s| &s.places);
+        diagnostics.push(about_nets(
+            board,
+            places.map(|p| p.net),
+            Diagnostic::warning(
+                "gerber.netlist.short",
+                format!(
+                    "{file}: {} copper island(s) touch more than one net and are left without a \
+                     net: {}",
+                    report.shorts.len(),
+                    first_names(examples.collect()).join("; ")
+                ),
+            )
+            .at(short.places[0].at)
+            .times(crate::counted(report.shorts.len())),
         ));
     }
     if board.negative_planes.is_empty() {
-        let mut roots: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (root, nets) in &nets_of {
-            for net in nets {
-                roots.entry(*net).or_default().push(*root);
-            }
+        let mut parts: HashMap<NetId, Vec<NetPlace>> = HashMap::new();
+        for place in nets_of.values().flatten() {
+            parts.entry(place.net).or_default().push(*place);
         }
-        let mut open: Vec<&str> = roots
-            .iter()
-            .filter(|(_, r)| r.len() > 1)
-            .map(|(net, _)| board.nets[*net].name.as_str())
+        report.opens = parts
+            .into_iter()
+            .filter(|(_, places)| places.len() > 1)
+            .map(|(net, mut places)| {
+                places.sort_unstable_by_key(NetPlace::key);
+                Open { net, places }
+            })
             .collect();
-        if !open.is_empty() {
-            open.sort_unstable();
-            let more = open.len().saturating_sub(5);
-            let mut list = open[..open.len().min(5)].join(", ");
+        report.opens.sort_unstable_by_key(|o| o.net);
+        if !report.opens.is_empty() {
+            let open = &report.opens;
+            let names = open.iter().map(|o| board.nets[o.net].name.clone());
+            let mut list = first_names(names.collect()).join(", ");
+            let more = open.len().saturating_sub(MAX_EXAMPLES);
             if more > 0 {
-                list.push_str(" and ");
-                list.push_str(&more.to_string());
-                list.push_str(" more");
+                list = format!("{list} and {more} more");
             }
-            diagnostics.push(Diagnostic::info(
-                "gerber.netlist.open",
-                format!(
-                    "{file}: {} net(s) are on copper islands that the artwork does not join: \
-                     {list}",
-                    open.len()
-                ),
+            diagnostics.push(about_nets(
+                board,
+                open.iter().map(|o| o.net),
+                Diagnostic::info(
+                    "gerber.netlist.open",
+                    format!(
+                        "{file}: {} net(s) are on copper islands that the artwork does not join: \
+                         {list}",
+                        open.len()
+                    ),
+                )
+                .times(crate::counted(open.len())),
             ));
         }
     } else {
@@ -663,18 +824,88 @@ pub(crate) fn assign<'a>(
             ),
         ));
     }
-    outline_from_netlist(board, netlists, &transforms, &file, diagnostics);
-    Assigned {
-        aliases,
-        transforms,
+    outline_from_netlist(board, &netlists, &placements, &file, diagnostics);
+    let full_names: HashMap<String, &str> = aliases
+        .into_iter()
+        .map(|(short, id)| (short.to_owned(), board.nets[id].name.as_str()))
+        .collect();
+    report.netlists = netlists
+        .into_iter()
+        .zip(placements)
+        .map(|((name, mut netlist), placement)| {
+            let points = netlist.points.iter_mut().map(|p| &mut p.net);
+            let conductors = netlist.conductors.iter_mut().map(|c| &mut c.net);
+            for net in points.chain(conductors).flatten() {
+                if let Some(&full) = full_names.get(net) {
+                    full.clone_into(net);
+                }
+            }
+            CheckedNetlist {
+                name: name.to_owned(),
+                netlist,
+                placement,
+            }
+        })
+        .collect();
+    Some(report)
+}
+
+/// The nets of each island, with the first place that names each.
+type IslandNets = HashMap<usize, Vec<NetPlace>>;
+
+fn add_net(nets: &mut IslandNets, root: usize, place: NetPlace) {
+    let places = nets.entry(root).or_default();
+    if !places.iter().any(|p| p.net == place.net) {
+        places.push(place);
     }
 }
 
-fn add_net(nets: &mut HashMap<usize, Vec<usize>>, root: usize, net: usize) {
-    let ids = nets.entry(root).or_default();
-    if !ids.contains(&net) {
-        ids.push(net);
+/// A point of the copper that a shape draws.
+fn point_of(shape: &Shape) -> Point {
+    match shape {
+        Shape::Line { start, .. } => *start,
+        Shape::Polyline { points } => points.first().copied().unwrap_or_default(),
+        Shape::Polygon(p) => p.outline.start,
+        Shape::Arc {
+            center,
+            radius,
+            start_angle,
+            ..
+        } => {
+            let angle = start_angle.to_radians();
+            let radius = *radius as f64;
+            *center + Point::from_f64(radius * angle.cos(), radius * angle.sin())
+        }
+        other => other.bbox().center(),
     }
+}
+
+/// Names all the nets that a note is about, each once.
+fn about_nets(board: &Board, nets: impl Iterator<Item = NetId>, note: Diagnostic) -> Diagnostic {
+    let nets: BTreeSet<NetId> = nets.collect();
+    nets.into_iter()
+        .fold(note, |note, net| note.about(&board.nets[net].name))
+}
+
+/// The names of the nets of one example, in alphabetical order.
+fn net_names(board: &Board, nets: impl Iterator<Item = NetId>, separator: &str) -> String {
+    let mut names: Vec<&str> = nets.map(|n| board.nets[n].name.as_str()).collect();
+    names.sort_unstable();
+    let more = names.len().saturating_sub(MAX_EXAMPLE_NETS);
+    names.truncate(MAX_EXAMPLE_NETS);
+    let text = names.join(separator);
+    if more > 0 {
+        format!("{text}{separator}{more} more")
+    } else {
+        text
+    }
+}
+
+/// The first examples in alphabetical order.
+fn first_names(mut examples: Vec<String>) -> Vec<String> {
+    examples.sort_unstable();
+    examples.truncate(MAX_EXAMPLES);
+    examples
 }
 
 /// KiCad 10 uppercases names and keeps the last 14 bytes. On collisions it
@@ -683,8 +914,8 @@ fn add_net(nets: &mut HashMap<usize, Vec<usize>>, root: usize, net: usize) {
 /// pairing on the actual copper. An exact name always keeps its identity.
 fn kicad_aliases<'a>(
     board: &Board,
-    placed: &[(usize, &'a str)],
-    x2: &HashMap<usize, Vec<usize>>,
+    placed: &[(usize, &Seed<'a>)],
+    x2: &IslandNets,
     interner: &NetInterner,
 ) -> HashMap<&'a str, usize> {
     fn record<K: std::hash::Hash + Eq, V: Copy + Eq>(
@@ -699,11 +930,11 @@ fn kicad_aliases<'a>(
     }
     let mut candidates = HashMap::new();
     let mut reverse = HashMap::new();
-    for &(root, name) in placed {
-        if let Some(nets) = x2.get(&root) {
-            for &id in nets {
-                record(&mut candidates, name, id);
-                record(&mut reverse, id, name);
+    for &(root, seed) in placed {
+        if let Some(places) = x2.get(&root) {
+            for place in places {
+                record(&mut candidates, seed.net, place.net);
+                record(&mut reverse, place.net, seed.net);
             }
         }
     }
@@ -766,16 +997,16 @@ fn pitch(board: &Board, layers: &[Layer]) -> f64 {
     pitch
 }
 
-/// The pitch of each layer: the common one, or a coarser one where painting would pass
-/// [`MAX_PAINT`]. `None` for a layer that cannot be painted within it.
-fn pitches(board: &Board, layers: &[Layer]) -> Vec<Option<f64>> {
+/// The pitch of each layer: the common one, or a coarser one where painting all would pass
+/// `paint`. `None` for a layer that cannot be painted within it.
+fn pitches(board: &Board, layers: &[Layer], paint: f64) -> Vec<Option<f64>> {
     let base = pitch(board, layers);
     let work: Vec<Work> = layers.iter().map(|&l| Work::of(board, l)).collect();
     // Layers that need little leave their share to the others.
     let mut order: Vec<(f64, usize)> = work.iter().map(|w| w.at(base)).zip(0..).collect();
     order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut out = vec![None; layers.len()];
-    let mut left = MAX_PAINT;
+    let mut left = paint;
     for (done, &(cost, k)) in order.iter().enumerate() {
         let share = left / (order.len() - done) as f64;
         out[k] = if cost <= share {
@@ -974,28 +1205,6 @@ fn layer_bbox(board: &Board, layer: Layer) -> BBox {
     b
 }
 
-/// A similarity that maps netlist coordinates onto the artwork: optional mirror, then shift.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Transform {
-    mirror_x: bool,
-    mirror_y: bool,
-    shift: Point,
-}
-
-impl Transform {
-    const IDENTITY: Self = Self {
-        mirror_x: false,
-        mirror_y: false,
-        shift: Point::ZERO,
-    };
-
-    fn apply(self, p: Point) -> Point {
-        let x = if self.mirror_x { -p.x } else { p.x };
-        let y = if self.mirror_y { -p.y } else { p.y };
-        Point::new(x + self.shift.x, y + self.shift.y)
-    }
-}
-
 /// Where netlist points can match the artwork: plated hole centres and the centres of
 /// flashed copper (filled circles and small filled polygons).
 fn anchors(board: &Board) -> Vec<Point> {
@@ -1076,14 +1285,14 @@ fn align(
     points: &[&TestPoint],
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Transform {
+) -> Placement {
     if anchors.is_empty() || points.is_empty() {
-        return Transform::IDENTITY;
+        return Placement::default();
     }
     // Up to 400 points, spread over the file.
     let step = points.len().div_ceil(400).max(1);
     let sample: Vec<Point> = points.iter().step_by(step).map(|p| p.position).collect();
-    let score = |t: Transform| {
+    let score = |t: Placement| {
         sample
             .iter()
             .filter(|&&p| set.nearest_offset(t.apply(p)).is_some())
@@ -1091,7 +1300,7 @@ fn align(
             / sample.len() as f64
     };
     // Different pads and holes that the points are on.
-    let agreeing = |t: Transform| {
+    let agreeing = |t: Placement| {
         sample
             .iter()
             .filter_map(|&p| {
@@ -1102,12 +1311,16 @@ fn align(
             .collect::<HashSet<_>>()
             .len()
     };
-    let identity = score(Transform::IDENTITY);
+    let identity = score(Placement::default());
+    let unmoved = Placement {
+        matched: Some(identity),
+        ..Placement::default()
+    };
     if identity >= 0.5 {
-        return Transform::IDENTITY;
+        return unmoved;
     }
     // Vote for shifts: a few points against every anchor, binned at the match tolerance.
-    let mut best = (identity, Transform::IDENTITY);
+    let mut best = (identity, Placement::default());
     let mut too_few = false;
     let voters: Vec<Point> = sample
         .iter()
@@ -1116,10 +1329,10 @@ fn align(
         .collect();
     let anchor_step = anchors.len().div_ceil(tried).max(1);
     for (mirror_x, mirror_y) in [(false, false), (false, true), (true, false), (true, true)] {
-        let base = Transform {
+        let base = Placement {
             mirror_x,
             mirror_y,
-            shift: Point::ZERO,
+            ..Placement::default()
         };
         let mut votes: HashMap<(i64, i64), u32> = HashMap::new();
         for &v in &voters {
@@ -1145,7 +1358,7 @@ fn align(
         }
         top.sort_unstable_by(by_votes);
         for ((bx, by), _) in top {
-            let t = Transform {
+            let t = Placement {
                 shift: Point::new(
                     bx * MATCH_TOLERANCE + MATCH_TOLERANCE / 2,
                     by * MATCH_TOLERANCE + MATCH_TOLERANCE / 2,
@@ -1177,7 +1390,7 @@ fn align(
             .map(|d| (d.x, d.y))
             .unzip();
         let mid = xs.len() / 2;
-        let refined = Transform {
+        let refined = Placement {
             shift: Point::new(
                 t.shift.x + *xs.select_nth_unstable(mid).1,
                 t.shift.y + *ys.select_nth_unstable(mid).1,
@@ -1211,7 +1424,10 @@ fn align(
                 agreeing(t)
             ),
         ));
-        t
+        Placement {
+            matched: Some(s),
+            ..t
+        }
     } else {
         diagnostics.push(Diagnostic::warning(
             "gerber.netlist.misaligned",
@@ -1229,7 +1445,7 @@ fn align(
                 }
             ),
         ));
-        Transform::IDENTITY
+        unmoved
     }
 }
 
@@ -1237,7 +1453,7 @@ fn align(
 fn outline_from_netlist(
     board: &mut Board,
     netlists: &[(&str, Netlist)],
-    transforms: &[Transform],
+    placements: &[Placement],
     file: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -1246,7 +1462,7 @@ fn outline_from_netlist(
     }
     let shapes: Vec<Shape> = netlists
         .iter()
-        .zip(transforms)
+        .zip(placements)
         .flat_map(|((_, n), t)| n.outlines.iter().map(move |o| (o, t)))
         .filter(|(o, _)| o.kind.eq_ignore_ascii_case("BOARD_EDGE"))
         .flat_map(|(o, t)| o.paths.iter().map(move |p| (p, t)))
@@ -1688,6 +1904,8 @@ fn scan_fill(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     #[test]
@@ -1719,7 +1937,7 @@ mod tests {
             ));
             let base = pitch(&board, &layers);
             let work = Work::of(&board, Layer::TOP_COPPER);
-            let got = pitches(&board, &layers)[0];
+            let got = pitches(&board, &layers, MAX_PAINT)[0];
             match copies {
                 100 => assert_eq!(got, Some(base)),
                 1_000_000 => assert_eq!(got, None),
@@ -1735,7 +1953,7 @@ mod tests {
         light.layer = Layer::BOTTOM_COPPER;
         board.graphics.push(light);
         let layers = [Layer::TOP_COPPER, Layer::BOTTOM_COPPER];
-        let got = pitches(&board, &layers);
+        let got = pitches(&board, &layers, MAX_PAINT);
         let base = pitch(&board, &layers);
         assert!(got[0] > Some(base), "{got:?}");
         assert_eq!(got[1], Some(base));
@@ -1768,6 +1986,125 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// GT-NET-9.1 to 9.4: every short, open net, split object and missing point is in the report
+    /// with its places, also when the netlist has another origin.
+    #[test]
+    fn the_report_lists_all_that_was_found_with_its_places() {
+        const SHORTS: i64 = 20;
+        let mut body = String::from("%ADD10C,0.5*%%ADD11C,0.2*%D10*");
+        let mut ipc = String::from("P  UNITS CUST 1\n");
+        let mut point = |net: &str, pin: i64, x: i64, y: i64| {
+            writeln!(
+                ipc,
+                "327{net:<17}U1    -{pin:<4}       A01X{:+07}Y{:+07}",
+                x + 10_000,
+                y + 5_000
+            )
+            .unwrap();
+        };
+        for i in 0..SHORTS {
+            // Uneven steps, so that only one shift fits.
+            let y = 1_000 * i + 30 * i * i;
+            let (from, to) = (format!("X0Y{y}000"), format!("X3000000Y{y}000"));
+            write!(body, "D10*{from}D03*{to}D03*D11*{from}D02*{to}D01*").unwrap();
+            point(&format!("A{i:02}"), 2 * i + 1, 0, y);
+            point(&format!("B{i:02}"), 2 * i + 2, 3_000, y);
+        }
+        body.push_str("D10*X8000000Y0D03*X8000000Y3000000D03*");
+        point("C", 90, 8_000, 0);
+        point("C", 91, 8_000, 3_000);
+        // One line that a clearance cuts in two, and a point on nothing.
+        body.push_str("D11*X8000000Y5000000D02*X12000000Y5000000D01*");
+        body.push_str("%LPC*%D10*X10000000Y5000000D03*%LPD*%");
+        point("D", 92, 8_000, 5_000);
+        point("E", 93, 12_000, 5_000);
+        point("F", 94, 15_000, 9_000);
+        ipc.push_str("999\n");
+
+        let mut board = top(&body);
+        let mut notes = Vec::new();
+        let netlists = vec![("a.ipc", crate::ipc356::read(&ipc))];
+        let report = check(&mut board, netlists, false, MAX_PAINT, &mut notes).unwrap();
+        let named = |place: &NetPlace| {
+            assert_eq!(place.layer, Layer::TOP_COPPER);
+            (board.nets[place.net].name.clone(), place.at)
+        };
+        let mm = Point::from_mm;
+
+        assert_eq!(report.shorts.len(), SHORTS as usize);
+        let first: Vec<_> = report.shorts[0].places.iter().map(named).collect();
+        assert_eq!(
+            first,
+            [("A00".into(), mm(0.0, 0.0)), ("B00".into(), mm(3.0, 0.0))]
+        );
+        let opens: Vec<_> = report
+            .opens
+            .iter()
+            .map(|o| &board.nets[o.net].name)
+            .collect();
+        assert_eq!(opens, ["C"]);
+        let parts: Vec<_> = report.opens[0].places.iter().map(named).collect();
+        assert_eq!(
+            parts,
+            [("C".into(), mm(8.0, 0.0)), ("C".into(), mm(8.0, 3.0))]
+        );
+        let [split] = report.split.as_slice() else {
+            panic!("{:?}", report.split);
+        };
+        assert!(matches!(
+            board.graphics[split.graphic].shape,
+            Shape::Line { start, .. } if start == mm(8.0, 5.0)
+        ));
+        let nets: Vec<_> = split.nets.iter().map(|&n| &board.nets[n].name).collect();
+        assert_eq!(nets, ["D", "E"]);
+
+        let file = &report.netlists[0];
+        assert_eq!(file.name, "a.ipc");
+        assert_eq!(file.placement.shift, mm(-10.0, -5.0));
+        assert!(file.placement.matched.is_some_and(|m| m > 0.9), "{file:?}");
+        let missing: Vec<_> = report
+            .unplaced
+            .iter()
+            .map(|p| {
+                let point = &report.netlists[p.netlist].netlist.points[p.point];
+                (point.net.as_deref(), file.placement.apply(point.position))
+            })
+            .collect();
+        assert_eq!(missing, [(Some("F"), mm(15.0, 9.0))]);
+
+        let about = |code: &str| {
+            let note = notes.iter().find(|d| d.code == code);
+            note.map(|d| d.items.len())
+        };
+        assert_eq!(about("gerber.netlist.short"), Some(2 * SHORTS as usize));
+        assert_eq!(about("gerber.netlist.split"), Some(2));
+        assert_eq!(about("gerber.netlist.open"), Some(1));
+        let short = notes.iter().find(|d| d.code == "gerber.netlist.short");
+        let short = short.unwrap();
+        assert_eq!((short.count, short.at), (Some(20), Some(mm(0.0, 0.0))));
+        assert_eq!(
+            short.message,
+            "a.ipc: 20 copper island(s) touch more than one net and are left without a net: \
+             A00 + B00; A01 + B01; A02 + B02; A03 + B03; A04 + B04"
+        );
+    }
+
+    /// GT-NET-9.2: copper of an X2 file that no point is on gives a place of its own.
+    #[test]
+    fn nets_of_the_artwork_have_a_place_too() {
+        let mut board = top("%ADD10C,0.5*%D10*%TO.N,X*%X1000000Y1000000D02*X4000000D01*%TD*%");
+        let ipc =
+            "P  UNITS CUST 1\n327Y                U1    -1          A01X+004000Y+001000\n999\n";
+        let netlists = vec![("a.ipc", crate::ipc356::read(ipc))];
+        let report = check(&mut board, netlists, false, MAX_PAINT, &mut Vec::new()).unwrap();
+        let places: Vec<_> = report.shorts[0].places.iter().map(|p| p.at).collect();
+        assert_eq!(places, [Point::from_mm(1.0, 1.0), Point::from_mm(4.0, 1.0)]);
+        assert_eq!(
+            check(&mut board, Vec::new(), false, MAX_PAINT, &mut Vec::new()),
+            None
+        );
     }
 
     #[test]

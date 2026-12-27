@@ -78,8 +78,9 @@ Folders and case do not matter. The first rule that fits decides.
 | `gd<n>` `gg<n>` | drill drawing and guide |
 
 - **3.5** Names of one to three words, which count joined (`solder_mask_top`): `top`, `bottom` or `bot` with nothing, `copper`, `layer`, `mask`,
-  `soldermask`, `silk`, `silkscreen`, `legend`, `paste` or `solderpaste`, in either order; and
-  `BoardOutline`.
+  `soldermask`, `silk`, `silkscreen`, `legend`, `overlay`, `paste` or `solderpaste`, in either order; and
+  `BoardOutline`. A board name may stand before them (`amp_copper_top`), but not before a side alone: `my_board_top`
+  can be the name of a board.
 - **3.6** Artwork no rule names is kept on a user layer of its own, from number 4 on, with the note
   `gerber.layers.unidentified`.
 

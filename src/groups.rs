@@ -3,13 +3,13 @@
 use crate::{
     Error, SetBudget, SetReader, SourceBytes, SourceFile,
     layers::{
-        NAME_SEPARATORS as SEP, altium_layer, from_words, is_board_image_extension,
-        is_drill_extension, is_gerber_extension, is_job_extension, is_netlist_extension,
+        NAME_SEPARATORS as SEP, altium_layer, is_board_image_extension, is_drill_extension,
+        is_gerber_extension, is_job_extension, is_netlist_extension, split_words,
     },
     source::with_file,
 };
 use ecad_model::files::{Loaded, SourceFiles, Tracked};
-use ecad_model::{Design, Diagnostic, Layer};
+use ecad_model::{Design, Diagnostic};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -203,8 +203,8 @@ fn board_name_of_layer(path: &str) -> &str {
         return board;
     }
     let is_layer = !is_job(path) && !is_netlist(path);
-    if is_layer && from_words(stem).is_some() {
-        return "";
+    if is_layer && let Some((board, _)) = split_words(stem) {
+        return board;
     }
     if is_layer && let Some(board) = strip_via_work(stem) {
         return board;
@@ -224,9 +224,6 @@ fn board_name_of_layer(path: &str) -> &str {
     let last = last.to_ascii_lowercase();
     if is_job(path) {
         return if last == "job" { head } else { stem };
-    }
-    if is_layer && let Some(board) = strip_side_and_kind(head, &last) {
-        return board;
     }
     if last == "drl" {
         // KiCad's Gerber drill files: `<board>-PTH-drl`, `<board>-NPTH-drl`, or a layer pair.
@@ -270,28 +267,6 @@ fn board_name_of_layer(path: &str) -> &str {
             .map_or(base, |(s, _)| s),
         _ => stem,
     }
-}
-
-/// The board in a name such as `amp_copper_top`, `amp_top_copper`, `amp_solder_mask_top` or
-/// `amp-TopSilk`, split at its last word: what is left of the longest generic layer name at its
-/// end. `None` when it ends in none.
-fn strip_side_and_kind<'a>(head: &'a str, last: &str) -> Option<&'a str> {
-    let mut tail = last.to_owned();
-    let mut rest = head;
-    // `board_outline` is not looked for: `my_board` may be the name before `outline`.
-    let names_side = |tail: &str| from_words(tail).is_some_and(|l| l != Layer::BoardOutline);
-    let mut found = names_side(&tail).then_some(rest);
-    for _ in 0..2 {
-        let Some((before, word)) = rest.rsplit_once(SEP).filter(|(s, _)| !s.is_empty()) else {
-            break;
-        };
-        tail.insert_str(0, word);
-        rest = before;
-        if names_side(&tail) {
-            found = Some(rest);
-        }
-    }
-    found
 }
 
 // Never open arbitrary manifest references. Resolve against supplied files,

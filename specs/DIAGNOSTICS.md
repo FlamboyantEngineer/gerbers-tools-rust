@@ -14,6 +14,10 @@
 - **1.5** A diagnostic about one file has it in `Diagnostic::file`, by the name or path the caller gave. Where one line is
   to blame, `line` is that of the first occurrence, counted from 1; `count` tells how often it was found, when more
   than once. A program goes by these and the code, never by the message.
+- **1.6** A diagnostic about one layer of an ODB++ job has its matrix name in `layer`. `items` has every name that the
+  others are about, also those that the message leaves out: layers, steps (the one read first), symbols, designators,
+  packed files or other jobs, and for a netlist the nets, or the files when there are several. An ODB++ diagnostic with
+  neither is about the step, which is then the only item, or about the job.
 
 ## GT-DIAG-2 Gerber files
 

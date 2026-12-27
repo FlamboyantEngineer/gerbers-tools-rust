@@ -347,10 +347,12 @@ impl Symbols<'_, '_> {
         let user = format!("symbols/{name}/features");
         let result: Option<Rc<[Exposed]>> = if self.job.has(&user) {
             if self.busy.len() >= MAX_SYMBOL_DEPTH || !self.busy.insert(name.to_owned()) {
-                self.warnings.warn(
-                    "odb.symbols.recursive",
-                    format!("symbol {name} contains itself or nests too deep"),
-                );
+                self.warnings
+                    .warning(
+                        "odb.symbols.recursive",
+                        format!("symbol {name} contains itself or nests too deep"),
+                    )
+                    .about(name);
                 None
             } else {
                 self.user.insert(name.to_owned());
@@ -370,24 +372,24 @@ impl Symbols<'_, '_> {
                 }
                 self.busy.remove(name);
                 if too_large {
-                    self.warnings.warn(
+                    self.warnings.warning(
                         "odb.symbols.too-large",
                         format!(
                             "symbol {name} expands to more than {MAX_SYMBOL_SEGMENTS} pieces and \
                              segments; it is not drawn"
                         ),
-                    );
+                    ).about(name);
                     None
                 } else {
                     let resolved = crate::aperture::resolve_exposure(out, &mut self.exposure_left);
                     if resolved.is_none() {
-                        self.warnings.warn(
+                        self.warnings.warning(
                             "odb.symbols.too-large",
                             format!(
                                 "the positive and negative features of the symbols take too much \
                                  work to combine; symbol {name} is not drawn"
                             ),
-                        );
+                        ).about(name);
                     }
                     resolved.map(Rc::from)
                 }
@@ -792,6 +794,11 @@ fn diag(design: &mut Design, code: &str, message: String) {
     design.diagnostics.push(Diagnostic::warning(code, message));
 }
 
+/// Adds the names of what a note is about.
+fn naming<'n>(note: Diagnostic, names: impl IntoIterator<Item = &'n str>) -> Diagnostic {
+    names.into_iter().fold(note, Diagnostic::about)
+}
+
 /// The copper layers a drill layer runs between; `None` for a through drill. An end that is no
 /// copper row (a dielectric, a mask) stands for the nearest copper towards the other end. A
 /// span that cannot be understood is reported and reads as through.
@@ -816,16 +823,18 @@ fn span_of(
     };
     let Some(span) = ends() else {
         let name = |n: &Option<String>| n.clone().unwrap_or_default();
-        warnings.warn(
-            "odb.drill.span",
-            format!(
-                "drill layer {} runs from `{}` to `{}`, which names no copper; it is read as \
+        warnings
+            .warning(
+                "odb.drill.span",
+                format!(
+                    "drill layer {} runs from `{}` to `{}`, which names no copper; it is read as \
                  drilled through",
-                l.name,
-                name(&l.start),
-                name(&l.end)
-            ),
-        );
+                    l.name,
+                    name(&l.start),
+                    name(&l.end)
+                ),
+            )
+            .on_layer(&l.name);
         return None;
     };
     (span != LayerSpan::THROUGH).then_some(span)
@@ -855,24 +864,25 @@ fn report_missing_layers(job: &Job<'_>, sdir: &str, layers: &[MLayer], design: &
     };
     let copper = missing(true);
     if !copper.is_empty() {
-        diag(
-            design,
+        let note = Diagnostic::warning(
             "odb.layers.missing",
             format!(
                 "copper layers of the matrix have no features file and are empty: {}",
                 name_list(&copper)
             ),
         );
+        design.diagnostics.push(naming(note, copper));
     }
     let other = missing(false);
     if !other.is_empty() {
-        design.diagnostics.push(Diagnostic::info(
+        let note = Diagnostic::info(
             "odb.layers.missing",
             format!(
                 "mask and drill layers of the matrix have no features file and are empty: {}",
                 name_list(&other)
             ),
-        ));
+        );
+        design.diagnostics.push(naming(note, other));
     }
 }
 
@@ -973,10 +983,13 @@ pub(crate) fn read(
     let steps = block_steps(&blocks);
     let step = choose_step(job, &steps, options)?;
     if steps.len() > 1 && options.step.is_none() {
-        design.diagnostics.push(Diagnostic::info(
+        let note = Diagnostic::info(
             "odb.job.step",
             format!("the job has steps {}; read `{step}`", steps.join(", ")),
-        ));
+        );
+        let others = steps.iter().map(|s| &**s).filter(|s| *s != step);
+        let names = std::iter::once(step.as_str()).chain(others);
+        design.diagnostics.push(naming(note, names));
     }
     let sdir = format!("steps/{}", step.to_ascii_lowercase());
     if is_panel(job, &step) {
@@ -1009,7 +1022,12 @@ pub(crate) fn read(
         let text = job.text(&format!("{sdir}/layers/{}/features", l.key))?;
         let mut w = Warnings::default();
         let f = parse::features(&text, job_units, &job.quota, &mut w);
-        crate::report(design, &l.name, &w.into_vec());
+        let warnings = w.into_vec();
+        let first = design.diagnostics.len();
+        crate::report(design, &l.name, &warnings);
+        for note in &mut design.diagnostics[first..] {
+            note.layer = Some(l.name.clone());
+        }
         Some(f)
     };
     // How many features each layer has, for the references of `eda/data`.
@@ -1020,13 +1038,14 @@ pub(crate) fn read(
         .map(|l| l.name.as_str())
         .collect();
     if !misc.is_empty() {
-        design.diagnostics.push(Diagnostic::info(
+        let note = Diagnostic::info(
             "odb.layers.misc",
             format!(
                 "documentation (misc) layers are not read: {}",
                 misc.join(", ")
             ),
-        ));
+        );
+        design.diagnostics.push(naming(note, misc));
     }
     report_missing_layers(job, &sdir, &mlayers, design);
 
@@ -1079,23 +1098,27 @@ pub(crate) fn read(
         for (i, c) in comps.into_iter().enumerate() {
             if c.unreadable {
                 // It keeps its number, so later components keep theirs; its pins have no part.
-                warnings.warn(
-                    "odb.components.record",
-                    format!(
-                        "component record {i} on {} has no readable position and is left out",
-                        l.name
-                    ),
-                );
+                warnings
+                    .warning(
+                        "odb.components.record",
+                        format!(
+                            "component record {i} on {} has no readable position and is left out",
+                            l.name
+                        ),
+                    )
+                    .on_layer(&l.name);
                 comp_ids.insert((bottom, i), None);
                 continue;
             }
             let id = board.components.len();
             comp_ids.insert((bottom, i), Some(id));
             if c.mirror && !bottom {
-                warnings.warn(
-                    "odb.components.mirror",
-                    "mirrored component on the top component layer is placed unmirrored",
-                );
+                warnings
+                    .warning(
+                        "odb.components.mirror",
+                        "mirrored component on the top component layer is placed unmirrored",
+                    )
+                    .about(&c.name);
             }
             comp_pins.push(ComponentPins {
                 package: c.package,
@@ -1298,7 +1321,7 @@ pub(crate) fn read(
     // Every drawing layer.
     let mut pin_lands: HashMap<(usize, usize), (Option<NetId>, Vec<Land>)> = HashMap::new();
     let mut via_lands: HashMap<usize, (Option<NetId>, Vec<Land>)> = HashMap::new();
-    let mut late_copper: Vec<String> = Vec::new();
+    let mut late_copper: Vec<(&str, usize)> = Vec::new();
     let mut uncut_lands = 0usize;
     let mut marks: Vec<(&str, Marks)> = Vec::new();
     for l in &mlayers {
@@ -1485,35 +1508,43 @@ pub(crate) fn read(
             emit(&mut board, &mut symbols, &mut warnings, f, item, layer, net);
         }
         if late_on_layer > 0 {
-            late_copper.push(format!("{} ({late_on_layer})", l.name));
+            late_copper.push((l.name.as_str(), late_on_layer));
         }
     }
     if !late_copper.is_empty() {
-        design.diagnostics.push(Diagnostic::info(
+        let list = |&(name, n): &(&str, usize)| format!("{name} ({n})");
+        let note = Diagnostic::info(
             "odb.layers.negative-order",
             format!(
                 "copper drawn after a negative feature stays in file order as graphics, not \
                  tracks or zones, so the clearance does not erase it: {}",
-                late_copper.join(", ")
+                late_copper.iter().map(list).collect::<Vec<_>>().join(", ")
             ),
-        ));
+        );
+        let names = late_copper.iter().map(|(name, _)| *name);
+        design.diagnostics.push(naming(note, names));
     }
 
     if uncut_lands > 0 {
-        diag(
-            design,
+        let note = Diagnostic::warning(
             "odb.layers.negative-land",
             format!(
                 "{uncut_lands} lands of vias or pins are cut by a later negative feature but \
                  are drawn whole"
             ),
         );
+        design
+            .diagnostics
+            .push(note.times(crate::counted(uncut_lands)));
     }
     if via_slots > 0 {
-        design.diagnostics.push(Diagnostic::info(
+        let note = Diagnostic::info(
             "odb.vias.slot",
             format!("{via_slots} slots belong to vias; they are read as slots without a net"),
-        ));
+        );
+        design
+            .diagnostics
+            .push(note.times(crate::counted(via_slots)));
     }
     for (layer, tagged) in &tags {
         if let Some(&n) = feature_counts.get(layer) {
@@ -1521,14 +1552,16 @@ pub(crate) fn read(
         }
     }
     if dangling > 0 {
-        diag(
-            design,
+        let note = Diagnostic::warning(
             "odb.eda.reference",
             format!(
                 "{dangling} references of eda/data name a component, layer or feature that does \
                  not exist, or a feature of another net"
             ),
         );
+        design
+            .diagnostics
+            .push(note.times(crate::counted(dangling)));
     }
 
     // Pins become pads.
@@ -1562,11 +1595,13 @@ pub(crate) fn read(
         }
     }
     if odd_vias > 0 {
-        diag(
-            design,
+        let note = Diagnostic::warning(
             "odb.vias.shape",
             format!("{odd_vias} via lands are not round; drawn as circles of their larger side"),
         );
+        design
+            .diagnostics
+            .push(note.times(crate::counted(odd_vias)));
     }
     for h in free_holes {
         board.holes.push(hole_of(&h));
@@ -1575,11 +1610,12 @@ pub(crate) fn read(
     for (name, layer) in &marks {
         let missed = protection::apply(layer, &mut board);
         if missed > 0 {
-            diag(
-                design,
+            let note = Diagnostic::warning(
                 "odb.vias.no-hole-to-protect",
                 format!("layer {name}: {missed} mark(s) of protected vias are at no plated hole"),
             );
+            let note = note.on_layer(*name).times(crate::counted(missed));
+            design.diagnostics.push(note);
         }
     }
 
@@ -1601,8 +1637,7 @@ pub(crate) fn read(
     if !symbols.unknown.is_empty() {
         let n: usize = symbols.unknown.values().sum();
         let names: Vec<&str> = symbols.unknown.keys().take(5).map(String::as_str).collect();
-        diag(
-            design,
+        let note = Diagnostic::warning(
             "odb.symbols.unknown",
             format!(
                 "{n} features use {} symbols that are neither standard nor in symbols/ ({}); \
@@ -1611,9 +1646,19 @@ pub(crate) fn read(
                 names.join(", ")
             ),
         );
+        let all = symbols.unknown.keys().map(String::as_str);
+        design
+            .diagnostics
+            .push(naming(note.times(crate::counted(n)), all));
     }
     crate::report(design, "symbols", &symbols.warnings.into_vec());
     crate::report(design, &step, &warnings.into_vec());
+    // What names nothing is about the step.
+    for note in &mut design.diagnostics {
+        if note.layer.is_none() && note.items.is_empty() {
+            note.items.push(step.clone());
+        }
+    }
     design.board = Some(board);
     Ok(())
 }
@@ -1897,10 +1942,12 @@ fn emit(
             }
         }
         // The model can only draw such a text cut out of a filled box, which would add copper.
-        Kind::Text { .. } if clear => warnings.warn(
-            "odb.features.negative-text",
-            "negative text is not drawn: what it erases stays",
-        ),
+        Kind::Text { .. } if clear => {
+            warnings.warn(
+                "odb.features.negative-text",
+                "negative text is not drawn: what it erases stays",
+            );
+        }
         Kind::Text {
             at,
             orient,
@@ -1931,7 +1978,9 @@ fn emit(
                 frame: None,
             });
         }
-        Kind::Barcode => warnings.warn("odb.features.barcode", "barcodes are not drawn"),
+        Kind::Barcode => {
+            warnings.warn("odb.features.barcode", "barcodes are not drawn");
+        }
         Kind::Bad => {}
     }
 }
@@ -1965,11 +2014,13 @@ fn bottom_from_top_view(c: &Comp, eda: &Eda, warnings: &mut Warnings) -> bool {
         (true, true, false) => false,
         (true, false, true) => true,
         (true, false, false) => {
-            warnings.warn(
-                "odb.components.frame",
-                "bottom component whose pins fit its package neither as seen from below nor \
+            warnings
+                .warning(
+                    "odb.components.frame",
+                    "bottom component whose pins fit its package neither as seen from below nor \
                  from the top; placed by its mirror flag",
-            );
+                )
+                .about(&c.name);
             c.mirror
         }
         _ => c.mirror,
@@ -2536,7 +2587,7 @@ fn name_negative_planes(
             .filter_map(|t| t.net)
             .collect();
         let (Some(&net), 1) = (nets.first(), nets.len()) else {
-            unnamed.push(format!("{} ({})", l.name, nets.len()));
+            unnamed.push((l.name.as_str(), nets.len()));
             continue;
         };
         for outline in &board.outlines {
@@ -2554,14 +2605,17 @@ fn name_negative_planes(
         }
     }
     if !unnamed.is_empty() {
-        design.diagnostics.push(Diagnostic::info(
+        let list = |&(name, n): &(&str, usize)| format!("{name} ({n})");
+        let note = Diagnostic::info(
             "odb.layers.negative-plane-net",
             format!(
                 "negative planes get no net unless eda/data names exactly one; layers with the \
                  number of nets named: {}",
-                unnamed.join(", ")
+                unnamed.iter().map(list).collect::<Vec<_>>().join(", ")
             ),
-        ));
+        );
+        let names = unnamed.iter().map(|(name, _)| *name);
+        design.diagnostics.push(naming(note, names));
     }
 }
 
@@ -2570,14 +2624,14 @@ fn name_negative_planes(
 fn copper_thickness(weight: f64, units: Units, layer: &str, warnings: &mut Warnings) -> Coord {
     let ounces = units == Units::Inch || weight < MIN_FOIL_UM;
     if units == Units::Mm && weight <= MAX_WEIGHT_OZ {
-        warnings.info(
+        warnings.note(
             "odb.stackup.copper-weight",
             format!(
                 "the metric copper weight {weight} of {layer} can be ounces or micrometres; read \
                  as {}",
                 if ounces { "ounces" } else { "micrometres" }
             ),
-        );
+        ).on_layer(layer);
     }
     crate::warning::to_coord(weight * if ounces { COPPER_OZ } else { 1_000.0 })
 }

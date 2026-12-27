@@ -503,7 +503,7 @@ impl<'a> Job<'a> {
                     .map(|(_, written)| folder(written))
                     .collect();
                 if !others.is_empty() {
-                    warnings.warn(
+                    let note = warnings.warning(
                         "odb.job.several",
                         format!(
                             "there is more than one job; read the one in {}, not {}",
@@ -511,6 +511,9 @@ impl<'a> Job<'a> {
                             build::name_list(&others)
                         ),
                     );
+                    for other in others {
+                        note.about(other);
+                    }
                 }
                 root
             })
@@ -584,10 +587,13 @@ impl<'a> Job<'a> {
                 None
             }
             Err(archive::Fault::Damaged(why)) => {
-                self.warnings.borrow_mut().warn(
-                    "odb.job.damaged-file",
-                    format!("{rel} cannot be unpacked and reads as missing ({why})"),
-                );
+                self.warnings
+                    .borrow_mut()
+                    .warning(
+                        "odb.job.damaged-file",
+                        format!("{rel} cannot be unpacked and reads as missing ({why})"),
+                    )
+                    .about(rel);
                 None
             }
         }

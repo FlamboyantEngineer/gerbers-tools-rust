@@ -393,6 +393,8 @@ impl SetBudget {
             severity: ecad_model::Severity::Warning,
             message: gerber::SET_IS_FULL.to_owned(),
             line: None,
+            layer: None,
+            items: Vec::new(),
             count: 1,
             others: 0,
         });
@@ -675,7 +677,7 @@ impl<'a> SetReader<'a> {
                     "gerber.layers.duplicate-layer",
                     format!("{} and {first} both draw layer {layer:?}", art.name),
                 );
-                let note = note.in_file(art.path).on_layer(layer.key());
+                let note = note.in_file(art.path).on_layer(layer.key()).about(*first);
                 design.diagnostics.push(note);
             } else {
                 claimed.push((layer, art.name));
@@ -1674,8 +1676,8 @@ fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut 
         .push(Diagnostic::warning("gerber.layers.open-outline", message));
 }
 
-/// Turns warnings into diagnostics, one per kind. `subject` stands before their text: a layer, a
-/// step or a part of a job.
+/// Turns warnings of an ODB++ job into diagnostics, one per kind. `subject` stands before their
+/// text: a layer, a step or a part of the job.
 fn report(design: &mut Design, subject: &str, warnings: &[Warning]) {
     design
         .diagnostics
@@ -1693,6 +1695,8 @@ fn diagnostic(subject: &str, w: &Warning) -> Diagnostic {
     diagnostic.severity = w.severity;
     diagnostic.line = w.line;
     diagnostic.count = (w.count > 1).then(|| counted(w.count));
+    diagnostic.layer.clone_from(&w.layer);
+    diagnostic.items.clone_from(&w.items);
     diagnostic
 }
 

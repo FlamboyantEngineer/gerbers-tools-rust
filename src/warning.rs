@@ -6,7 +6,7 @@
 //! the [specification](https://github.com/FlamboyantEngineer/gerbers-tools-rust/blob/main/specs/DIAGNOSTICS.md).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ecad_model::Severity;
 use ecad_model::geometry::NM_PER_MIL;
@@ -14,6 +14,7 @@ use ecad_model::geometry::NM_PER_MIL;
 /// One kind of problem found while reading a file. Repeats of the same problem are merged into
 /// one entry with a count, so a file with a thousand identical defects yields one warning.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Warning {
     /// Diagnostic code: `gerber.<gerber|drill|layers|netlist>.<kebab-name>`, or
     /// `odb.<area>.<kebab-name>` for an ODB++ job.
@@ -25,6 +26,11 @@ pub struct Warning {
     /// The line of the first occurrence in the text of the file, counted from 1; `None` when no
     /// single line has it, such as a missing end.
     pub line: Option<u32>,
+    /// The layer of an ODB++ job it is about, by its name in the matrix.
+    pub layer: Option<String>,
+    /// What it names, each once, such as symbols, components or steps. All of them, also those
+    /// that the message leaves out.
+    pub items: Vec<String>,
     /// How many times it occurred (at least 1).
     pub count: usize,
     /// How many more problems of the same code, with other messages, were not kept.
@@ -42,6 +48,24 @@ impl Warning {
             text = format!("{text}; and {} more of this kind", self.others);
         }
         text
+    }
+
+    /// Adds a name to [`Warning::items`].
+    pub(crate) fn about(&mut self, item: &str) -> &mut Self {
+        self.items.push(item.to_owned());
+        self
+    }
+
+    /// Names the layer. When the warning stands for several, those after the first are items.
+    pub(crate) fn on_layer(&mut self, layer: &str) -> &mut Self {
+        match &self.layer {
+            None => self.layer = Some(layer.to_owned()),
+            Some(first) if first == layer => {}
+            Some(_) => {
+                self.about(layer);
+            }
+        }
+        self
     }
 }
 
@@ -67,6 +91,15 @@ impl Warnings {
         self.warn_repeated(code, message, 1);
     }
 
+    /// Records a warning and gives it to take what it is about.
+    pub(crate) fn warning(
+        &mut self,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> &mut Warning {
+        self.add(code, Severity::Warning, message.into(), 1)
+    }
+
     /// Records identical warnings for a skipped run without expanding it.
     pub(crate) fn warn_repeated(
         &mut self,
@@ -81,7 +114,12 @@ impl Warnings {
 
     /// Records an informational note.
     pub(crate) fn info(&mut self, code: &'static str, message: impl Into<String>) {
-        self.add(code, Severity::Info, message.into(), 1);
+        self.note(code, message);
+    }
+
+    /// Records an informational note and gives it to take what it is about.
+    pub(crate) fn note(&mut self, code: &'static str, message: impl Into<String>) -> &mut Warning {
+        self.add(code, Severity::Info, message.into(), 1)
     }
 
     /// Records an error.
@@ -89,12 +127,21 @@ impl Warnings {
         self.add(code, Severity::Error, message.into(), 1);
     }
 
-    fn add(&mut self, code: &'static str, severity: Severity, message: String, count: usize) {
+    fn add(
+        &mut self,
+        code: &'static str,
+        severity: Severity,
+        message: String,
+        count: usize,
+    ) -> &mut Warning {
         let kept = self.index.entry(code).or_default();
-        if let Some(&i) = kept.iter().find(|&&i| self.list[i].message == message) {
+        let known = kept.iter().find(|&&i| self.list[i].message == message);
+        let at = if let Some(&i) = known {
             self.list[i].count = self.list[i].count.saturating_add(count);
+            i
         } else if let Some(&last) = kept.last().filter(|_| kept.len() >= MAX_VARIANTS) {
             self.list[last].others = self.list[last].others.saturating_add(count);
+            last
         } else {
             kept.push(self.list.len());
             self.places.push(self.at);
@@ -103,14 +150,22 @@ impl Warnings {
                 severity,
                 message,
                 line: None,
+                layer: None,
+                items: Vec::new(),
                 count,
                 others: 0,
             });
-        }
+            self.list.len() - 1
+        };
+        &mut self.list[at]
     }
 
     /// The warnings in order of first occurrence.
-    pub(crate) fn into_vec(self) -> Vec<Warning> {
+    pub(crate) fn into_vec(mut self) -> Vec<Warning> {
+        for warning in &mut self.list {
+            let mut seen = HashSet::new();
+            warning.items.retain(|item| seen.insert(item.clone()));
+        }
         self.list
     }
 
@@ -119,7 +174,8 @@ impl Warnings {
     pub(crate) fn into_vec_of(mut self, text: &[u8]) -> Vec<Warning> {
         let mut places: Vec<(usize, &mut Warning)> = self
             .places
-            .into_iter()
+            .iter()
+            .copied()
             .zip(&mut self.list)
             .filter_map(|(at, warning)| Some((at?, warning)))
             .collect();
@@ -137,7 +193,7 @@ impl Warnings {
             from = at;
             warning.line = Some(line);
         }
-        self.list
+        self.into_vec()
     }
 }
 

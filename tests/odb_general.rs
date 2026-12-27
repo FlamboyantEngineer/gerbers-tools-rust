@@ -327,10 +327,12 @@ fn the_other_jobs_of_an_archive_are_named() {
     let d = read(None).unwrap();
     assert_eq!(pads(&d), 1);
     let several = d.diagnostics.iter().find(|x| x.code == "odb.job.several");
+    let several = several.unwrap();
     assert_eq!(
-        several.unwrap().message,
+        several.message,
         "job: there is more than one job; read the one in RevA, not RevB"
     );
+    assert_eq!(several.items, ["RevB"]);
     let limits = odb::Limits::default();
     let names = archive::entry_names("fab.zip", &zip(&files, ""), &limits).unwrap();
     let jobs = odb::find_jobs(&names);
@@ -378,9 +380,59 @@ fn the_steps_say_what_they_are() {
         d.design
             .diagnostics
             .iter()
-            .any(|x| { x.code == "odb.job.step" && x.message.contains("read `Board`") })
+            .any(|x| x.code == "odb.job.step" && x.items == ["Board", "Panel"])
     );
     source.clear();
     let gone = odb::job_steps(&jobs[0], &mut source, &options);
     assert!(matches!(gone, Err(Error::Unreadable(_))));
+}
+
+/// GT-DIAG-1.6: what a note is about is in its fields, with every name.
+#[test]
+fn notes_carry_their_layer_step_and_names() {
+    let rows = [
+        ("COMP_+_TOP", "COMPONENT", ""),
+        ("TOP", "SIGNAL", ""),
+        ("BOT", "SIGNAL", ""),
+        ("DRILL", "DRILL", "START_NAME=NONE\nEND_NAME=NONE"),
+    ];
+    let mut top = "UNITS=MM\n".to_owned();
+    for k in 0..9 {
+        writeln!(top, "${k} odd{k}").unwrap();
+    }
+    for k in 0..9 {
+        writeln!(top, "P {k} 1 {k} P 0 0").unwrap();
+    }
+    top.push_str("X 1\n");
+    let parts = "UNITS=MM\nCMP 0 2 2 0 M U1 P\nCMP 0 4 4 0 M U2 P\n";
+    let d = read(
+        &rows,
+        &[
+            ("layers/top/features", &top),
+            ("layers/comp_+_top/components", parts),
+            (
+                "layers/drill/features",
+                "UNITS=MM\n$0 r500\nP 5 5 0 P 0 0\n",
+            ),
+        ],
+    );
+    let of = |code: &str| {
+        let note = d.diagnostics.iter().find(|x| x.code == code).expect(code);
+        let items: Vec<&str> = note.items.iter().map(String::as_str).collect();
+        (note.layer.as_deref(), items, note.count)
+    };
+    let symbols: Vec<String> = (0..9).map(|k| format!("odd{k}")).collect();
+    let symbols = symbols.iter().map(String::as_str).collect();
+    assert_eq!(of("odb.symbols.unknown"), (None, symbols, Some(9)));
+    assert_eq!(
+        of("odb.features.unknown-record"),
+        (Some("TOP"), vec![], None)
+    );
+    assert_eq!(of("odb.drill.span"), (Some("DRILL"), vec![], None));
+    assert_eq!(of("odb.layers.missing"), (None, vec!["BOT"], None));
+    assert_eq!(
+        of("odb.components.mirror"),
+        (None, vec!["U1", "U2"], Some(2))
+    );
+    assert_eq!(of("odb.eda.missing"), (None, vec!["PCB"], None));
 }

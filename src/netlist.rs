@@ -21,7 +21,7 @@
 //! [`check`] returns what it found as a [`NetlistReport`]; the diagnostics are sentences about it.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ecad_model::board::{self, Board, Graphic, NetId, NetInterner};
 use ecad_model::geometry::{BBox, Contour, Coord, PathSegment, Shape};
@@ -390,10 +390,14 @@ pub(crate) fn check(
         .collect::<Vec<_>>()
         .join(", ");
     if netlists.len() > 1 {
-        diagnostics.push(Diagnostic::warning(
+        let note = Diagnostic::warning(
             "gerber.netlist.several",
             format!("{file}: more than one netlist; all are used"),
-        ));
+        );
+        let note = netlists
+            .iter()
+            .fold(note, |note, (name, _)| note.about(*name));
+        diagnostics.push(note);
     }
     let count = board.copper_layer_count.max(1);
     // Plated holes join the layers they cross.
@@ -645,7 +649,7 @@ pub(crate) fn check(
                     ranges.len()
                 ),
             )
-            .times(times(report.unplaced.len())),
+            .times(crate::counted(report.unplaced.len())),
         );
     }
 
@@ -715,7 +719,10 @@ pub(crate) fn check(
         let examples = nets
             .into_iter()
             .map(|nets| net_names(board, nets.iter().copied(), " | "));
-        diagnostics.push(
+        let named = report.split.iter().flat_map(|s| s.nets.iter().copied());
+        diagnostics.push(about_nets(
+            board,
+            named,
             Diagnostic::warning(
                 "gerber.netlist.split",
                 format!(
@@ -725,8 +732,8 @@ pub(crate) fn check(
                     first_names(examples.collect()).join("; ")
                 ),
             )
-            .times(times(report.split.len())),
-        );
+            .times(crate::counted(report.split.len())),
+        ));
     }
     if guessed + unsure > 0 {
         diagnostics.push(Diagnostic::info(
@@ -743,7 +750,10 @@ pub(crate) fn check(
             .shorts
             .iter()
             .map(|s| net_names(board, s.places.iter().map(|p| p.net), " + "));
-        diagnostics.push(
+        let places = report.shorts.iter().flat_map(|s| &s.places);
+        diagnostics.push(about_nets(
+            board,
+            places.map(|p| p.net),
             Diagnostic::warning(
                 "gerber.netlist.short",
                 format!(
@@ -754,8 +764,8 @@ pub(crate) fn check(
                 ),
             )
             .at(short.places[0].at)
-            .times(times(report.shorts.len())),
-        );
+            .times(crate::counted(report.shorts.len())),
+        ));
     }
     if board.negative_planes.is_empty() {
         let mut parts: HashMap<NetId, Vec<NetPlace>> = HashMap::new();
@@ -779,7 +789,9 @@ pub(crate) fn check(
             if more > 0 {
                 list = format!("{list} and {more} more");
             }
-            diagnostics.push(
+            diagnostics.push(about_nets(
+                board,
+                open.iter().map(|o| o.net),
                 Diagnostic::info(
                     "gerber.netlist.open",
                     format!(
@@ -788,8 +800,8 @@ pub(crate) fn check(
                         open.len()
                     ),
                 )
-                .times(times(open.len())),
-            );
+                .times(crate::counted(open.len())),
+            ));
         }
     } else {
         diagnostics.push(Diagnostic::info(
@@ -856,8 +868,11 @@ fn point_of(shape: &Shape) -> Point {
     }
 }
 
-fn times(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
+/// Names all the nets that a note is about, each once.
+fn about_nets(board: &Board, nets: impl Iterator<Item = NetId>, note: Diagnostic) -> Diagnostic {
+    let nets: BTreeSet<NetId> = nets.collect();
+    nets.into_iter()
+        .fold(note, |note, net| note.about(&board.nets[net].name))
 }
 
 /// The names of the nets of one example, in alphabetical order.
@@ -2047,6 +2062,13 @@ mod tests {
             .collect();
         assert_eq!(missing, [(Some("F"), mm(15.0, 9.0))]);
 
+        let about = |code: &str| {
+            let note = notes.iter().find(|d| d.code == code);
+            note.map(|d| d.items.len())
+        };
+        assert_eq!(about("gerber.netlist.short"), Some(2 * SHORTS as usize));
+        assert_eq!(about("gerber.netlist.split"), Some(2));
+        assert_eq!(about("gerber.netlist.open"), Some(1));
         let short = notes.iter().find(|d| d.code == "gerber.netlist.short");
         let short = short.unwrap();
         assert_eq!((short.count, short.at), (Some(20), Some(mm(0.0, 0.0))));

@@ -110,6 +110,7 @@
 | `odb.features.unknown-record` | warning | A record that is no feature |
 | `odb.job.damaged-file` | warning | A compressed file that cannot be unpacked |
 | `odb.job.panel` | note | A panel step; its copies are not read |
+| `odb.job.several` | warning | Other jobs beside the one read |
 | `odb.job.step` | note | Which of several steps was read |
 | `odb.job.too-large` | error | The compressed files, or the records of all files, pass their limit |
 | `odb.layers.misc` | note | Rows outside the board context not read |
@@ -181,8 +182,9 @@ diagnostic; an archive is refused.
 | Objects of the images of a set | 4 000 000, and one for 3 bytes of its files | `MAX_SET_ITEMS` |
 | Objects and segments of the images of a set | 20 000 000, and one for 3 bytes of its files | `MAX_SET_SEGMENTS` |
 
-- **1.1** Only `MAX_ITEMS`, `MAX_SEGMENTS`, `MAX_HOLES`, `MAX_UNPACKED` and `MAX_ENTRIES` are public. No limit can
-  be changed by the caller.
+- **1.1** `MAX_ITEMS`, `MAX_SEGMENTS`, `MAX_HOLES`, `MAX_UNPACKED` and `MAX_ENTRIES` are public. For an ODB++ job
+  the caller can set the bytes, files and records (`odb::Limits`, in `odb::Options`); the constants are its defaults.
+  No other limit can be changed.
 - **1.2** A set has limits of its own, because each of its files can stay within those of one file. The bytes count
   so that a set without repeats is never cut. Files past the limit keep their layer, with `gerber.gerber.limit` or
   `gerber.drill.limit`. A file is read only up to what the files before it left.

@@ -17,7 +17,7 @@ use ecad_model::{Design, Diagnostic};
 
 use super::parse::{self, Block, Comp, Eda, Feature, Features, Kind, Orient, SubnetKind, Units};
 use super::symbols::Std;
-use super::{Job, Quota};
+use super::{Job, Quota, Step};
 use crate::Error;
 use crate::aperture::{Budget, Exposed, Piece, convex_hull, pieces_cost, stadium};
 use crate::protection::{self, Mark, Marks};
@@ -46,10 +46,27 @@ const MAX_WEIGHT_OZ: f64 = 10.0;
 /// Most layer names one message gives.
 const MAX_NAMES: usize = 10;
 
-/// The steps named in the matrix, in column order.
-pub(crate) fn matrix_steps(matrix: &str, quota: &Quota) -> Vec<String> {
-    let (_, blocks) = parse::structured(matrix, quota);
-    block_steps(&blocks)
+/// The steps of the job, in the column order of its matrix.
+pub(crate) fn steps(job: &Job<'_>) -> Result<Vec<Step>, Error> {
+    job.intact(matrix(job).map(|blocks| {
+        let names = block_steps(&blocks);
+        let preferred = preferred_step(job, &names);
+        let step = |(i, name): (usize, String)| Step {
+            panel: is_panel(job, &name),
+            parts: has_parts(job, &name),
+            preferred: preferred == Some(i),
+            name,
+        };
+        names.into_iter().enumerate().map(step).collect()
+    }))
+}
+
+/// The blocks of the matrix.
+fn matrix(job: &Job<'_>) -> Result<Vec<Block>, Error> {
+    let text = job
+        .text(super::MATRIX)
+        .ok_or(Error::Matrix("matrix/matrix cannot be read"))?;
+    Ok(parse::structured(&text, &job.quota).1)
 }
 
 fn block_steps(blocks: &[Block]) -> Vec<String> {
@@ -242,25 +259,32 @@ fn choose_step(job: &Job<'_>, steps: &[String], options: &super::Options) -> Res
                 available: steps.to_vec(),
             });
     }
-    let with_data = |s: &String| {
-        let k = s.to_ascii_lowercase();
-        job.has(&format!("steps/{k}/eda/data"))
-            || job.has_dir(&format!("steps/{k}/layers/comp_+_top"))
-            || job.has_dir(&format!("steps/{k}/layers/comp_+_bot"))
-    };
-    let is_panel = |s: &String| {
-        let k = s.to_ascii_lowercase();
-        job.shared_text(&format!("steps/{k}/stephdr"))
-            .is_some_and(|t| t.contains("STEP-REPEAT"))
-    };
-    steps
-        .iter()
-        .find(|s| with_data(s) && !is_panel(s))
-        .or_else(|| steps.iter().find(|s| with_data(s)))
-        .or_else(|| steps.iter().find(|s| !is_panel(s)))
-        .or_else(|| steps.first())
-        .cloned()
+    preferred_step(job, steps)
+        .and_then(|i| steps.get(i).cloned())
         .ok_or(Error::Matrix("the matrix names no step"))
+}
+
+/// Whether a step has EDA data or components.
+fn has_parts(job: &Job<'_>, step: &str) -> bool {
+    let k = step.to_ascii_lowercase();
+    job.has(&format!("steps/{k}/eda/data"))
+        || job.has_dir(&format!("steps/{k}/layers/comp_+_top"))
+        || job.has_dir(&format!("steps/{k}/layers/comp_+_bot"))
+}
+
+/// Whether a step repeats others.
+fn is_panel(job: &Job<'_>, step: &str) -> bool {
+    job.shared_text(&format!("steps/{}/stephdr", step.to_ascii_lowercase()))
+        .is_some_and(|t| t.contains("STEP-REPEAT"))
+}
+
+/// The step that is read when the caller names none.
+fn preferred_step(job: &Job<'_>, steps: &[String]) -> Option<usize> {
+    let first = |wanted: &dyn Fn(&str) -> bool| steps.iter().position(|s| wanted(s));
+    first(&|s| has_parts(job, s) && !is_panel(job, s))
+        .or_else(|| first(&|s| has_parts(job, s)))
+        .or_else(|| first(&|s| !is_panel(job, s)))
+        .or_else(|| first(&|_| true))
 }
 
 /// Symbol geometry, cached by name.
@@ -808,7 +832,7 @@ fn span_of(
 }
 
 /// Up to [`MAX_NAMES`] names, and how many more there are.
-fn name_list(names: &[&str]) -> String {
+pub(super) fn name_list(names: &[&str]) -> String {
     let more = names.len().saturating_sub(MAX_NAMES);
     let list = names[..names.len() - more].join(", ");
     if more > 0 {
@@ -945,10 +969,7 @@ pub(crate) fn read(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let matrix = job
-        .text(super::MATRIX)
-        .ok_or(Error::Matrix("matrix/matrix cannot be read"))?;
-    let (_, blocks) = parse::structured(&matrix, &job.quota);
+    let blocks = matrix(job)?;
     let steps = block_steps(&blocks);
     let step = choose_step(job, &steps, options)?;
     if steps.len() > 1 && options.step.is_none() {
@@ -958,9 +979,7 @@ pub(crate) fn read(
         ));
     }
     let sdir = format!("steps/{}", step.to_ascii_lowercase());
-    if let Some(hdr) = job.shared_text(&format!("{sdir}/stephdr"))
-        && hdr.contains("STEP-REPEAT")
-    {
+    if is_panel(job, &step) {
         design.diagnostics.push(Diagnostic::info(
             "odb.job.panel",
             format!("step `{step}` repeats other steps (a panel); only its own features are read"),
@@ -980,8 +999,8 @@ pub(crate) fn read(
         same: HashMap::new(),
         warnings: Warnings::default(),
         placed_left: MAX_PLACED_SEGMENTS,
-        exposure_left: Budget::new(job.limits.exposure_vertices),
-        cuts_left: Budget::new(job.limits.exposure_vertices),
+        exposure_left: Budget::new(job.costs.exposure_vertices),
+        cuts_left: Budget::new(job.costs.exposure_vertices),
         user: HashSet::new(),
     };
 

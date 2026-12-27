@@ -11,7 +11,7 @@ use std::fmt;
 /// ```
 /// use gerber_tools::{Error, odb};
 ///
-/// let error = odb::steps(&[]).unwrap_err();
+/// let error = odb::steps(&[], &odb::Options::default()).unwrap_err();
 /// assert_eq!(error, Error::NotAJob);
 /// assert_eq!(error.to_string(), "not an ODB++ job: no matrix/matrix file");
 /// ```

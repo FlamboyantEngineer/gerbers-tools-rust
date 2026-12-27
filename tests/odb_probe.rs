@@ -4,7 +4,7 @@
 use gerber_tools::Error;
 use gerber_tools::odb::archive::unpack;
 use gerber_tools::odb::{
-    find_jobs, is_archive_name, is_job_archive, is_job_archive_in, is_job_file,
+    Limits, find_jobs, is_archive_name, is_job_archive, is_job_archive_in, is_job_file,
 };
 use std::cell::Cell;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
@@ -145,12 +145,12 @@ fn a_name_record_of_a_tar_holds_at_most_a_mebibyte() {
     };
     for kind in *b"Lx" {
         let fits = named(kind, MIB);
-        let files = unpack("a.tar", &fits).unwrap();
+        let files = unpack("a.tar", &fits, &Limits::default()).unwrap();
         assert_eq!(files, [(path.to_owned(), b"x".to_vec())]);
         assert!(probe(&fits).0);
 
         let long = named(kind, MIB + 1);
-        let error = unpack("a.tar", &long).unwrap_err();
+        let error = unpack("a.tar", &long, &Limits::default()).unwrap_err();
         assert!(matches!(error, Error::TooLarge(_)), "{error:?}");
         assert!(!probe(&long).0);
     }

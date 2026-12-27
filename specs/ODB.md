@@ -3,12 +3,12 @@
 Code: `src/odb/mod.rs` (the job), `parse.rs` (files), `symbols.rs` (standard symbols), `build.rs` (the
 board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb::is_job_archive`,
 `odb::is_job_archive_in`, `odb::is_odb_tree`, `odb::find_jobs`, `odb::is_job_file`, `odb::open_job`,
-`odb::open_archive`. Archives are in [ARCHIVES.md](ARCHIVES.md).
+`odb::open_archive`, `odb::job_steps`, `odb::archive_steps`. Archives are in [ARCHIVES.md](ARCHIVES.md).
 
 ## GT-ODB-1 The job
 
 - **1.1** A job is a set of paths with a `matrix/matrix` file, at the root or below one leading folder path
-  (the shortest one counts). Paths ignore case and may use `\`.
+  (the shortest one counts, the first of several). Paths ignore case and may use `\`. Only the folders of GT-ODB-1.6 are read.
 - **1.2** A file may be packed by gzip or `compress`, with the suffix `.z`, `.Z` or `.gz` or without one: its
   first bytes decide. A plain file wins over a packed one of the same name. A file that cannot be unpacked
   is missing for the reader, with `odb.job.damaged-file`.
@@ -27,6 +27,11 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   `odb.job.unreadable-file`, which says why; when it is the matrix, the job is an error (`Unreadable`).
   `open_archive` does the same for an archive.
 
+- **1.9** When there are more jobs than the one read, `odb.job.several` names their folders. One that the job keeps in
+  a folder of its own, such as `user` or `input`, is not named. `Options::root` picks a job by its
+  folder (`JobFiles::root`), in any case of letters; without a job there it is `NotAJob`. The jobs of an archive are listed by `find_jobs` over
+  `archive::entry_names`.
+
 ## GT-ODB-2 Step
 
 - **2.1** `Options::step` names the step, in any case of letters. Without it: the first step with `eda/data` or
@@ -35,6 +40,10 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   the note `odb.job.step` names them.
 - **2.2** A panel (a `STEP-REPEAT` in `stephdr`) is not expanded: only its own features are read, with the
   note `odb.job.panel`.
+
+- **2.3** `steps`, `job_steps` and `archive_steps` list the steps in matrix order for a tree in memory, a source of files and an
+  archive. A `Step` says whether it is a panel, whether it has `eda/data` or a component layer (`parts`), and whether
+  it is the one that 2.1 reads by itself (`preferred`).
 
 ## GT-ODB-3 Units
 

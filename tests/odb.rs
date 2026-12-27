@@ -569,7 +569,7 @@ fn reads_a_zip() {
     damaged[cd_offset as usize + 16] ^= 1;
     let refused = odb::archive::unpack("bad.zip", &damaged).unwrap_err();
     assert!(
-        matches!(&refused, Error::Archive(why) if why.contains("checksum")),
+        matches!(&refused, Error::Damaged(why) if why.contains("checksum")),
         "{refused:?}"
     );
     assert!(odb::is_job_archive("bad.zip", &damaged));

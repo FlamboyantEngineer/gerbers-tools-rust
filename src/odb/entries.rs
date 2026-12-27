@@ -43,14 +43,14 @@ fn refused(error: Error) -> io::Error {
 }
 
 fn damaged(why: impl Into<String>) -> io::Error {
-    refused(Error::Archive(why.into()))
+    refused(Error::Damaged(why.into()))
 }
 
 /// The error of an archive that is in memory, where reading itself cannot fail.
 fn archive_error(error: io::Error) -> Error {
     error
         .downcast::<Error>()
-        .unwrap_or_else(|e| Error::Archive(e.to_string()))
+        .unwrap_or_else(|e| Error::Damaged(e.to_string()))
 }
 
 /// The files of a tar or zip in memory, in archive order; none for other bytes.
@@ -547,7 +547,10 @@ fn zip_entries<R: Read + Seek>(
     source: &mut Source<R>,
     file: &mut impl FnMut(Entry) -> ControlFlow<()>,
 ) -> io::Result<()> {
-    let unsupported = || damaged("zip: ZIP64 archives are not supported");
+    let unsupported = || {
+        let why = "zip: ZIP64 archives are not supported".to_owned();
+        refused(Error::Unsupported(why))
+    };
     // The end of central directory record is in the last 64 KiB + 22 bytes.
     source.go_to(source.len.saturating_sub(65_557))?;
     let mut tail = Vec::new();

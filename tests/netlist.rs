@@ -9,9 +9,18 @@ use ecad_model::Board;
 use ecad_model::geometry::Shape;
 use ecad_model::layer::Layer;
 use gerber_tools::ipc356::{self, Units};
-use gerber_tools::{SourceFile, group_files, read_group, read_set};
+use gerber_tools::{SetOptions, SourceFile, group_files, open_group_with, read_group, read_set};
 use std::fmt::Write as _;
-use std::sync::Arc;
+
+/// The design of a group in memory, and the records of its netlists.
+fn read_with_points(files: &[SourceFile<'_>]) -> (ecad_model::Design, Vec<ipc356::TestPoint>) {
+    let paths: Vec<&str> = files.iter().map(|f| f.name).collect();
+    let groups = group_files(&paths, &mut |_: &str| Ok(None));
+    let find = |path: &str| files.iter().find(|f| f.name == path);
+    let mut source = |path: &str| Ok(find(path).map(|f| f.text.into()));
+    let set = open_group_with(&groups[0], &mut source, &SetOptions::default()).unwrap();
+    (set.design, set.points)
+}
 
 const DIR: &str = "tests/ipc356";
 const LONG: &str = "NET_LONG_NAME_EXCEEDING_14";
@@ -662,7 +671,7 @@ fn netlists_join_their_board_when_grouped() {
     .iter()
     .map(|s| (*s).to_owned())
     .collect();
-    let groups = group_files(&paths, |_| None);
+    let groups = group_files(&paths, &mut |_: &str| Ok(None));
     let docs = |dir: &str| {
         groups
             .iter()
@@ -693,7 +702,7 @@ fn netlists_join_their_board_when_grouped() {
     let job = r#"{"FilesAttributes":[
         {"Path":"board-F_Cu.gbr","FileFunction":"Copper,L1,Top"},
         {"Path":"board-B_Cu.gbr","FileFunction":"Copper,L2,Bot"}]}"#;
-    let groups = group_files(&paths, |_| Some(Arc::new(job.as_bytes().to_vec())));
+    let groups = group_files(&paths, &mut |_: &str| Ok(Some(job.as_bytes().to_vec())));
     assert_eq!(groups.len(), 1);
     assert!(groups[0].documents.contains(&"job/board.ipc".to_owned()));
     let texts = [
@@ -780,7 +789,7 @@ fn altium_groups_only_matching_sibling_outputs() {
         "other/Test Points/Fabrication Testpoint Report for Board_A.ipc",
     ]
     .map(str::to_owned);
-    let groups = group_files(&paths, |_| None);
+    let groups = group_files(&paths, &mut |_: &str| Ok(None));
     assert_eq!(groups.len(), 3, "{groups:?}");
     for (name, expected) in [("Board_A", &paths[..8]), ("B", &paths[8..12])] {
         let group = groups
@@ -908,7 +917,7 @@ fn kicad_x2_names_need_matching_copper_and_unambiguous_abbreviations() {
         let ipc = format!(
             "P  UNITS CUST 1\n327{short:<17}U1    -1          A01X+001000Y+001000\n{extra}999\n"
         );
-        gerber_tools::read_group_with_test_points(&[
+        read_with_points(&[
             SourceFile {
                 name: "test.gtl",
                 text: &top,
@@ -918,7 +927,6 @@ fn kicad_x2_names_need_matching_copper_and_unambiguous_abbreviations() {
                 text: &ipc,
             },
         ])
-        .unwrap()
     };
     for (full, short) in [
         ("Net-(D1-K)", "NET-(D1-K)"),
@@ -979,7 +987,7 @@ fn kicad_header_on_another_layer_does_not_alias_non_kicad_nets() {
     let top = LAND.replace("D10*", "%TF.GenerationSoftware,KiCad,Pcbnew,10*%D10*%");
     let bottom = LAND.replace("D10*", "%TF.GenerationSoftware,Other*%D10*%TO.N,Mixed*%");
     let ipc = "P  UNITS CUST 1\n327MIXED            J1    -1          A02X+001000Y+001000\n999\n";
-    let (d, points) = gerber_tools::read_group_with_test_points(&[
+    let (d, points) = read_with_points(&[
         SourceFile {
             name: "test.gtl",
             text: &top,
@@ -992,8 +1000,7 @@ fn kicad_header_on_another_layer_does_not_alias_non_kicad_nets() {
             name: "test.ipc",
             text: ipc,
         },
-    ])
-    .unwrap();
+    ]);
     assert_eq!(points[0].net.as_deref(), Some("MIXED"));
     assert!(
         d.diagnostics

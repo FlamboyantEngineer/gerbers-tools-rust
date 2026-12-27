@@ -1,13 +1,12 @@
 //! Finding the boards among many files.
 use gerber_tools::{SourceFile, group_files, read_group};
-use std::sync::Arc;
 
 const F: &str = "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
 const D: &str = "M48\nMETRIC\nT1C0.8\n%\nT1\nX1.0Y1.0\nM30\n";
 
 fn groups(paths: &[&str]) -> Vec<(String, usize)> {
     let paths: Vec<_> = paths.iter().map(|p| (*p).to_owned()).collect();
-    group_files(&paths, |_| None)
+    group_files(&paths, &mut |_: &str| Ok(None))
         .into_iter()
         .map(|g| (g.name, g.documents.len()))
         .collect()
@@ -128,7 +127,7 @@ fn a_file_the_job_describes_is_read_whatever_its_extension() {
         ("notes.md", "hello"),
     ];
     let paths = files.map(|(name, _)| name.to_owned());
-    let found = group_files(&paths, |_| Some(Arc::new(job.as_bytes().to_vec())));
+    let found = group_files(&paths, &mut |_: &str| Ok(Some(job.as_bytes().to_vec())));
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].documents, paths[..4]);
     let d = read_group(&files.map(|(name, text)| SourceFile { name, text })).unwrap();
@@ -147,17 +146,18 @@ fn many_boards_in_a_folder_are_found_fast() {
         })
         .collect();
     let start = std::time::Instant::now();
-    let with_jobs = group_files(&paths, |job| {
-        let stem = job.strip_prefix("o/")?.strip_suffix(".gbrjob")?;
+    let with_jobs = group_files(&paths, &mut |job: &str| {
+        let stem = job.strip_prefix("o/").unwrap();
+        let stem = stem.strip_suffix(".gbrjob").unwrap();
         let text = format!(r#"{{"FilesAttributes":[{{"Path":"{stem}-F_Cu.gbr"}}]}}"#);
-        Some(Arc::new(text.into_bytes()))
+        Ok(Some(text.into_bytes()))
     });
     let loose: Vec<_> = paths
         .iter()
         .filter(|p| !p.ends_with(".gbrjob"))
         .cloned()
         .collect();
-    let loose = group_files(&loose, |_| None);
+    let loose = group_files(&loose, &mut |_: &str| Ok(None));
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     assert_eq!(loose.len(), 2000);
     assert!(loose.iter().all(|g| g.documents.len() == 4));

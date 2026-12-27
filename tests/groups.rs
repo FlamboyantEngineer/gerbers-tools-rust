@@ -1,7 +1,24 @@
 //! Fabrication group discovery and loading using synthetic workspace files.
+use ecad_model::Design;
 use ecad_model::layer::{Layer, Side};
-use gerber_tools::{Error, SourceFile, group_files, read_group};
-use std::sync::Arc;
+use gerber_tools::ipc356::TestPoint;
+use gerber_tools::{
+    Error, GerberGroup, SetOptions, SourceFile, group_files, open_group_with, read_group,
+};
+
+/// The design of a group in memory, and the records of its netlists.
+fn read_with_points(files: &[SourceFile<'_>]) -> Result<(Design, Vec<TestPoint>), Error> {
+    let documents: Vec<String> = files.iter().map(|f| f.name.to_owned()).collect();
+    let group = GerberGroup {
+        path: documents[0].clone(),
+        name: String::new(),
+        documents,
+    };
+    let find = |path: &str| files.iter().find(|f| f.name == path);
+    let mut source = |path: &str| Ok(find(path).map(|f| f.text.into()));
+    let set = open_group_with(&group, &mut source, &SetOptions::default())?;
+    Ok((set.design, set.points))
+}
 
 fn names(files: &[&str]) -> Vec<String> {
     let mut names: Vec<_> = files.iter().map(|s| (*s).to_owned()).collect();
@@ -31,10 +48,10 @@ fn manifest_keeps_matching_altium_sibling_drills_and_test_points() {
         },
     ];
     let paths = files.map(|f| f.name.to_owned());
-    let groups = group_files(&paths, |_| Some(Arc::new(job.as_bytes().to_vec())));
+    let groups = group_files(&paths, &mut |_: &str| Ok(Some(job.as_bytes().to_vec())));
     assert_eq!(groups.len(), 1, "{groups:?}");
     assert_eq!(groups[0].documents, paths);
-    let (design, points) = gerber_tools::read_group_with_test_points(&files).unwrap();
+    let (design, points) = read_with_points(&files).unwrap();
     let board = design.board.unwrap();
     assert_eq!(board.holes.len(), 1);
     assert_eq!(points.len(), 1);
@@ -52,10 +69,10 @@ fn exact_board_stem_keeps_drills_out_of_a_shorter_job() {
         "amp_1_2-PTH.drl",
         "amp-front-in1.drl",
     ]);
-    let groups = group_files(&paths, |path| {
+    let groups = group_files(&paths, &mut |path: &str| {
         let stem = path.strip_suffix("-job.gbrjob").unwrap();
         let job = format!(r#"{{"FilesAttributes":[{{"Path":"{stem}-F_Cu.gbr"}}]}}"#);
-        Some(Arc::new(job.into_bytes()))
+        Ok(Some(job.into_bytes()))
     });
     assert_eq!(groups.len(), 2);
     for (stem, drill) in [("amp", "amp-front-in1.drl"), ("amp_1_2", "amp_1_2-PTH.drl")] {
@@ -88,9 +105,9 @@ fn job_preserves_layer_order_and_only_attaches_matching_drills() {
         {"Path":"ink.gbr","FileFunction":"Legend,Bot"}
     ]}"#;
     let mut reads = Vec::new();
-    let sets = group_files(&paths, |p| {
+    let sets = group_files(&paths, &mut |p: &str| {
         reads.push(p.to_owned());
-        Some(Arc::new(job.as_bytes().to_vec()))
+        Ok(Some(job.as_bytes().to_vec()))
     });
     assert_eq!(reads, ["fab/control-job.gbrjob"]);
     let group = sets.iter().find(|g| g.name == "control").unwrap();
@@ -142,11 +159,10 @@ fn job_preserves_layer_order_and_only_attaches_matching_drills() {
 fn a_job_cannot_claim_another_boards_netlist_by_fallback() {
     let mut paths = names(&["a.gbrjob", "a.gtl", "b.gbrjob", "b.gtl", "b.d356"]);
     let discover = |paths: &[String]| {
-        group_files(paths, |p| {
+        group_files(paths, &mut |p: &str| {
             let layer = p.replace(".gbrjob", ".gtl");
-            Some(Arc::new(
-                format!(r#"{{"FilesAttributes":[{{"Path":"{layer}"}}]}}"#).into_bytes(),
-            ))
+            let job = format!(r#"{{"FilesAttributes":[{{"Path":"{layer}"}}]}}"#);
+            Ok(Some(job.into_bytes()))
         })
     };
     for _ in 0..2 {
@@ -187,9 +203,12 @@ fn jobs_share_artwork_and_reject_unsafe_or_ambiguous_references() {
         {"Path":"../../safe.gto"},{"Path":"/safe.gto"},{"Path":"C:\\safe.gto"},
         {"Path":"../jobs/b.gbrjob"},{"Path":"README.txt"},{"Path":"./sub.gbr"},{}
     ]}"#;
-    let groups = group_files(&paths, |path| {
-        assert!(path.starts_with("jobs/"));
-        Some(Arc::new(job.to_vec()))
+    let groups = group_files(&paths, &mut |path: &str| {
+        assert!(
+            path.starts_with("jobs/") || path == "../bad.gbrjob",
+            "{path}"
+        );
+        Ok(path.starts_with("jobs/").then(|| job.to_vec()))
     });
     for name in ["jobs/a.gbrjob", "jobs/b.gbrjob"] {
         let group = groups.iter().find(|g| g.path == name).unwrap();
@@ -211,7 +230,7 @@ fn a_broken_job_does_not_claim_its_neighbors() {
             "no available",
         ),
     ] {
-        let sets = group_files(&paths, |_| Some(Arc::new(text.as_bytes().to_vec())));
+        let sets = group_files(&paths, &mut |_: &str| Ok(Some(text.as_bytes().to_vec())));
         assert_eq!(sets.len(), 2);
         assert!(sets.iter().any(|g| g.documents == ["broken.gbrjob"]));
         assert!(
@@ -252,7 +271,9 @@ fn loose_boards_group_by_repeated_stems_and_generic_files_by_folder() {
         files.push(format!("pair/sensor-{suffix}.gbr"));
     }
     files.sort();
-    let sets = group_files(&files, |_| panic!("discovery should not read artwork"));
+    let sets = group_files(&files, &mut |_: &str| {
+        panic!("discovery should not read artwork")
+    });
     assert_eq!(sets.len(), 4);
     for (name, count) in [("control", 3), ("misc", 1), ("sensor", 10), ("plots", 3)] {
         let set = sets.iter().find(|g| g.name == name).unwrap();
@@ -308,7 +329,7 @@ fn altium_drills_and_legacy_extensions_join_the_board() {
         "fab/notes.txt",
         "readme.txt",
     ]);
-    let sets = group_files(&paths, |_| None);
+    let sets = group_files(&paths, &mut |_: &str| Ok(None));
     assert_eq!(sets.len(), 1);
     let docs = &sets[0].documents;
     for name in [
@@ -337,7 +358,7 @@ fn orcad_layout_sets_are_one_board() {
         "out/board.AST",
         "out/board.tap",
     ]);
-    let sets = group_files(&paths, |_| None);
+    let sets = group_files(&paths, &mut |_: &str| Ok(None));
     assert_eq!(sets.len(), 1, "{sets:?}");
     let mut docs = sets[0].documents.clone();
     docs.sort();
@@ -395,7 +416,7 @@ fn job_attaches_layer_pair_drill_files() {
       {"Path":"board-In2_Cu.gbr","FileFunction":"Copper,L3,Inr"},
       {"Path":"board-B_Cu.gbr","FileFunction":"Copper,L4,Bot"},
       {"Path":"board-Edge_Cuts.gbr","FileFunction":"Profile,NP"}]}"#;
-    let sets = group_files(&paths, |_| Some(Arc::new(job.to_vec())));
+    let sets = group_files(&paths, &mut |_: &str| Ok(Some(job.to_vec())));
     let board = sets.iter().find(|g| g.name == "board").unwrap();
     for drill in [
         "out/board-PTH.drl",
@@ -440,13 +461,13 @@ fn board_names_ending_in_numbers_keep_their_drills() {
       {"Path":"amp_1_2-B_Cu.gbr","FileFunction":"Copper,L2,Bot"},
       {"Path":"amp_1_2-F_Mask.gbr","FileFunction":"SolderMask,Top"},
       {"Path":"amp_1_2-Edge_Cuts.gbr","FileFunction":"Profile"}]}"#;
-    let sets = group_files(&paths, |_| Some(Arc::new(job.to_vec())));
+    let sets = group_files(&paths, &mut |_: &str| Ok(Some(job.to_vec())));
     assert_eq!(sets.len(), 1, "{sets:?}");
     assert_eq!(sets[0].name, "amp_1_2");
     assert_eq!(sets[0].documents.len(), 8, "{sets:?}");
     // Without the job.
     paths.retain(|p| !p.ends_with(".gbrjob"));
-    let sets = group_files(&paths, |_| None);
+    let sets = group_files(&paths, &mut |_: &str| Ok(None));
     assert_eq!(sets.len(), 1, "{sets:?}");
     assert_eq!(sets[0].name, "amp_1_2");
     assert_eq!(sets[0].documents.len(), 7, "{sets:?}");
@@ -467,7 +488,7 @@ fn job_attaches_gerber_drill_files() {
     let job = r#"{"FilesAttributes":[
       {"Path":"board-F_Cu.gbr","FileFunction":"Copper,L1,Top"},
       {"Path":"board-Edge_Cuts.gbr","FileFunction":"Profile,NP"}]}"#;
-    let sets = group_files(&paths, |_| Some(Arc::new(job.as_bytes().to_vec())));
+    let sets = group_files(&paths, &mut |_: &str| Ok(Some(job.as_bytes().to_vec())));
     let group = sets
         .iter()
         .find(|g| g.path == "out/board-job.gbrjob")
@@ -540,7 +561,10 @@ fn group_errors_have_a_kind_and_convert_into_their_text() {
         Ok(())
     }
     let job = |name| SourceFile { name, text: "{" };
-    assert_eq!(read_group(&[]).unwrap_err(), Error::NoFiles);
+    assert_eq!(
+        read_group::<SourceFile<'_>>(&[]).unwrap_err(),
+        Error::NoFiles
+    );
     assert_eq!(text(&[]).unwrap_err(), "No fabrication files available");
     let two = [job("a.gbrjob"), job("b.gbrjob")];
     assert_eq!(read_group(&two).unwrap_err(), Error::MisplacedJob);
@@ -549,7 +573,7 @@ fn group_errors_have_a_kind_and_convert_into_their_text() {
         "Expected a single Gerber job as the first document"
     );
     let error = read_group(&two[..1]).unwrap_err();
-    assert!(matches!(error, Error::Manifest(_)), "{error:?}");
+    assert!(matches!(error, Error::Manifest { .. }), "{error:?}");
     assert_eq!(
         text(&two[..1]).unwrap_err(),
         "a.gbrjob must contain valid JSON"
@@ -586,7 +610,7 @@ fn layer_name_parts_are_no_part_of_the_board_name() {
             .iter()
             .flat_map(|board| [format!("{board}-B_Cu.gbr"), format!("{board}-{layer}.gbr")])
             .collect();
-        let groups = group_files(&paths, |_| None);
+        let groups = group_files(&paths, &mut |_: &str| Ok(None));
         let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, ["a", "b"], "{layer}");
     }

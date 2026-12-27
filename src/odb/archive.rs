@@ -59,7 +59,7 @@ pub fn decompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
 }
 
 fn damaged(why: impl Into<String>) -> Error {
-    Error::Archive(why.into())
+    Error::Damaged(why.into())
 }
 
 /// Why a compressed stream was not unpacked.
@@ -200,6 +200,9 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
                 "archive unpacks to more than {MAX_UNPACKED} bytes"
             )));
         }
+        if le16(bytes, entry.at + 6).is_some_and(|flags| flags & 1 == 1) {
+            return Err(Error::Unsupported(format!("zip: {name} needs a password")));
+        }
         let data = match packing.method {
             0 => raw.to_vec(),
             8 => {
@@ -208,7 +211,10 @@ fn unzip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
                     .map_err(|f| damaged(format!("zip: {name}: {}", f.text(entry.size))))?;
                 out.finish()
             }
-            m => return Err(damaged(format!("zip: {name} uses compression method {m}"))),
+            m => {
+                let why = format!("zip: {name} uses compression method {m}");
+                return Err(Error::Unsupported(why));
+            }
         };
         if data.len() != entry.size {
             return Err(bad());

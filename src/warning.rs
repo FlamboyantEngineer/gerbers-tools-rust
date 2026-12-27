@@ -1,7 +1,8 @@
 //! Problems found while reading one file, merged by kind.
 //!
 //! The readers of single files return [`Warning`]s. [`crate::read_set`] turns each into one
-//! diagnostic of the design, with the file name in front of [`Warning::text`]. All codes are in
+//! diagnostic of the design, with the file, the line and the count, and with the file name in front
+//! of [`Warning::text`] in the message. All codes are in
 //! the [specification](https://github.com/FlamboyantEngineer/gerbers-tools-rust/blob/main/specs/DIAGNOSTICS.md).
 
 use std::borrow::Cow;
@@ -21,6 +22,9 @@ pub struct Warning {
     pub severity: Severity,
     /// Message of the first occurrence.
     pub message: String,
+    /// The line of the first occurrence in the text of the file, counted from 1; `None` when no
+    /// single line has it, such as a missing end.
+    pub line: Option<u32>,
     /// How many times it occurred (at least 1).
     pub count: usize,
     /// How many more problems of the same code, with other messages, were not kept.
@@ -51,6 +55,10 @@ pub(crate) struct Warnings {
     list: Vec<Warning>,
     /// Where the entries of each code are in `list`, at most [`MAX_VARIANTS`].
     index: HashMap<&'static str, Vec<usize>>,
+    /// Where in the text the reader is; `None` where no place is to blame.
+    pub(crate) at: Option<usize>,
+    /// Where each entry of `list` first occurred.
+    places: Vec<Option<usize>>,
 }
 
 impl Warnings {
@@ -89,10 +97,12 @@ impl Warnings {
             self.list[last].others = self.list[last].others.saturating_add(count);
         } else {
             kept.push(self.list.len());
+            self.places.push(self.at);
             self.list.push(Warning {
                 code,
                 severity,
                 message,
+                line: None,
                 count,
                 others: 0,
             });
@@ -101,6 +111,29 @@ impl Warnings {
 
     /// The warnings in order of first occurrence.
     pub(crate) fn into_vec(self) -> Vec<Warning> {
+        self.list
+    }
+
+    /// [`Warnings::into_vec`] with the lines of their places in `text`, which ends lines with LF,
+    /// CR or both.
+    pub(crate) fn into_vec_of(mut self, text: &[u8]) -> Vec<Warning> {
+        let (mut line, mut from) = (1u32, 0);
+        // The reader only goes forward, so one pass finds them all.
+        for (warning, at) in self.list.iter_mut().zip(self.places) {
+            let Some(at) = at else {
+                continue;
+            };
+            for k in from..at.min(text.len()) {
+                let ends = match text[k] {
+                    b'\n' => true,
+                    b'\r' => text.get(k + 1) != Some(&b'\n'),
+                    _ => false,
+                };
+                line = line.saturating_add(u32::from(ends));
+            }
+            from = from.max(at);
+            warning.line = Some(line);
+        }
         self.list
     }
 }

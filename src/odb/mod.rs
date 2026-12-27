@@ -488,7 +488,7 @@ impl<'a> Job<'a> {
                 with_file(&mut **source.borrow_mut(), path, decoded).unwrap_or_else(|why| {
                     self.warnings
                         .borrow_mut()
-                        .error("odb.job.unreadable-file", why);
+                        .error("odb.job.unreadable-file", why.to_string());
                     None
                 })
             }
@@ -605,7 +605,7 @@ pub fn open_job(
 ) -> Result<Loaded, Error> {
     let mut source = Tracked::new(source);
     // Without its matrix there is no job: the caller learns why it cannot be read.
-    with_file(&mut source, &job.matrix, |_| ()).map_err(Error::Unreadable)?;
+    with_file(&mut source, &job.matrix, |_| ())?;
     let files = job.files.iter().map(|p| (p.as_str(), Contents::At(p)));
     let design = {
         let job = Job::of(files, Some(&mut source), Limits::default())?;
@@ -628,8 +628,7 @@ pub fn open_archive(
     let name = path.rsplit('/').next().unwrap_or(path);
     let design = with_file(&mut source, path, |bytes| {
         read_archive(name, bytes, options)
-    })
-    .map_err(Error::Unreadable)??;
+    })??;
     Ok(source.loaded(design))
 }
 

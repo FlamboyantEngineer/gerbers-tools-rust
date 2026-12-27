@@ -31,7 +31,8 @@ wants to look into a packed Gerber set.
 - **3.1** An archive unpacks to at most 1 GiB (`MAX_UNPACKED`) and 500 000 files (`MAX_ENTRIES`).
 - **3.2** The compressed files inside one ODB++ job share a further 1 GiB. Past it they read as missing, with the
   error diagnostic `odb.job.too-large`.
-- **3.3** A damaged or unsupported archive (`Error::Archive`), or one past a limit (`TooLarge`), is an error; no
+- **3.3** A damaged archive (`Error::Damaged`), one that is not supported (`Unsupported`: ZIP64, a password, another
+  method), or one past a limit (`TooLarge`), is an error; no
   part of it is returned. A tar cut inside a header is damaged, one without its end blocks is not.
 - **3.4** A long name or pax header of a tar holds at most 1 MiB (`MAX_NAME_RECORD`). An archive with a
   longer one is refused (`TooLarge`).

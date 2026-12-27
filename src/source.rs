@@ -2,19 +2,26 @@
 
 use ecad_model::files::SourceFiles;
 
+use crate::error::FileFault;
+
 /// Gives `take` the bytes of a file, without a copy of them.
 ///
 /// # Errors
 ///
-/// What to tell the user of a file that is missing or cannot be read.
+/// A file that is missing or cannot be read.
 pub(crate) fn with_file<T>(
     source: &mut dyn SourceFiles,
     path: &str,
     take: impl FnOnce(&[u8]) -> T,
-) -> Result<T, String> {
-    match source.read(path) {
-        Ok(Some(bytes)) => Ok(take(&bytes)),
-        Ok(None) => Err(format!("{path} is missing")),
-        Err(e) => Err(format!("{path} cannot be read: {e}")),
-    }
+) -> Result<T, FileFault> {
+    let (kind, reason) = match source.read(path) {
+        Ok(Some(bytes)) => return Ok(take(&bytes)),
+        Ok(None) => (None, String::new()),
+        Err(e) => (Some(e.kind()), e.to_string()),
+    };
+    Err(FileFault {
+        path: path.to_owned(),
+        kind,
+        reason,
+    })
 }

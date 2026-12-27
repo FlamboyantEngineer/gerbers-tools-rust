@@ -60,7 +60,7 @@ fn a_tar_cut_inside_a_header_is_damaged() {
     tar.extend(member("job/steps/pcb/layers/top/features", TOP, |_| {}));
     for cut in [1, 300, 511] {
         let r = archive::entry_names("job.tar", &tar[..first.len() + cut]);
-        assert!(matches!(r, Err(Error::Archive(_))), "{cut}: {r:?}");
+        assert!(matches!(r, Err(Error::Damaged(_))), "{cut}: {r:?}");
     }
     // An archive without its end blocks, or with a short one, is whole.
     for end in [0, 100] {

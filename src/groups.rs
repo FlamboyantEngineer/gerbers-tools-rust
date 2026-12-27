@@ -6,7 +6,7 @@ use crate::{
         NAME_SEPARATORS as SEP, altium_layer, from_words, is_board_image_extension,
         is_drill_extension, is_gerber_extension, is_job_extension, is_netlist_extension,
     },
-    source::{Lent, with_file},
+    source::with_file,
 };
 use ecad_model::files::{Loaded, SourceFiles, Tracked};
 use ecad_model::{Design, Diagnostic, Layer};
@@ -777,7 +777,7 @@ pub fn read_group_with_test_points(
 ///
 /// As [`read_group`], and when the job file or every document is missing or cannot be read.
 pub fn open_group(group: &GerberGroup, source: &mut dyn SourceFiles) -> Result<Loaded, Error> {
-    let mut source = Tracked::new(Lent(source));
+    let mut source = Tracked::new(source);
     let paths: Vec<&str> = group.documents.iter().map(String::as_str).collect();
     let plan = match paths.first() {
         Some(first) if is_job(first) => {

@@ -205,6 +205,15 @@ fn check_demo(d: &Design) {
     );
 }
 
+/// GT-ODB-7.9: only a host that wants routed lengths pays for them.
+#[test]
+fn lengths_are_measured_when_the_host_asks() {
+    let mut board = read_tree(&demo_files()).board.unwrap();
+    assert!(board.lengths.is_empty());
+    board.update_lengths();
+    assert!(!board.lengths.is_empty());
+}
+
 #[test]
 fn reads_a_file_tree() {
     check_demo(&read_tree(&demo_files()));

@@ -1,6 +1,6 @@
 //! Turns a parsed ODB++ step into an [`ecad_model`] board.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use ecad_model::board::{
@@ -1024,6 +1024,7 @@ pub(crate) fn read(
             "no eda/data in the step: copper has no nets and pins are not pads".to_owned(),
         );
     }
+    let has_eda = eda.is_some();
     let eda = eda.unwrap_or_default();
     let mut interner = NetInterner::new(&board);
     let net_ids: Vec<Option<NetId>> = eda
@@ -1551,6 +1552,7 @@ pub(crate) fn read(
     for h in free_holes {
         board.holes.push(hole_of(&h));
     }
+    open_vias(&mut board, &job.quota);
     for (name, layer) in &marks {
         let missed = protection::apply(layer, &mut board);
         if missed > 0 {
@@ -1563,6 +1565,9 @@ pub(crate) fn read(
     }
 
     read_profile(job, &sdir, job_units, &mut board, design);
+    if has_eda {
+        name_negative_planes(&mlayers, &tags, &mut board, design);
+    }
     let kicad = parse::get(&info_fields, "ODB_SOURCE") == Some("KiCad EDA");
     stackup(
         job,
@@ -1590,7 +1595,6 @@ pub(crate) fn read(
     }
     crate::report(design, "symbols", &symbols.warnings.into_vec());
     crate::report(design, &step, &warnings.into_vec());
-    board.update_lengths();
     design.board = Some(board);
     Ok(())
 }
@@ -1980,7 +1984,12 @@ fn add_component(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("value"))
         .map_or_else(|| c.part.clone(), |(_, v)| v.clone());
-    let mut properties: BTreeMap<String, String> = c.properties.into_iter().collect();
+    // System attributes start with a dot; the others are the user's own.
+    let own = c.attributes.iter().filter(|(k, _)| !k.starts_with('.'));
+    let mut properties: BTreeMap<String, String> = own
+        .map(|(k, v)| (k.clone(), v.clone().unwrap_or_else(|| "true".to_owned())))
+        .chain(c.properties)
+        .collect();
     if !c.part.is_empty() {
         properties.insert("part_name".to_owned(), c.part.clone());
     }
@@ -1991,6 +2000,11 @@ fn add_component(
     {
         properties.entry("description".to_owned()).or_insert(d);
     }
+    // A Boolean attribute that is set has no value.
+    let do_not_populate = c
+        .attributes
+        .iter()
+        .any(|(k, v)| k == ".no_pop" && v.as_deref() != Some("0"));
     let height = c
         .attributes
         .iter()
@@ -2009,6 +2023,7 @@ fn add_component(
         side,
         properties,
         height,
+        do_not_populate,
         uid: c.id,
         ..Component::default()
     };
@@ -2358,6 +2373,76 @@ fn add_vias(
     odd
 }
 
+/// How far the centre of a mask opening may lie from that of its via: 3 um, as files round
+/// differently.
+const CENTRED: f64 = 3_000.0;
+
+/// Sets the mask over the vias from the openings that the mask layers draw, in their order.
+fn open_vias(board: &mut Board, quota: &Quota) {
+    let grid = Grid::new(board.vias.iter().map(|v| v.position));
+    for g in board.graphics.iter().filter(|g| g.filled) {
+        let Layer::SolderMask(side) = g.layer else {
+            continue;
+        };
+        let outer = match side {
+            Side::Top => Layer::TOP_COPPER,
+            Side::Bottom => Layer::BOTTOM_COPPER,
+        };
+        let b = g.shape.bbox();
+        let near = grid.near(b.center(), b.width().max(b.height()) / 2 + 1, quota);
+        let mut contours = Vec::new();
+        for i in near {
+            let via = &mut board.vias[i];
+            if !via.span.contains(outer) {
+                continue;
+            }
+            let land = via
+                .diameter_on(outer)
+                .filter(|&d| d > 0)
+                .unwrap_or(via.drill);
+            let diameter = if let Shape::Circle { center, radius } = &g.shape {
+                let distance = center.distance(via.position);
+                if distance > *radius as f64 {
+                    continue;
+                }
+                if distance <= CENTRED {
+                    radius.saturating_mul(2)
+                } else {
+                    land
+                }
+            } else {
+                let Shape::Polygon(p) = &g.shape else {
+                    continue;
+                };
+                if contours.is_empty() {
+                    contours.extend(
+                        std::iter::once(&p.outline)
+                            .chain(&p.holes)
+                            .map(|c| c.flatten(1_000.0)),
+                    );
+                }
+                if !quota.work(contours.iter().map(Vec::len).sum()) {
+                    return;
+                }
+                let inside =
+                    |c: &Vec<Point>| ecad_model::outline::point_in_polygon(via.position, c);
+                if !contours.first().is_some_and(inside) || contours[1..].iter().any(inside) {
+                    continue;
+                }
+                land
+            };
+            let mask = &mut via.mask[side as usize];
+            *mask = match *mask {
+                _ if g.clear => ViaMask::Covered,
+                ViaMask::Open { diameter: before } => ViaMask::Open {
+                    diameter: diameter.max(before),
+                },
+                ViaMask::Covered => ViaMask::Open { diameter },
+            };
+        }
+    }
+}
+
 /// The board outline from the step profile.
 fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, design: &mut Design) {
     let Some(text) = job.text(&format!("{sdir}/profile")) else {
@@ -2405,6 +2490,59 @@ fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, desi
                 color: None,
             });
         }
+    }
+}
+
+/// Gives each negative copper layer with one plane net a zone of that net over the board. Its
+/// features are the gaps of the plane, so there is no copper that could hold the net.
+fn name_negative_planes(
+    layers: &[MLayer],
+    tags: &HashMap<&str, HashMap<usize, Tag>>,
+    board: &mut Board,
+    design: &mut Design,
+) {
+    let mut unnamed = Vec::new();
+    for l in layers {
+        let Some(layer) = l
+            .layer
+            .filter(|_| l.negative && l.class == Class::Copper && l.board)
+        else {
+            continue;
+        };
+        let nets: BTreeSet<NetId> = tags
+            .get(l.key.as_str())
+            .into_iter()
+            .flat_map(HashMap::values)
+            .filter(|t| t.role == Role::Plane)
+            .filter_map(|t| t.net)
+            .collect();
+        let (Some(&net), 1) = (nets.first(), nets.len()) else {
+            unnamed.push(format!("{} ({})", l.name, nets.len()));
+            continue;
+        };
+        for outline in &board.outlines {
+            board.zones.push(Zone {
+                layer,
+                net: Some(net),
+                outline: outline.clone(),
+                holes: board.cutouts.clone(),
+                fill: Vec::new(),
+                priority: 0,
+                keepout: None,
+                component: None,
+                name: None,
+            });
+        }
+    }
+    if !unnamed.is_empty() {
+        design.diagnostics.push(Diagnostic::info(
+            "odb.layers.negative-plane-net",
+            format!(
+                "negative planes get no net unless eda/data names exactly one; layers with the \
+                 number of nets named: {}",
+                unnamed.join(", ")
+            ),
+        ));
     }
 }
 

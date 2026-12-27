@@ -115,6 +115,15 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   `covering_front|back` hold a pad at each via that is closed that way. It is set as the `protection` of the via or
   plated hole there (within 3 µm); the first two only on those with the span of the layer. Pads at none give
   `odb.vias.no-hole-to-protect`. The layers are drawn too.
+- **7.7** The features of a negative copper layer are its gaps, so none can hold the net of the plane. When the
+  `PLN` subnets of `eda/data` name one net there, the layer gets a zone of that net without a fill, with the outline and the
+  openings of the board. With several nets (a split plane) or none it gets no zone, and the note
+  `odb.layers.negative-plane-net` names it.
+- **7.8** `Via::mask` comes from the filled features of the mask layer on each side the via reaches, in the order of
+  the file. A round opening centred on it (within 3 µm) gives its diameter, another one over its centre the
+  diameter of its land; a negative one covers it again. Without an opening the via is covered. Openings of
+  pads are drawings only: `Pad::mask` and `Pad::paste` are off, since setting them would draw each twice.
+- **7.9** `Board::lengths` is empty. A host that wants them calls `Board::update_lengths`.
 
 ## GT-ODB-8 Drills
 
@@ -135,13 +144,17 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 
 - **9.1** `CMP` records of the component layers give designator, position, rotation, side, footprint (the package
   name) and properties. The value is the property `VALUE`, else the part name; the part name is also the
-  property `part_name`. `.comp_height` gives the height.
+  property `part_name`. `.comp_height` gives the height, and a part with `.no_pop` is not fitted
+  (`Component::do_not_populate`), unless its value is 0.
 - **9.2** A record without a readable position is left out, with `odb.components.record`; later ones keep their
   numbers. `COMP_+_TOP` is the top and `COMP_+_BOT` the bottom, wherever their rows are.
 - **9.3** Packages of bottom parts are written as seen from below or from the top. The positions of the
   component's pins decide which; when they do not, the mirror flag does, and `odb.components.frame` warns when
   neither fits within 5 µm.
 - **9.4** Package outlines are drawn on the fabrication layer of the side. There are no 3D models.
+- **9.5** Attributes of a component whose name has no dot in front are the user's own. They become properties, with
+  the name in lower case and the value `true` when they have none. A `PRP` record of the same name wins. A
+  whole number that is also the index of a text is read as that text.
 
 ## GT-ODB-10 Outline and stack-up
 
@@ -166,4 +179,6 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 
 - Not read: `netlists/`, `bom`, `extents`, `wheels`, `forms`, `flows`, the job's fonts, and symbol attributes.
 - Panels are not expanded, routs are not holes, barcodes, negative text and resizing are not drawn.
+- Of the system attributes of components only `.comp_height` and `.no_pop` are read. `.comp_ignore` says that a
+  program may pass over a part, not that the part is left off the board.
 - Of closed vias, only KiCad's layer names are known, not how other programs write them.

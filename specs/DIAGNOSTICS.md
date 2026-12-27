@@ -113,6 +113,7 @@
 | `odb.job.step` | note | Which of several steps was read |
 | `odb.job.too-large` | error | The compressed files, or the records of all files, pass their limit |
 | `odb.layers.misc` | note | Rows outside the board context not read |
+| `odb.layers.negative-plane-net` | note | Negative planes for which `eda/data` names no net or several |
 | `odb.layers.negative-order` | note | Copper after a negative feature kept as graphics |
 | `odb.profile.empty` | warning | A profile without an outline |
 | `odb.profile.missing` | warning | No profile |

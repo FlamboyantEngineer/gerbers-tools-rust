@@ -576,6 +576,18 @@ fn reads_a_zip() {
 
     assert!(is_job("demo.zip", &out));
 
+    // GT-ARCHIVE-3.3: a password or another method is told apart from damage.
+    let cd = cd_offset as usize;
+    for (at, value, reason) in [(6, 1, "needs a password"), (cd + 10, 12, "method 12")] {
+        let mut other = out.clone();
+        other[at] = value;
+        let refused = odb::archive::unpack("other.zip", &other, &Limits::default()).unwrap_err();
+        assert!(
+            matches!(&refused, Error::Unsupported(why) if why.contains(reason)),
+            "{refused:?}"
+        );
+    }
+
     // G7-4: contents that do not match the checksum are refused; the names still read.
     let mut damaged = out.clone();
     damaged[cd_offset as usize + 16] ^= 1;
@@ -588,7 +600,6 @@ fn reads_a_zip() {
 
     // A damaged size in the directory must not bypass the unpacked-byte
     // limit or let a short inflate silently remove part of a layer.
-    let cd = cd_offset as usize;
     out[cd + 24..cd + 28].copy_from_slice(&(files[0].1.len() as u32 + 1).to_le_bytes());
     assert!(odb::archive::unpack("bad.zip", &out, &Limits::default()).is_err());
     out[cd + 10..cd + 12].copy_from_slice(&0u16.to_le_bytes());

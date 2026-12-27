@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, Shape, signed_area};
 use ecad_model::outline::point_in_polygon;
 
-use super::outline::{edges, joined};
+use super::outline::{edges, joined, with_holes_apart};
 use super::{Format, TOLERANCE};
 use crate::aperture::{Budget, MAX_HELD_VERTICES, Piece, merge_pieces};
 
@@ -74,11 +74,14 @@ pub(super) fn flash(
         return macro_of(polygons, origin, format).map(|m| (m, origin));
     }
     // A hole of one area must not cut another.
-    let pieces = polygons.iter().map(|p| {
-        let (outline, holes) = (p.outline.clone(), p.holes.clone());
-        (Piece::Outline { outline, holes }, true)
-    });
-    let merged = merge_pieces(pieces.collect(), &mut Budget::new(MAX_HELD_VERTICES))?;
+    let mut pieces = Vec::new();
+    for polygon in polygons {
+        pieces.extend(with_holes_apart(polygon)?.iter().map(|p| {
+            let (outline, holes) = (p.outline.clone(), p.holes.clone());
+            (Piece::Outline { outline, holes }, true)
+        }));
+    }
+    let merged = merge_pieces(pieces, &mut Budget::new(MAX_HELD_VERTICES))?;
     let mut apart: Vec<Polygon> = merged
         .into_iter()
         .map(|(piece, _)| match piece {

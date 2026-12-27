@@ -50,7 +50,9 @@ diagnostics. IPC-D-356, ODB++ and job files are not written.
 - **4.1** The order is zones, tracks, graphics, pads, vias, each in the order of the board. A clear graphic is written
   with clear polarity in its place, so it cuts what was drawn before it and nothing later.
 - **4.2** A filled area is a region. Its holes are joined to the outline by horizontal cut-ins, not cut with clear
-  polarity, which would also erase what lies in the hole. Holes have to lie inside the outline and apart.
+  polarity, which would also erase what lies in the hole. Where holes overlap or cross the outline, each place is cut
+  once: the areas that are left are written with lines in place of their curves. An area too complex for that (see the
+  limits of one boolean operation) is written as if its holes were apart, with `gerber.write.unchecked-holes`.
 - **4.3** Arcs stay arcs, in regions and in strokes. An arc whose centre the digits do not hold is a chain of lines.
 - **4.4** Lines, arcs and the edges of closed shapes are drawn with a round aperture. Bézier curves and ellipses are
   chains of lines.

@@ -150,6 +150,7 @@
 | --- | --- | --- |
 | `gerber.write.dashed-line` | warning | Dashed or dotted lines written as continuous ones |
 | `gerber.write.line-ending` | warning | Lines written without the figures at their ends |
+| `gerber.write.unchecked-holes` | warning | Areas too complex to find out whether their holes overlap |
 | `gerber.write.text` | warning | Texts left out |
 | `gerber.write.unfilled-zone` | warning | Zones without a stored fill left out |
 

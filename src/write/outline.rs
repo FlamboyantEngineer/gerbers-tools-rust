@@ -1,6 +1,13 @@
 //! Closed outlines as lists of edges, and holes joined to their outline by cut-ins.
 
-use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon, normalize_degrees};
+use std::borrow::Cow;
+
+use ecad_model::geometry::{
+    Contour, Coord, PathSegment, Point, Polygon, normalize_degrees, signed_area,
+};
+
+use super::TOLERANCE;
+use crate::aperture::{Budget, Piece, resolve_exposure};
 
 /// A line or an arc and where it starts.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -167,6 +174,41 @@ fn hole_edges(hole: &Contour, counter_clockwise: bool) -> Vec<Edge> {
     let first = (0..ring.len()).max_by_key(|&k| ring[k].from.x).unwrap_or(0);
     ring.rotate_left(first);
     ring
+}
+
+/// The areas that are left of a polygon where its holes overlap each other or cross its outline:
+/// their edges are lines. A polygon whose holes lie inside and apart stays as it is. `None` when
+/// finding that out takes too much work.
+pub(super) fn with_holes_apart(polygon: &Polygon) -> Option<Cow<'_, [Polygon]>> {
+    let whole = Cow::Borrowed(std::slice::from_ref(polygon));
+    if polygon.holes.is_empty() {
+        return Some(whole);
+    }
+    let piece = |outline: &Contour| Piece::Outline {
+        outline: outline.clone(),
+        holes: Vec::new(),
+    };
+    let pieces = std::iter::once((piece(&polygon.outline), true))
+        .chain(polygon.holes.iter().map(|hole| (piece(hole), false)))
+        .collect();
+    let left = resolve_exposure(pieces, &mut Budget::new(Budget::MAX_VERTICES))?;
+    let left: Vec<Polygon> = left
+        .into_iter()
+        .filter_map(|(piece, _)| match piece {
+            Piece::Outline { outline, holes } => Some(Polygon { outline, holes }),
+            Piece::Circle { .. } => None,
+        })
+        .collect();
+    let area = |c: &Contour| signed_area(&c.flatten(TOLERANCE)).abs();
+    let all = area(&polygon.outline);
+    let apart = all - polygon.holes.iter().map(area).sum::<f64>();
+    let found: f64 = left
+        .iter()
+        .map(|p| area(&p.outline) - p.holes.iter().map(area).sum::<f64>())
+        .sum();
+    // Whole nanometres give the same area again, but for the rounding of the sums.
+    let same = (found - apart).abs() < 1e6 + all * 1e-11;
+    Some(if same { whole } else { Cow::Owned(left) })
 }
 
 /// The outline of a polygon with its holes, joined by cut-ins: horizontal lines there and back

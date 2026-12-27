@@ -8,7 +8,7 @@ use ecad_model::board::{ComponentId, NetId};
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point, Polygon};
 
 use super::aperture::{self, Aperture};
-use super::outline::{edges, with_cut_ins};
+use super::outline::{edges, with_cut_ins, with_holes_apart};
 use super::{Format, TOLERANCE, Unit, WriteError, escape};
 
 /// What an object is, for its attributes.
@@ -36,6 +36,8 @@ pub(super) struct Plot<'a> {
     mode: u8,
     tag: Tag<'a>,
     pub(super) objects: usize,
+    /// Areas with too many corners to find out whether their holes overlap.
+    pub(super) unchecked: u32,
 }
 
 /// The number of the first aperture.
@@ -54,6 +56,7 @@ impl<'a> Plot<'a> {
             mode: 1,
             tag: Tag::default(),
             objects: 0,
+            unchecked: 0,
         }
     }
 
@@ -135,14 +138,19 @@ impl<'a> Plot<'a> {
     }
 
     fn region(&mut self, polygon: &Polygon, tag: Tag<'a>) -> Result<(), WriteError> {
-        let outline = with_cut_ins(polygon);
-        if outline.segments.is_empty() {
-            return Ok(());
+        let areas = with_holes_apart(polygon).unwrap_or_else(|| {
+            self.unchecked += 1;
+            std::slice::from_ref(polygon).into()
+        });
+        for outline in areas.iter().map(with_cut_ins) {
+            if outline.segments.is_empty() {
+                continue;
+            }
+            self.attributes(tag);
+            self.body.push_str("G36*\n");
+            self.path(&outline)?;
+            self.body.push_str("G37*\n");
         }
-        self.attributes(tag);
-        self.body.push_str("G36*\n");
-        self.path(&outline)?;
-        self.body.push_str("G37*\n");
         Ok(())
     }
 

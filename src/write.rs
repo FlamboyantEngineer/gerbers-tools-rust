@@ -252,6 +252,7 @@ pub fn layer(board: &Board, layer: Layer, options: &Options<'_>) -> Result<Writt
         omissions: Omissions::default(),
     };
     draw.all()?;
+    draw.omissions.unchecked = draw.plot.unchecked;
     let function = match options.function {
         Some(function) => function
             .split(',')
@@ -362,6 +363,7 @@ struct Omissions {
     unfilled: u32,
     dashes: u32,
     endings: u32,
+    unchecked: u32,
 }
 
 impl Omissions {
@@ -386,6 +388,12 @@ impl Omissions {
                 self.endings,
                 "gerber.write.line-ending",
                 "line(s) are drawn without the figures at their ends",
+            ),
+            (
+                self.unchecked,
+                "gerber.write.unchecked-holes",
+                "area(s) are too complex to find out whether their holes overlap; where they do, \
+                 the picture may be wrong",
             ),
         ]
         .into_iter()

@@ -671,6 +671,93 @@ fn holes_and_clear_objects_cut_only_what_they_should() {
     assert!((sweep + 250.0).abs() < 1e-4);
 }
 
+/// GT-WRITE-4.2: holes that overlap, lie in each other or cross the outline take their area away
+/// once, and can leave several areas.
+#[test]
+fn overlapping_holes_are_one_hole() {
+    let layer = Layer::TOP_COPPER;
+    let rect = |x: f64, y: f64, w: f64, h: f64| {
+        Contour::rect(Point::from_mm(x, y), Point::from_mm(x + w, y + h))
+    };
+    // The outline, the holes, and what is left: areas and square millimetres.
+    let cases = [
+        (
+            vec![rect(1.0, 1.0, 4.0, 4.0), rect(3.0, 3.0, 4.0, 4.0)],
+            1,
+            72.0,
+        ),
+        (
+            vec![rect(1.0, 1.0, 6.0, 6.0), rect(2.0, 2.0, 1.0, 1.0)],
+            1,
+            64.0,
+        ),
+        (vec![rect(2.0, 2.0, 2.0, 2.0); 2], 1, 96.0),
+        (vec![rect(8.0, 4.0, 4.0, 2.0)], 1, 96.0),
+        (
+            vec![rect(-1.0, 4.0, 7.0, 2.0), rect(5.0, 4.0, 7.0, 2.0)],
+            2,
+            80.0,
+        ),
+        (vec![rect(-1.0, -1.0, 12.0, 12.0)], 0, 0.0),
+        (
+            vec![rect(1.0, 1.0, 2.0, 2.0), rect(3.0, 1.0, 2.0, 2.0)],
+            1,
+            92.0,
+        ),
+    ];
+    for (holes, areas, left) in cases {
+        let what = format!("{holes:?}");
+        let mut board = Board::new(1);
+        let outline = rect(0.0, 0.0, 10.0, 10.0);
+        board.zones = vec![Zone {
+            fill: vec![Polygon {
+                outline: outline.clone(),
+                holes,
+            }],
+            ..Zone::new(layer, outline)
+        }];
+        let written = write_layer(&board, layer, &Options::default()).unwrap();
+        assert_eq!(
+            (written.objects, &written.diagnostics[..]),
+            (areas, &[][..])
+        );
+        let found = area(&Ink::of(&read_back("a-F_Cu.gbr", &written), layer)) / 1e12;
+        assert!((found - left).abs() < 1e-6, "{what}: {found} mm²");
+    }
+}
+
+/// GT-WRITE-4.2, 6.3: an area whose holes cross too often to combine is written as it is, and
+/// reported.
+#[test]
+fn holes_that_cannot_be_checked_are_reported() {
+    let layer = Layer::TOP_COPPER;
+    let square = Contour::rect(Point::ZERO, Point::from_mm(120.0, 120.0));
+    let bars = (0..600).flat_map(|k| {
+        let at = 1.0 + 0.15 * f64::from(k);
+        let (near, far) = (Point::from_mm(at, 0.5), Point::from_mm(at + 0.1, 119.5));
+        let turned = |p: Point| Point::new(p.y, p.x);
+        [
+            Contour::rect(near, far),
+            Contour::rect(turned(near), turned(far)),
+        ]
+    });
+    let mut board = Board::new(1);
+    board.zones = vec![Zone {
+        fill: vec![Polygon {
+            outline: square.clone(),
+            holes: bars.collect(),
+        }],
+        ..Zone::new(layer, square)
+    }];
+    let written = write_layer(&board, layer, &Options::default()).unwrap();
+    let codes: Vec<_> = written
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), d.count))
+        .collect();
+    assert_eq!(codes, [("gerber.write.unchecked-holes", Some(1))]);
+}
+
 /// GT-WRITE-4.4, 6.1: strokes of every shape, and lines without a width.
 #[test]
 fn every_shape_can_be_stroked() {

@@ -618,7 +618,7 @@ impl Reader {
                 self.current_protection = layers::via_type_from_function(f)
                     .map(|kind| ViaProtection::from_ipc4761(kind, Side::Top))
                     .unwrap_or_default();
-            } else if a.starts_with("TD") {
+            } else if matches!(a.trim_end_matches('*'), "TD" | "TD.APERFUNCTION") {
                 self.current_type = None;
                 self.current_protection = ViaProtection::default();
             }
@@ -1363,6 +1363,18 @@ mod review_tests {
         assert_eq!(d.holes.len(), 1);
         assert_eq!(d.holes[0].start, Point::new(125_000, 5_000));
         assert_eq!(codes(&d), ["gerber.drill.undeclared-format"]);
+    }
+
+    #[test]
+    fn deleting_an_unrelated_attribute_preserves_drill_plating_and_protection() {
+        let d = read(
+            "METRIC,TZ\n; #@! TA.AperFunction,Plated,PTH,ViaDrill,VII\n\
+            ; #@! TD.N\nT1C0.4\nX1000\n; #@! TD.AperFunction\nT2C0.6\nX2000\nM30\n",
+        );
+        assert_eq!(d.holes[0].plated, Some(true));
+        assert!(d.holes[0].protection.capped);
+        assert_eq!(d.holes[1].plated, None);
+        assert!(d.holes[1].protection.is_none());
     }
 
     #[test]

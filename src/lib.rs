@@ -595,8 +595,7 @@ impl<'a> SetReader<'a> {
                 && let Some(function) = art.function.as_deref()
                 && layers::is_drill_function(function)
             {
-                let plated = layers::plating_from_function(function)
-                    .or_else(|| layers::plating_from_name(art.name));
+                let plated = layers::plating_from_function(function);
                 let max_holes = budget.holes.min(excellon::MAX_HOLES);
                 let (holes, rest) = gerber_holes(items, plated, max_holes, &mut design, art.name);
                 budget.holes = budget.holes.saturating_sub(holes.len());
@@ -1057,12 +1056,14 @@ fn gerber_holes(
     let mut rest = Vec::new();
     let mut limited = false;
     let mut left_over = 0usize;
+    let name_plating = layers::plating_from_name(file);
     for it in items {
         if it.clear || limited || holes.len() >= max_holes {
             limited |= !it.clear;
             rest.push(it);
             continue;
         }
+        let plated = plated.or(it.plated).or(name_plating);
         // As in an Excellon file, a one-sided type is taken to mean the top.
         let protection = it
             .protection
@@ -1881,6 +1882,27 @@ mod set_tests {
         let b = set(&[("b-drl_map.gbr", &map)]).board.unwrap();
         assert!(b.holes.is_empty(), "{:?}", b.holes);
         assert_eq!(b.graphics.len(), 4);
+    }
+
+    #[test]
+    fn mixed_drill_apertures_keep_plating_on_repeats_slots_and_redefinition() {
+        let mixed = "%TF.FileFunction,MixedPlating,1,2*%%FSLAX35Y35*%%MOMM*%\
+            %TA.AperFunction,NonPlated,NPTH,ComponentDrill*%%ADD10C,0.6*%\
+            G04 #@! TA.AperFunction,Plated,PTH,ViaDrill,VII*%ADD11C,0.4*%\
+            %TD.AperFunction*%%SRX2Y1I5J0*%D10*X100000Y200000D03*\
+            D11*X200000D03*%SR*%D10*X300000D02*X400000D01*\
+            %ADD10C,0.5*%D10*X500000D03*M02*";
+        for (name, fallback) in [("holes-PTH.gbr", true), ("holes-NPTH.gbr", false)] {
+            let board = set(&[(name, mixed)]).board.unwrap();
+            let plating: Vec<_> = board.holes.iter().map(|h| h.drill.plated).collect();
+            assert_eq!(plating, [false, true, false, true, false, fallback]);
+            assert!(board.holes[3].protection.capped);
+            assert!(board.holes[4].drill.slot_length.is_some());
+            assert!(board.holes[5].protection.is_none());
+        }
+        let fixed = mixed.replace("MixedPlating", "Plated");
+        let board = set(&[("holes.gbr", &fixed)]).board.unwrap();
+        assert!(board.holes.iter().all(|h| h.drill.plated));
     }
 
     /// GT-DRILL-7.2: a file of plated and unplated holes gives holes too. Its name or a matching

@@ -133,6 +133,8 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   diameter of its land; a negative one covers it again. Without an opening the via is covered. Openings of
   pads are drawings only: `Pad::mask` and `Pad::paste` are off, since setting them would draw each twice.
 - **7.9** `Board::lengths` is empty. A host that wants them calls `Board::update_lengths`.
+- **7.10** Components and what is made from one feature have the `ID` of the record in `id`. A pad has that of its
+  uppermost land, or of its hole without one; a via that of its hole. Several areas of one feature have the same.
 
 ## GT-ODB-8 Drills
 
@@ -147,7 +149,9 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   `odb.drill.backdrill`.
 - **8.5** Rout layers are drawings, not holes or cut-outs. A rout is a tool path: whether it cuts out the board,
   an opening or a slot, on which side of the path the material goes and whether the wall is plated depend on
-  optional attributes and on conventions of the shop. Openings of the board come from the step profile.
+  optional attributes and on conventions of the shop. Openings of the board come from the step profile. A layer
+  that the model has no name for, such as this one or a document, has its `TYPE` in `LayerInfo::function`, with
+  `ADD_TYPE` behind a comma.
 
 ## GT-ODB-9 Components
 

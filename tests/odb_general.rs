@@ -436,3 +436,72 @@ fn notes_carry_their_layer_step_and_names() {
     );
     assert_eq!(of("odb.eda.missing"), (None, vec!["PCB"], None));
 }
+
+/// GT-ODB-8.5: a layer that the model has no name for says what the matrix calls it.
+#[test]
+fn a_layer_without_a_kind_of_its_own_keeps_its_type() {
+    let rows = [
+        ("TOP", "SIGNAL", ""),
+        ("MILL", "ROUT", ""),
+        ("NOTES", "DOCUMENT", "ADD_TYPE=FLEX_AREA"),
+    ];
+    let d = read(&rows, &[]);
+    let functions: Vec<_> = board(&d)
+        .layers
+        .iter()
+        .map(|l| (l.name.as_str(), l.function.as_deref()))
+        .collect();
+    assert_eq!(
+        functions,
+        [
+            ("TOP", None),
+            ("MILL", Some("ROUT")),
+            ("NOTES", Some("DOCUMENT,FLEX_AREA")),
+            ("profile", None)
+        ]
+    );
+}
+
+/// GT-ODB-7.10: the items of a job have the ids that its records have.
+#[test]
+fn items_have_the_ids_of_their_records() {
+    let rows = [
+        ("COMP_+_TOP", "COMPONENT", ""),
+        ("TOP", "SIGNAL", ""),
+        ("BOT", "SIGNAL", ""),
+        ("DRILL", "DRILL", ""),
+    ];
+    let top = "UNITS=MM\n$0 r1000\n$1 r200\nP 2 2 0 P 0 0;;ID=p1\nP 5 5 0 P 0 0;;ID=v-top\n\
+               L 2 2 5 5 1 P 0;;ID=t1\nS P 0;;ID=z1\nOB 6 6 I\nOS 6 7\nOS 7 7\nOS 6 6\nOE\nSE\n";
+    let bottom = "UNITS=MM\n$0 r1000\nP 5 5 0 P 0 0;;ID=v-bot\nP 8 2 0 N 0 0;;ID=g1\n";
+    let drill = "UNITS=MM\n$0 r300\nP 5 5 0 P 0 0;;ID=v1\nP 9 9 0 P 0 0;;ID=h1\n";
+    let eda = "UNITS=MM\nLYR top bot drill\nNET GND\nSNT TOP T 0 0\nFID C 0 0\nSNT VIA\n\
+               FID C 0 1\nFID C 1 0\nFID H 2 0\nSNT TRC\nFID C 0 2\nFID C 0 3\n\
+               PKG ONE 1 0 0 1 1\nPIN 1 T 0 0 0 E S\n";
+    let parts = "UNITS=MM\nCMP 0 2 2 0 N U1 P ;;ID=c1\nTOP 0 2 2 0 N 0 0 1\n";
+    let d = read(
+        &rows,
+        &[
+            ("eda/data", eda),
+            ("layers/top/features", top),
+            ("layers/bot/features", bottom),
+            ("layers/drill/features", drill),
+            ("layers/comp_+_top/components", parts),
+        ],
+    );
+    let b = board(&d);
+    let id = |id: &Option<String>| id.clone().unwrap_or_default();
+    let cleared = b.graphics.iter().find(|g| g.clear).unwrap();
+    assert_eq!(
+        [
+            id(&b.components[0].id),
+            id(&b.pads[0].id),
+            id(&b.vias[0].id),
+            id(&b.tracks[0].id),
+            id(&b.zones[0].id),
+            id(&cleared.id),
+            id(&b.holes[0].id),
+        ],
+        ["c1", "p1", "v1", "t1", "z1", "g1", "h1"]
+    );
+}

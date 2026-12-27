@@ -109,6 +109,8 @@ struct MLayer {
     start: Option<String>,
     end: Option<String>,
     add_type: String,
+    /// `TYPE`, with `ADD_TYPE` behind a comma, for a layer the model has no name for.
+    function: String,
     /// `DIELECTRIC_TYPE`.
     kind: Option<DielectricKind>,
     /// `DIELECTRIC_NAME`: the material.
@@ -144,6 +146,11 @@ fn matrix_layers(blocks: &[Block], board: &mut Board) -> Vec<MLayer> {
         .iter()
         .filter_map(|(_, b)| {
             let name = b.get("NAME")?.to_owned();
+            let kinds = ["TYPE", "ADD_TYPE"].into_iter().filter_map(|k| b.get(k));
+            let kinds: Vec<String> = kinds
+                .filter(|k| !k.is_empty())
+                .map(str::to_ascii_uppercase)
+                .collect();
             let nonempty = |k: &str| {
                 b.get(k)
                     .filter(|v| !v.is_empty())
@@ -161,6 +168,7 @@ fn matrix_layers(blocks: &[Block], board: &mut Board) -> Vec<MLayer> {
                     .is_some_and(|p| p.eq_ignore_ascii_case("NEGATIVE")),
                 start: nonempty("START_NAME"),
                 end: nonempty("END_NAME"),
+                function: kinds.join(","),
                 add_type: b.get("ADD_TYPE").unwrap_or("").to_ascii_uppercase(),
                 kind: match b.get("DIELECTRIC_TYPE").map(str::to_ascii_uppercase) {
                     Some(k) if k == "CORE" => Some(DielectricKind::Core),
@@ -226,9 +234,10 @@ fn matrix_layers(blocks: &[Block], board: &mut Board) -> Vec<MLayer> {
             && !board.layers.iter().any(|i| i.layer == layer)
         {
             board.layers.push(LayerInfo {
-                layer,
-                name: l.name.clone(),
-                color: None,
+                function: matches!(layer, Layer::User(_))
+                    .then(|| l.function.clone())
+                    .filter(|f| !f.is_empty()),
+                ..LayerInfo::new(layer, l.name.clone())
             });
         }
         if l.negative
@@ -769,6 +778,8 @@ struct Land {
     shape: PadShape,
     size: Size,
     rotation: f64,
+    /// The `ID` of its feature.
+    id: Option<String>,
 }
 
 /// A drilled feature.
@@ -779,6 +790,8 @@ struct Drilled {
     diameter: Coord,
     plated: bool,
     span: Option<LayerSpan>,
+    /// The `ID` of its feature.
+    id: Option<String>,
 }
 
 impl Drilled {
@@ -1261,6 +1274,7 @@ pub(crate) fn read(
                         diameter: d,
                         plated,
                         span,
+                        id: feature_id(item, &job.quota),
                     }
                 }),
                 Kind::Line { start, end, symbol } => width(*symbol).map(|d| Drilled {
@@ -1269,6 +1283,7 @@ pub(crate) fn read(
                     diameter: d,
                     plated,
                     span,
+                    id: feature_id(item, &job.quota),
                 }),
                 _ => {
                     warnings.warn(
@@ -1420,7 +1435,8 @@ pub(crate) fn read(
                             // Drawn in file order, where the negative features erase it.
                             Some(CutLand::Gone) | None => None,
                         };
-                        if let Some(land) = land {
+                        if let Some(mut land) = land {
+                            land.id = feature_id(item, &job.quota);
                             let e = pin_lands.entry((c, p)).or_insert((net, Vec::new()));
                             e.1.push(land);
                             continue;
@@ -1439,7 +1455,8 @@ pub(crate) fn read(
                             }
                             Some(CutLand::Gone) | None => None,
                         };
-                        if let Some(land) = land {
+                        if let Some(mut land) = land {
+                            land.id = feature_id(item, &job.quota);
                             via_lands
                                 .entry(v)
                                 .or_insert_with(|| (net, Vec::new()))
@@ -1460,6 +1477,7 @@ pub(crate) fn read(
                                 },
                                 net,
                                 component: pin_component(tag),
+                                id: feature_id(item, &job.quota),
                             });
                             continue;
                         }
@@ -1482,6 +1500,7 @@ pub(crate) fn read(
                                 shape: arc_shape(*start, *end, *center, *cw),
                                 net,
                                 component: pin_component(tag),
+                                id: feature_id(item, &job.quota),
                             });
                             continue;
                         }
@@ -1498,6 +1517,7 @@ pub(crate) fn read(
                                 keepout: None,
                                 component: None,
                                 name: None,
+                                id: feature_id(item, &job.quota),
                             });
                         }
                         continue;
@@ -1720,6 +1740,7 @@ fn land_of(
                     shape,
                     size,
                     rotation,
+                    id: None,
                 });
             }
             // Free-form: the pieces in the pad's own frame (mirror only; the rotation is the
@@ -1778,6 +1799,7 @@ fn custom_land(layer: Layer, at: Point, rotation: f64, polygons: Vec<Polygon>) -
         shape: PadShape::Custom { polygons },
         size: Size::new(b.width(), b.height()),
         rotation,
+        id: None,
     })
 }
 
@@ -1804,7 +1826,10 @@ fn land_graphic(board: &mut Board, land: &Land, net: Option<NetId>) {
             land.rotation,
             false,
         );
-        board.graphics.push(filled(land.layer, shape, net, false));
+        board.graphics.push(Graphic {
+            id: land.id.clone(),
+            ..filled(land.layer, shape, net, false)
+        });
     }
 }
 
@@ -1821,6 +1846,7 @@ fn filled(layer: Layer, shape: Shape, net: Option<NetId>, clear: bool) -> Graphi
         net,
         clear,
         keepout: None,
+        id: None,
     }
 }
 
@@ -1856,34 +1882,38 @@ fn emit(
     net: Option<NetId>,
 ) {
     let clear = item.negative;
+    let job = symbols.job;
+    let id = || feature_id(item, &job.quota);
     match &item.kind {
-        Kind::Line { start, end, symbol } => match Symbols::std(f, *symbol)
-            .and_then(Std::line_width)
-        {
-            Some((w, false)) => board.graphics.push(Graphic {
-                layer,
-                shape: Shape::Line {
-                    start: *start,
-                    end: *end,
-                },
-                stroke: Stroke {
-                    width: w,
-                    ..Stroke::default()
-                },
-                filled: false,
-                component: None,
-                net,
-                clear,
-                keepout: None,
-            }),
-            Some((w, true)) => {
-                let p = stroke_outline(*start, *end, w, true);
-                board
-                    .graphics
-                    .push(filled(layer, Shape::Polygon(piece_polygon(&p)), net, clear));
+        Kind::Line { start, end, symbol } => {
+            match Symbols::std(f, *symbol).and_then(Std::line_width) {
+                Some((w, false)) => board.graphics.push(Graphic {
+                    layer,
+                    shape: Shape::Line {
+                        start: *start,
+                        end: *end,
+                    },
+                    stroke: Stroke {
+                        width: w,
+                        ..Stroke::default()
+                    },
+                    filled: false,
+                    component: None,
+                    net,
+                    clear,
+                    keepout: None,
+                    id: id(),
+                }),
+                Some((w, true)) => {
+                    let p = stroke_outline(*start, *end, w, true);
+                    board.graphics.push(Graphic {
+                        id: id(),
+                        ..filled(layer, Shape::Polygon(piece_polygon(&p)), net, clear)
+                    });
+                }
+                None => warn_line_symbol(f, *symbol, warnings),
             }
-            None => warn_line_symbol(f, *symbol, warnings),
-        },
+        }
         Kind::Arc {
             start,
             end,
@@ -1907,6 +1937,7 @@ fn emit(
                 net,
                 clear,
                 keepout: None,
+                id: id(),
             });
         }
         Kind::Pad {
@@ -1931,14 +1962,18 @@ fn emit(
                     Piece::Circle { center, radius } => Shape::Circle { center, radius },
                     p @ Piece::Outline { .. } => Shape::Polygon(piece_polygon(&p)),
                 };
-                board.graphics.push(filled(layer, shape, net, clear));
+                board.graphics.push(Graphic {
+                    id: id(),
+                    ..filled(layer, shape, net, clear)
+                });
             }
         }
         Kind::Surface(polys) => {
             for p in polys {
-                board
-                    .graphics
-                    .push(filled(layer, Shape::Polygon(p.clone()), net, clear));
+                board.graphics.push(Graphic {
+                    id: id(),
+                    ..filled(layer, Shape::Polygon(p.clone()), net, clear)
+                });
             }
         }
         // The model can only draw such a text cut out of a filled box, which would add copper.
@@ -1976,6 +2011,7 @@ fn emit(
                 component: None,
                 knockout: false,
                 frame: None,
+                id: id(),
             });
         }
         Kind::Barcode => {
@@ -2094,6 +2130,7 @@ fn add_component(
         properties,
         height,
         do_not_populate,
+        id: c.id.clone(),
         uid: c.id,
         ..Component::default()
     };
@@ -2117,6 +2154,7 @@ fn add_component(
                 net: None,
                 clear: false,
                 keepout: None,
+                id: None,
             });
         }
         if !board
@@ -2124,14 +2162,12 @@ fn add_component(
             .iter()
             .any(|l| l.layer == Layer::Fabrication(side))
         {
-            board.layers.push(LayerInfo {
-                layer: Layer::Fabrication(side),
-                name: format!(
-                    "package outlines ({})",
-                    if bottom { "bottom" } else { "top" }
-                ),
-                color: None,
-            });
+            let name = format!(
+                "package outlines ({})",
+                if bottom { "bottom" } else { "top" }
+            );
+            let layer = Layer::Fabrication(side);
+            board.layers.push(LayerInfo::new(layer, name));
         }
     }
     board.components.push(component);
@@ -2336,7 +2372,12 @@ fn push_pad(
         }
     }
     board.pads.push(Pad {
-        id: None,
+        id: match (group.first(), hole) {
+            (Some(land), _) => land.id.clone(),
+            (None, Some(hole)) => hole.id.clone(),
+            (None, None) => None,
+        },
+        function: None,
         component: Some(component),
         number: number.to_owned(),
         kind,
@@ -2378,13 +2419,19 @@ fn drill_of(h: &Drilled, position: Point, rotation: f64) -> Drill {
     }
 }
 
+/// A copy of the `ID` of a feature.
+fn feature_id(item: &Feature, quota: &Quota) -> Option<String> {
+    quota.copy(item.attrs.id.as_deref()?)
+}
+
 fn hole_of(h: &Drilled) -> Hole {
     let position = h.center();
     Hole {
         position,
         drill: drill_of(h, position, 0.0),
         span: h.span,
-        protection: ViaProtection::default(),
+        id: h.id.clone(),
+        ..Hole::default()
     }
 }
 
@@ -2433,6 +2480,8 @@ fn add_vias(
             mask: [ViaMask::Covered; 2],
             layer_diameters,
             protection: ViaProtection::default(),
+            component: None,
+            id: h.id.clone(),
         });
     }
     for (i, l) in lands.iter().enumerate() {
@@ -2551,14 +2600,13 @@ fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, desi
                 net: None,
                 clear: false,
                 keepout: None,
+                id: None,
             });
         }
         if !board.layers.iter().any(|l| l.layer == Layer::BoardOutline) {
-            board.layers.push(LayerInfo {
-                layer: Layer::BoardOutline,
-                name: "profile".to_owned(),
-                color: None,
-            });
+            board
+                .layers
+                .push(LayerInfo::new(Layer::BoardOutline, "profile"));
         }
     }
 }
@@ -2601,6 +2649,7 @@ fn name_negative_planes(
                 keepout: None,
                 component: None,
                 name: None,
+                id: None,
             });
         }
     }

@@ -48,7 +48,7 @@ comes before all this ([SETS.md](SETS.md)). Drill holes are in
 - **2.3** The side is `Top`, `Bot` or `Bottom` in any field; without one, the top.
 - **2.4** Other functions (`Vcut`, `Rout`, `Viafill`, `Other`, …) name no layer. Unless the file name does, the file
   goes on a user layer with the note `gerber.layers.unmapped-function`, which names the function. Those of closed vias (GT-LAYER-8) get a user
-  layer of their own without a note.
+  layer of their own without a note. `LayerInfo::function` of the board has the function as it was read.
 
 ## GT-LAYER-3 Layer from the file name
 

@@ -320,3 +320,31 @@ fn a_problem_has_its_file_and_line() {
     assert_eq!(cut.design.diagnostics[0].code, "gerber.gerber.no-end");
     assert_eq!(cut.design.diagnostics[0].line, None);
 }
+
+/// GT-LAYER-2.4, GT-WRITE-2.2: what a layer is for stays with it, and comes back when the layer is
+/// written.
+#[test]
+fn a_layer_keeps_a_function_that_the_model_has_no_layer_for() {
+    let file = |function: &str| {
+        format!(
+            "%TF.FileFunction,{function}*%%FSLAX46Y46*%%MOMM*%%ADD10C,0.2*%D10*X0Y0D02*X9000000D01*M02*"
+        )
+    };
+    let functions = |board: &ecad_model::Board| -> Vec<Option<String>> {
+        board.layers.iter().map(|l| l.function.clone()).collect()
+    };
+    let (cut, copper) = (file("Vcut,Top"), file("Copper,L1,Top"));
+    let set = read(
+        &[("a.gbr", &cut), ("b.gbr", &copper)],
+        &SetOptions::default(),
+    );
+    let board = set.design.board.unwrap();
+    assert_eq!(functions(&board), [Some("Vcut,Top".to_owned()), None]);
+    let options = gerber_tools::write::Options::default();
+    let written = gerber_tools::write::layer(&board, board.layers[0].layer, &options).unwrap();
+    assert!(written.text.contains("%TF.FileFunction,Vcut,Top*%"));
+    let mut other = board.clone();
+    other.layers[0].function = Some("ROUT".to_owned());
+    let written = gerber_tools::write::layer(&other, board.layers[0].layer, &options).unwrap();
+    assert!(written.text.contains("%TF.FileFunction,OtherDrawing,"));
+}

@@ -648,14 +648,19 @@ impl<'a> SetReader<'a> {
             .find_map(|v| job::generator(v.iter().map(String::as_str)))
             .or_else(|| job.generator.clone());
         number_inner_layers(&mut artwork, &mut design);
-        let mut listed: Vec<(usize, Layer, &str)> = artwork
+        // The function says more than the layer when it names none.
+        let unnamed = |f: &&str| layers::from_file_function(f).is_none();
+        let mut listed: Vec<(usize, Layer, &str, Option<&str>)> = artwork
             .iter()
-            .map(|a| (a.order, a.layer, a.name))
-            .chain(drill_files.iter().map(|&(o, n)| (o, Layer::Drill, n)))
+            .map(|a| {
+                let function = a.function.as_deref().map(str::trim).filter(unnamed);
+                (a.order, a.layer, a.name, function)
+            })
+            .chain(drill_files.iter().map(|&(o, n)| (o, Layer::Drill, n, None)))
             .collect();
         listed.sort_by_key(|l| l.0);
-        for (_, layer, name) in listed {
-            push_layer(&mut board, layer, name);
+        for (_, layer, name, function) in listed {
+            push_layer(&mut board, layer, name, function);
         }
 
         let mut interner = NetInterner::new(&board);
@@ -771,6 +776,7 @@ impl<'a> SetReader<'a> {
                     net,
                     clear: it.clear,
                     keepout: None,
+                    id: None,
                 });
             }
         }
@@ -1184,12 +1190,11 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
 }
 
 /// Lists a layer once, under the name of the first file that draws it.
-fn push_layer(board: &mut Board, layer: Layer, name: &str) {
+fn push_layer(board: &mut Board, layer: Layer, name: &str, function: Option<&str>) {
     if !board.layers.iter().any(|l| l.layer == layer) {
         board.layers.push(LayerInfo {
-            layer,
-            name: name.to_owned(),
-            color: None,
+            function: function.map(str::to_owned),
+            ..LayerInfo::new(layer, name)
         });
     }
 }
@@ -1571,6 +1576,7 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
                     Some(m) if h.protection.is_none() => m.protection,
                     _ => h.protection,
                 },
+                ..Hole::default()
             });
         }
     }

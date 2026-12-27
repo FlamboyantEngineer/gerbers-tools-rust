@@ -263,11 +263,7 @@ pub fn layer(board: &Board, layer: Layer, options: &Options) -> Result<Written, 
     draw.all()?;
     draw.omissions.unchecked = draw.plot.unchecked;
     let function = match &options.function {
-        Some(function) => function
-            .split(',')
-            .map(escape)
-            .collect::<Vec<_>>()
-            .join(","),
+        Some(function) => escape_fields(function),
         None => file_function(board, layer),
     };
     // A solder mask is drawn as its openings.
@@ -302,6 +298,11 @@ fn file_attributes(options: &Options) -> Vec<String> {
         .as_ref()
         .map(|date| format!("TF.CreationDate,{}", escape(date)));
     generator.into_iter().chain(created).collect()
+}
+
+/// The fields of an attribute, which have commas between them, in ASCII.
+fn escape_fields(text: &str) -> String {
+    text.split(',').map(escape).collect::<Vec<_>>().join(",")
 }
 
 /// A text as one field of an attribute, in ASCII.
@@ -352,9 +353,38 @@ fn file_function(board: &Board, layer: Layer) -> String {
         Layer::BoardOutline => "Profile,P".to_owned(),
         Layer::Drill => "Drillmap".to_owned(),
         Layer::Courtyard(_) | Layer::Mechanical(_) | Layer::User(_) | Layer::KeepOut => {
-            format!("OtherDrawing,{}", escape(&board.layer_name(layer)))
+            let info = board.layers.iter().find(|info| info.layer == layer);
+            let known = info.and_then(|info| info.function.as_deref());
+            match known.filter(|function| is_standard_function(function)) {
+                Some(function) => escape_fields(function),
+                None => format!("OtherDrawing,{}", escape(&board.layer_name(layer))),
+            }
         }
     }
+}
+
+/// Whether a function that the source of a board gives a layer is one of a Gerber file.
+fn is_standard_function(function: &str) -> bool {
+    /// The functions of the format that no layer of the model stands for.
+    const FUNCTIONS: [&str; 15] = [
+        "ArrayDrawing",
+        "Carbonmask",
+        "Depthrout",
+        "FabricationDrawing",
+        "Goldmask",
+        "Heatsinkmask",
+        "Other",
+        "OtherDrawing",
+        "Pads",
+        "Peelablemask",
+        "Silvermask",
+        "Tinmask",
+        "Vcut",
+        "Vcutmap",
+        "Viafill",
+    ];
+    let kind = function.split(',').next().unwrap_or(function);
+    FUNCTIONS.contains(&kind)
 }
 
 /// Whether a negative plane is nothing but the inverse of the tracks and graphics on it.

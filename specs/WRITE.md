@@ -24,7 +24,8 @@ diagnostics. IPC-D-356, ODB++ and job files are not written.
 - **2.2** `FileFunction` follows from the layer: `Copper,L<n>,Top|Inr|Bot`, `Soldermask`, `Legend`, `Paste`, `Glue` and
   `AssemblyDrawing` with the side, `Profile,NP` (`P` when the board has plated edges), `Drillmap`, and
   `OtherDrawing,<name of the layer>` for courtyards, mechanical, user and keep-out layers. The caller can give another
-  one. `FilePolarity` is `Negative` for a solder mask, which is drawn as its openings, and for a negative plane.
+  one, and a mechanical, user, courtyard or keep-out layer with a function of the format in `LayerInfo::function`, such as
+  `Vcut,Top`, has that. `FilePolarity` is `Negative` for a solder mask, which is drawn as its openings, and for a negative plane.
 - **2.3** `GenerationSoftware` and `CreationDate` are written when the caller gives them. Nothing reads a clock.
 - **2.4** Objects on copper have the net (`TO.N`), pads the part and pad number (`TO.P`); other objects of a part have
   its designator on every layer (`TO.C`). Characters with a meaning in the format, control characters and all

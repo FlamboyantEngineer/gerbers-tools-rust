@@ -168,7 +168,7 @@ fn layers_of_closed_vias_join_the_group_of_their_board() {
             paths.push(format!("{board}-{layer}.gbr"));
         }
     }
-    let groups = group_files(&paths, |_| None);
+    let groups = group_files(&paths, &mut |_: &str| Ok(None));
     let names: Vec<_> = groups
         .iter()
         .map(|g| (g.name.as_str(), g.documents.len()))

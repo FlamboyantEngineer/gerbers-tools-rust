@@ -1,7 +1,7 @@
 //! Round 8: tar archives of ODB++ jobs that other tools write, and cut ones.
 
 use gerber_tools::Error;
-use gerber_tools::odb::{self, Options, archive};
+use gerber_tools::odb::{self, Limits, Options, archive};
 
 const MATRIX: &str = "STEP {\nCOL=1\nNAME=PCB\n}\nLAYER {\nROW=1\nCONTEXT=BOARD\nTYPE=SIGNAL\n\
     NAME=TOP\n}\n";
@@ -40,7 +40,7 @@ fn gnu_tar_access_times_are_not_a_path_prefix() {
     let top = "job/steps/pcb/layers/top/features";
     tar.extend(member(top, TOP, gnu("14712345672")));
     tar.extend([0; 1024]);
-    let names = archive::entry_names("job.tar", &tar).unwrap();
+    let names = archive::entry_names("job.tar", &tar, &Limits::default()).unwrap();
     assert_eq!(names, ["job/matrix/matrix", top]);
     let d = odb::read_archive("job.tar", &tar, &Options::default()).unwrap();
     assert_eq!(d.board.unwrap().graphics.len(), 1);
@@ -48,7 +48,7 @@ fn gnu_tar_access_times_are_not_a_path_prefix() {
     let posix = member("matrix", MATRIX, |h| {
         h[345..355].copy_from_slice(b"job/matrix");
     });
-    let names = archive::entry_names("job.tar", &posix).unwrap();
+    let names = archive::entry_names("job.tar", &posix, &Limits::default()).unwrap();
     assert_eq!(names, ["job/matrix/matrix"]);
 }
 
@@ -59,13 +59,18 @@ fn a_tar_cut_inside_a_header_is_damaged() {
     let mut tar = first.clone();
     tar.extend(member("job/steps/pcb/layers/top/features", TOP, |_| {}));
     for cut in [1, 300, 511] {
-        let r = archive::entry_names("job.tar", &tar[..first.len() + cut]);
-        assert!(matches!(r, Err(Error::Archive(_))), "{cut}: {r:?}");
+        let r = archive::entry_names("job.tar", &tar[..first.len() + cut], &Limits::default());
+        assert!(matches!(r, Err(Error::Damaged(_))), "{cut}: {r:?}");
     }
     // An archive without its end blocks, or with a short one, is whole.
     for end in [0, 100] {
         let mut whole = tar.clone();
         whole.extend(vec![0; end]);
-        assert_eq!(archive::entry_names("job.tar", &whole).unwrap().len(), 2);
+        assert_eq!(
+            archive::entry_names("job.tar", &whole, &Limits::default())
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

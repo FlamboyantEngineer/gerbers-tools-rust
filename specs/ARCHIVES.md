@@ -14,6 +14,9 @@ wants to look into a packed Gerber set.
 - **1.4** Archives inside an archive are not opened; the ODB++ reader unpacks single gzip and `compress` files.
 - **1.5** Paths are returned as written, `\` in a ZIP as `/`. They may be absolute or hold `..`: a caller that
   writes them to disk must check them.
+- **1.6** To read an ODB++ job no file of its archive is copied: those of a tar are read where they lie, and a file of a
+  ZIP is unpacked when the board needs it, one at a time. So damage in a file that the board does not need is not noticed; in one that it
+  needs it is an error (GT-ARCHIVE-3.3). `unpack` checks every file.
 
 ## GT-ARCHIVE-2 Formats
 
@@ -28,10 +31,13 @@ wants to look into a packed Gerber set.
 
 ## GT-ARCHIVE-3 Limits and errors
 
-- **3.1** An archive unpacks to at most 1 GiB (`MAX_UNPACKED`) and 500 000 files (`MAX_ENTRIES`).
-- **3.2** The compressed files inside one ODB++ job share a further 1 GiB. Past it they read as missing, with the
+- **3.1** An archive unpacks to at most `Limits::unpacked` bytes and `Limits::entries` files. They are 1 GiB
+  (`MAX_UNPACKED`) and 500 000 (`MAX_ENTRIES`) unless the caller sets them. For an ODB++ job in a ZIP only the files in the
+  folders of the job count.
+- **3.2** The compressed files inside one ODB++ job share as many bytes again. Past it they read as missing, with the
   error diagnostic `odb.job.too-large`.
-- **3.3** A damaged or unsupported archive (`Error::Archive`), or one past a limit (`TooLarge`), is an error; no
+- **3.3** A damaged archive (`Error::Damaged`), one that is not supported (`Unsupported`: ZIP64, a password, another
+  method), or one past a limit (`TooLarge`), is an error; no
   part of it is returned. A tar cut inside a header is damaged, one without its end blocks is not.
 - **3.4** A long name or pax header of a tar holds at most 1 MiB (`MAX_NAME_RECORD`). An archive with a
   longer one is refused (`TooLarge`).

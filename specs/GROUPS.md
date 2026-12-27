@@ -1,14 +1,16 @@
 # Groups and job files
 
-Code: `src/groups.rs`. `group_files` finds the boards among many paths; `read_group` reads one of them;
-`open_group` takes its files from a source, and `read_group_with_test_points` also returns the records of its netlists.
+Code: `src/groups.rs`, and `src/job.rs` for job files alone. `group_files` finds the boards among many paths;
+`open_group` reads one of them from a source of files and `read_group` from memory. `open_group_with` is
+[SETS.md](SETS.md).
 
 ## GT-GROUP-1 Paths
 
-- **1.1** Paths are relative and use `/`. A path with `:`, `\`, a NUL, or an empty, `.` or `..` part is
-  left out.
+- **1.1** Paths are those of the caller: relative or absolute, with `/` or `\` between folders, also with a drive.
+  They are compared without empty and `.` parts and come back as they were given. Two spellings of one path are one
+  file, by its first spelling. A `..` stays as it is.
 - **1.2** Files count by extension only: Gerber, drill, netlist and job extensions (`src/layers.rs`). A `txt`
-  file counts only beside artwork of the same board name. `group_files` asks its callback for job files and
+  file counts only beside artwork of the same board name. `group_files` asks its source for job files and
   opens nothing else.
 - **1.3** The board name of a file is its name without the part that names a layer (also in words, as
   `copper_top` or `solder_mask_bottom`, GT-LAYER-3.5), plating, a drill layer
@@ -33,10 +35,13 @@ Code: `src/groups.rs`. `group_files` finds the boards among many paths; `read_gr
 
 - **3.1** A `.gbrjob` file is JSON, in UTF-8 or Latin-1 (GT-CORE-1.9). Read are `FilesAttributes[].Path`, `FileFunction` (a string or a list of
   strings), `FilePolarity`, and `GeneralSpecs.LayerNumber`, `BoardThickness` (mm, above 0 and below 1000)
-  and `Finish`. The rest is ignored, `MaterialStackup` and `DesignRules` too.
+  and `Finish`, `MaterialStackup` (GT-LAYER-5.3) and `Header.GenerationSoftware`. The rest is ignored, `DesignRules`
+  too. `job::read` gives all this without a board.
 - **3.2** A `Path` is taken from the job's folder; `..` works inside the given files. An absolute path, or
-  one with `:`, is not followed. An entry with a `FileFunction` may name a file with any extension. Case is ignored when that leaves one file. An entry whose file is missing
-  is left out without a note.
+  one with `:`, is not followed. An entry with a `FileFunction` may name a file with any extension. Case is ignored when that leaves one file. An entry whose file is missing,
+  or may not be followed, is left out with `gerber.layers.missing-file`, which names it and its file function; at most
+  8 are named, and the last counts the rest. Their paths are among `Loaded::missing`, except those not followed. An
+  entry without a file function whose extension is of no fabrication file (1.2), such as a readme, does not count.
 - **3.3** The documents of the group are the job file, its files in order, then the drill files and netlists
   of the same board name in its folder. A netlist of another name is taken when it is the only one and
   nothing else in the folder could own it.
@@ -48,12 +53,11 @@ Code: `src/groups.rs`. `group_files` finds the boards among many paths; `read_gr
   polarity it gives, after the files' own attributes (GT-LAYER-2.1). Without a job file the documents are
   read as a set.
 - **4.2** Errors: no documents (`Error::NoFiles`); a job file that is not first (`MisplacedJob`); a job that is
-  not JSON, has no `FilesAttributes` list, or none of whose files is given (`Manifest`). `open_group` also has those of 4.5.
-- **4.3** `read_group_with_test_points` returns every point of the netlists, at the positions of the file, with
-  the net names of the board (GT-NET-6).
+  not JSON, has no `FilesAttributes` list, or none of whose files is given (`Manifest`, with the path and a `JobProblem`). `open_group` also has those of 4.5.
+- **4.3** Two documents of one name given to `read_group` are two files.
 - **4.4** `open_group` reads the documents from an `ecad_model::files::SourceFiles`, one after another, and keeps none of
-  them, except a drill file that does not declare its format. The design is that of `read_group_bytes`. With it come the
+  them, except a drill file that does not declare its format. The design is that of `read_group`. With it come the
   documents that were read and those that were missing or unreadable.
 - **4.5** There, a document that is missing or cannot be read is left out with the error
   `gerber.layers.unreadable-file`, which says why. When it is the job file, or when no document can be read, the
-  group is an error (`Unreadable`).
+  group is an error (`Unreadable`, with the path, the kind of I/O error and the reason of each).

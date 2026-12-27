@@ -1223,8 +1223,9 @@ pub struct Comp {
     pub unreadable: bool,
 }
 
-/// Component attributes the reader uses that hold numbers, never `&n` string indices.
-const NOT_TEXT_ATTRIBUTES: &[&str] = &[".comp_height"];
+/// Component attributes the reader uses that hold numbers or yes and no, never `&n` string
+/// indices.
+const NOT_TEXT_ATTRIBUTES: &[&str] = &[".comp_height", ".no_pop"];
 
 /// Reads a component file (`layers/comp_+_top/components`). Returns the components and the
 /// file's units.

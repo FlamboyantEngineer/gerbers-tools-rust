@@ -1,7 +1,7 @@
 # Excellon drill files
 
 Code: `src/excellon.rs`; joining several drill files, and the check against the artwork, is in
-`src/lib.rs`. Entry points: `excellon::read`, `read_bytes`, `read_named`. The result is a `DrillFile`:
+`src/lib.rs`. Entry points: `excellon::read`, `read_bytes`, `read_with`. The result is a `DrillFile`:
 holes and slots, plating, layer pair, warnings.
 
 ## GT-DRILL-1 Blocks
@@ -38,6 +38,9 @@ holes and slots, plating, layer pair, warnings.
   shape, for a reading that has at least half of them there: ten times too close to the origin is inside, too.
 - **2.7** A line with a coordinate that is no number (`X1.0.5`, `X1,5`, `X` alone) is skipped, with
   `gerber.drill.bad-number`.
+- **2.8** `DrillFile::format` is the unit and format its integers were read with, `None` without integers, and
+  `format_assumed` tells that the file does not declare its digits or its zeros. A format in `ReadOptions` is used in
+  place of all that the file declares and the reader would assume, the unit too.
 
 ## GT-DRILL-3 Tools
 
@@ -52,6 +55,8 @@ holes and slots, plating, layer pair, warnings.
   size comes from another unit or from text.
 - **3.4** A tool without a definition has the diameter an Allegro comment gives it
   (`;T01 Holesize 1. = 10.000000 … MILS`, or `MM`, `INCH`).
+- **3.5** `DrillFile::tools` lists the tools with a diameter once each, in the order the file names them, and each hole has
+  the number of its tool. A number that is defined again has its last diameter there; the holes keep theirs.
 
 ## GT-DRILL-4 Holes, slots and routes
 
@@ -70,6 +75,8 @@ holes and slots, plating, layer pair, warnings.
   (`G84` and `G87` behind a position too) and text are not supported. The next copy of a pattern counts from the
   one that is not drawn.
 - **4.8** `G05`, `G90` and `G91` may also follow the coordinates of a block, and count for it.
+- **4.9** The pieces of one cut share a number (`Drilled::route`): from `M15`, `G00` or the choice of a tool to the next of
+  these, to `M16`, `M17` or `G05`. Each copy of a pattern has numbers of its own. Holes and `G85` slots have none.
 
 ## GT-DRILL-5 Plating
 

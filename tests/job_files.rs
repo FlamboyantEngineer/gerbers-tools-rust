@@ -1,0 +1,255 @@
+//! Job files, the paths around them and the files that are not there.
+use std::collections::BTreeMap;
+use std::io;
+
+use ecad_model::layer::{Layer, Side, StackMaterial};
+use gerber_tools::{Error, GerberGroup, JobProblem, SourceFile, group_files, job};
+use gerber_tools::{open_group, read_group};
+
+const FLASH: &str = "%FSLAX46Y46*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
+
+type Files = BTreeMap<String, Vec<u8>>;
+
+fn files(list: &[(&str, &str)]) -> Files {
+    let owned = |&(path, text): &(&str, &str)| (path.to_owned(), text.as_bytes().to_vec());
+    list.iter().map(owned).collect()
+}
+
+fn one_group(files: &Files) -> GerberGroup {
+    let paths: Vec<&String> = files.keys().collect();
+    let mut groups = group_files(&paths, &mut files.clone());
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    groups.remove(0)
+}
+
+/// GT-GROUP-1.1: a path is a path however the system writes it, and comes back as it was given.
+#[test]
+fn absolute_dotted_and_windows_paths_make_groups() {
+    for folder in [
+        "/tmp/fab/",
+        "./fab/",
+        "fab//",
+        "C:/fab/",
+        "C:\\fab\\",
+        "..\\fab\\",
+        "/",
+    ] {
+        let paths = [".gbl", ".gtl"].map(|end| format!("{folder}amp{end}"));
+        let groups = group_files(&paths, &mut |_: &str| Ok(None));
+        assert_eq!(groups.len(), 1, "{folder}");
+        assert_eq!(
+            (groups[0].name.as_str(), &groups[0].path),
+            ("amp", &paths[0])
+        );
+        assert_eq!(groups[0].documents, paths);
+    }
+    // Two spellings of one path are one file.
+    let groups = group_files(&["./amp.gtl", "amp.gtl"], &mut |_: &str| Ok(None));
+    assert_eq!(groups[0].documents, ["./amp.gtl"]);
+}
+
+/// GT-GROUP-1.1, GT-GROUP-3.2
+#[test]
+fn a_job_finds_its_files_beside_a_rooted_or_windows_path() {
+    let job = r#"{"FilesAttributes":[{"Path":"amp-F_Cu.gbr"},{"Path":"../ink/amp-F_Silk.gbr"}]}"#;
+    for (base, sub) in [
+        ("/tmp/fab/", "/tmp/ink/"),
+        ("C:\\fab\\", "C:\\ink\\"),
+        ("../fab/", "../ink/"),
+    ] {
+        let mut files = files(&[
+            (&format!("{base}amp-job.gbrjob"), job),
+            (&format!("{base}amp-F_Cu.gbr"), FLASH),
+            (&format!("{sub}amp-F_Silk.gbr"), FLASH),
+        ]);
+        let group = one_group(&files);
+        assert_eq!(group.documents.len(), 3, "{group:?}");
+        let opened = open_group(&group, &mut files).unwrap();
+        assert_eq!(opened.missing, [] as [&str; 0]);
+        assert_eq!(opened.design.diagnostics, []);
+        assert_eq!(opened.design.board.unwrap().layers.len(), 2);
+    }
+}
+
+/// GT-GROUP-3.2: a job must not lead out of the files it is given with.
+#[test]
+fn a_job_does_not_follow_unsafe_paths() {
+    for reference in ["/etc/x.gbr", "../../x.gbr", "C:/x.gbr", "../../../x.gbr"] {
+        for folder in ["fab/", "/fab/", "C:/", "../"] {
+            let job =
+                format!(r#"{{"FilesAttributes":[{{"Path":"amp.gtl"}},{{"Path":"{reference}"}}]}}"#);
+            let files = files(&[
+                (&format!("{folder}amp.gbrjob"), &job),
+                (&format!("{folder}amp.gtl"), FLASH),
+                ("/etc/x.gbr", FLASH),
+                ("x.gbr", FLASH),
+                ("/x.gbr", FLASH),
+                ("C:/x.gbr", FLASH),
+                ("../x.gbr", FLASH),
+                ("../../x.gbr", FLASH),
+            ]);
+            let paths: Vec<&String> = files.keys().collect();
+            let groups = group_files(&paths, &mut files.clone());
+            let group = groups.iter().find(|g| g.name == "amp").unwrap();
+            assert_eq!(group.documents.len(), 2, "{folder} {reference}: {group:?}");
+            let opened = open_group(group, &mut files.clone()).unwrap();
+            // It is named, and not among the files to look for.
+            assert_eq!(opened.missing, [] as [&str; 0], "{folder} {reference}");
+            let notes = &opened.design.diagnostics;
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert_eq!(notes[0].code, "gerber.layers.missing-file");
+            assert_eq!(notes[0].file.as_deref(), Some(reference));
+        }
+    }
+}
+
+const JOB: &str = r#"{"Header":{"GenerationSoftware":{"Vendor":"KiCad","Application":"Pcbnew","Version":"9.0.1"}},
+    "GeneralSpecs":{"LayerNumber":4,"BoardThickness":1.6},"FilesAttributes":[
+    {"Path":"amp-F_Cu.gbr","FileFunction":"Copper,L1,Top"},
+    {"Path":"amp-In1_Cu.gbr","FileFunction":"Copper,L2,Inr"},
+    {"Path":"amp-B_Cu.gbr","FileFunction":"Copper,L4,Bot"},
+    {"Path":"amp-B_Mask.gbr","FileFunction":"SolderMask,Bot"},
+    {"Path":"readme.pdf"}]}"#;
+
+/// GT-GROUP-3.2: an incomplete job says what is missing.
+#[test]
+fn files_that_only_the_job_names_are_reported() {
+    let mut files = files(&[("o/amp-job.gbrjob", JOB), ("o/amp-F_Cu.gbr", FLASH)]);
+    let group = one_group(&files);
+    let opened = open_group(&group, &mut files).unwrap();
+    let missing = ["o/amp-B_Cu.gbr", "o/amp-B_Mask.gbr", "o/amp-In1_Cu.gbr"];
+    assert_eq!(opened.missing, missing);
+    let notes = &opened.design.diagnostics;
+    let codes: Vec<&str> = notes.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["gerber.layers.missing-file"; 3]);
+    assert_eq!(notes[0].file.as_deref(), Some("o/amp-In1_Cu.gbr"));
+    assert_eq!(
+        notes[0].message,
+        "amp-job.gbrjob: amp-In1_Cu.gbr (Copper,L2,Inr) is listed, but not among the files"
+    );
+    assert_eq!(opened.design.board.unwrap().copper_layer_count, 4);
+
+    for path in missing {
+        files.insert(path.to_owned(), FLASH.into());
+    }
+    let opened = open_group(&one_group(&files), &mut files).unwrap();
+    assert_eq!(opened.missing, [] as [&str; 0]);
+    assert_eq!(opened.design.diagnostics, []);
+    assert_eq!(
+        opened.design.source.generator.as_deref(),
+        Some("KiCad Pcbnew 9.0.1")
+    );
+}
+
+/// GT-GROUP-3.2
+#[test]
+fn many_missing_files_are_counted() {
+    let listed: Vec<String> = (1..=20)
+        .map(|n| format!(r#"{{"Path":"amp.g{n}"}}"#))
+        .collect();
+    let job = format!(r#"{{"FilesAttributes":[{}]}}"#, listed.join(","));
+    let file = |name, text| SourceFile { name, text };
+    let design = read_group(&[file("amp.gbrjob", &job), file("amp.g1", FLASH)]).unwrap();
+    assert_eq!(design.diagnostics.len(), 8);
+    let last = &design.diagnostics[7];
+    assert!(last.message.ends_with("; and 11 more of this kind"));
+    assert_eq!(last.count, Some(12));
+}
+
+/// GT-GROUP-4.2, GT-GROUP-4.5: errors tell the file and the reason as data.
+#[test]
+fn errors_name_files_and_reasons() {
+    let group = GerberGroup {
+        path: "o/a.gtl".to_owned(),
+        name: "a".to_owned(),
+        documents: vec!["o/a.gtl".to_owned(), "o/b.gbl".to_owned()],
+    };
+    let mut source = |path: &str| -> io::Result<Option<Vec<u8>>> {
+        if path == "o/b.gbl" {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"));
+        }
+        Ok(None)
+    };
+    let error = open_group(&group, &mut source).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "o/a.gtl is missing\no/b.gbl cannot be read: locked"
+    );
+    let Error::Unreadable(faults) = error else {
+        panic!("{error:?}");
+    };
+    let faults: Vec<_> = faults.iter().map(|f| (f.path.as_str(), f.kind)).collect();
+    let denied = Some(io::ErrorKind::PermissionDenied);
+    assert_eq!(faults, [("o/a.gtl", None), ("o/b.gbl", denied)]);
+
+    for (text, problem) in [
+        ("{", JobProblem::NotJson),
+        ("{}", JobProblem::NoFileList),
+        (r#"{"FilesAttributes":[]}"#, JobProblem::NoFilesPresent),
+    ] {
+        let name = "a.gbrjob";
+        let path = name.to_owned();
+        let error = read_group(&[SourceFile { name, text }]).unwrap_err();
+        assert_eq!(error, Error::Manifest { path, problem });
+        assert!(std::error::Error::source(&error).is_some());
+    }
+}
+
+const STACK: &str = r#""MaterialStackup":[
+    {"Type":"Legend","Color":"White","Name":"Top Silk Screen"},
+    {"Type":"SolderMask","Color":"R10G20B30","Thickness":0.01,"Name":"Top Solder Mask"},
+    {"Type":"Copper","Thickness":0.035,"Name":"F.Cu"},
+    {"Type":"Dielectric","Thickness":1.51,"Material":"FR4","DielectricConstant":"4.5","LossTangent":0.02,"Name":"F.Cu/B.Cu"},
+    {"Type":"Copper","Thickness":0.035,"Name":"B.Cu"},
+    {"Type":"SolderMask","Thickness":0.01,"Name":"Bottom Solder Mask"},
+    {"Type":"Unknown"}]"#;
+
+/// GT-LAYER-5.3: the stack-up of the job is the board's when it fits its copper.
+#[test]
+fn a_job_gives_the_stackup() {
+    let job = |layers: u8| {
+        format!(
+            r#"{{"GeneralSpecs":{{"LayerNumber":{layers}}},{STACK},"FilesAttributes":[{{"Path":"a.gtl"}}]}}"#
+        )
+    };
+    let read = job::read(job(2).as_bytes()).unwrap();
+    assert_eq!(read.files[0].path, "a.gtl");
+    assert_eq!(read.stackup.len(), 6);
+    let board = |layers| {
+        let text = job(layers);
+        let file = |name, text| SourceFile { name, text };
+        read_group(&[file("a.gbrjob", &text), file("a.gtl", FLASH)]).unwrap()
+    };
+    let design = board(2);
+    assert_eq!(design.diagnostics, []);
+    let fitted = design.board.unwrap();
+    assert_eq!(fitted.stackup, read.stackup);
+    let layers: Vec<_> = fitted.stackup.iter().map(|e| e.layer).collect();
+    assert_eq!(
+        layers,
+        [
+            Some(Layer::Silkscreen(Side::Top)),
+            Some(Layer::SolderMask(Side::Top)),
+            Some(Layer::TOP_COPPER),
+            None,
+            Some(Layer::BOTTOM_COPPER),
+            Some(Layer::SolderMask(Side::Bottom)),
+        ]
+    );
+    let core = &fitted.stackup[3];
+    assert_eq!(core.material, StackMaterial::Dielectric);
+    assert_eq!(
+        (core.thickness, core.substance.as_str()),
+        (1_510_000, "FR4")
+    );
+    assert_eq!(
+        (core.dielectric_constant, core.loss_tangent),
+        (Some(4.5), Some(0.02))
+    );
+    let mask = fitted.mask_color.unwrap();
+    assert_eq!((mask.r, mask.g, mask.b), (10, 20, 30));
+
+    let design = board(4);
+    assert_eq!(design.diagnostics[0].code, "gerber.layers.stackup-mismatch");
+    assert_eq!(design.board.unwrap().stackup.len(), 0);
+}

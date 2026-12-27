@@ -102,8 +102,10 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
   `%TD*%`. An empty name and `N/C` mean no net. Only the first name of a list is used.
 - **9.3** `\uXXXX` and `\UXXXXXXXX` escapes are decoded, UTF-16 pairs included; control characters are dropped and a
   malformed escape stays as written.
-- **9.4** Aperture attributes (`TA`), other than drill plating and via type (GT-DRILL-7.2 and 5.3), and the object
-  attributes `.P` and `.C` (pins and components) are ignored: a Gerber set has no components and no pads.
+- **9.4** `%TO.P,<designator>,<pin>[,<name>]*%` sets `Item::pin` of the objects after it, until `%TO.P` again, `%TD.P*%`
+  or `%TD*%`. `Item::function` is the `TA.AperFunction` in force where the aperture was defined, or at the end of a
+  region, as written. An object of an aperture block keeps its own pin and else takes that of the flash. Other
+  attributes, `.C` among them, are ignored. Drill plating and via type are GT-DRILL-7.2 and 5.3.
 
 ## GT-GERBER-10 Deprecated image commands
 

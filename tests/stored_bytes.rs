@@ -2,10 +2,9 @@
 
 use ecad_model::Layer;
 use gerber_tools::{
-    FileKind, SourceBytes, SourceFile, gerber, group_files, identify_bytes, ipc356,
-    read_file_bytes, read_group, read_group_bytes, read_set_bytes,
+    FileKind, SourceBytes, SourceFile, gerber, group_files, identify_bytes, ipc356, read_file,
+    read_group, read_set,
 };
-use std::sync::Arc;
 
 /// Two lands, 10 mm apart.
 const LANDS: &str = "%FSLAX46Y46*%%MOMM*%%ADD10C,1.6*%D10*X10000000Y10000000D03*\
@@ -43,10 +42,10 @@ fn latin1_net_names_stay_apart() {
             ipc356::read_bytes(&netlist).nets(),
             ["SIG_\u{c4}", "SIG_\u{d6}"]
         );
-        let design = read_group_bytes(&files).unwrap();
+        let design = read_group(&files).unwrap();
         assert!(design.diagnostics.is_empty(), "{:?}", design.diagnostics);
         assert_eq!(copper_nets(&design), ["SIG_\u{c4}", "SIG_\u{d6}"]);
-        assert_eq!(read_set_bytes(&files), design);
+        assert_eq!(read_set(&files), design);
     }
 }
 
@@ -62,7 +61,7 @@ fn latin1_attributes_name_the_nets_of_a_utf8_netlist() {
     assert_eq!(names, [Some("SIG_\u{c4}"), Some("SIG_\u{d6}")]);
     assert!(image.warnings.is_empty(), "{:?}", image.warnings);
 
-    let design = read_group_bytes(&[
+    let design = read_group(&[
         source("amp.gtl", &bytes),
         source("amp.ipc", NETLIST.as_bytes()),
     ])
@@ -78,10 +77,10 @@ fn a_latin1_job_names_its_files() {
     let job =
         latin1(r#"{"FilesAttributes":[{"Path":"Gerät.gbr","FileFunction":"Copper,L1,Top"}]}"#);
     let paths = ["Ger\u{e4}t.gbr", "amp.gbrjob"].map(String::from);
-    let groups = group_files(&paths, |_| Some(Arc::new(job.clone())));
+    let groups = group_files(&paths, &mut |_: &str| Ok(Some(job.clone())));
     assert_eq!(groups.len(), 1, "{groups:?}");
     assert_eq!(groups[0].documents, ["amp.gbrjob", "Ger\u{e4}t.gbr"]);
-    let design = read_group_bytes(&[
+    let design = read_group(&[
         source("amp.gbrjob", &job),
         source("Ger\u{e4}t.gbr", LANDS.as_bytes()),
     ])
@@ -95,12 +94,9 @@ fn text_and_bytes_give_the_same_board() {
     let texts = [("amp.gtl", LANDS), ("amp.ipc", NETLIST)];
     let files = texts.map(|(name, text)| SourceFile { name, text });
     let design = read_group(&files).unwrap();
+    assert_eq!(read_group(&files.map(SourceBytes::from)).unwrap(), design);
     assert_eq!(
-        read_group_bytes(&files.map(SourceBytes::from)).unwrap(),
-        design
-    );
-    assert_eq!(
-        read_file_bytes("amp.gtl", LANDS.as_bytes()),
-        gerber_tools::read_file("amp.gtl", LANDS)
+        read_file("amp.gtl", LANDS.as_bytes()),
+        read_file("amp.gtl", LANDS)
     );
 }

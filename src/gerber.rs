@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ecad_model::board::Ipc4761;
 use ecad_model::geometry::{
@@ -93,7 +94,12 @@ pub struct Item {
     /// Clear polarity.
     pub clear: bool,
     /// Net name from an `.N` object attribute. Items of one net share the string.
-    pub net: Option<Rc<str>>,
+    pub net: Option<Arc<str>>,
+    /// The component pin it belongs to, from a `.P` object attribute.
+    pub pin: Option<Arc<Pin>>,
+    /// What it is for, from the `.AperFunction` attribute of its aperture or region, such as
+    /// `ComponentPad`, `SMDPad,CuDef`, `ViaPad` or `Conductor`.
+    pub function: Option<Arc<str>>,
     /// The via protection type of a via hole, from the `.AperFunction` attribute
     /// (`ViaDrill,VII`) of the aperture that made it.
     pub protection: Option<Ipc4761>,
@@ -103,6 +109,18 @@ pub struct Item {
     /// circle swept, set on the first such body of a draw: the path the board profile is
     /// built from.
     pub path: Option<Shape>,
+}
+
+/// A pin of a component, from a `.P` object attribute.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct Pin {
+    /// Designator of the component (`U1`).
+    pub designator: String,
+    /// Number of the pin.
+    pub number: String,
+    /// What the pin does (`VCC`), when the file says.
+    pub name: Option<String>,
 }
 
 impl Item {
@@ -116,6 +134,8 @@ impl Item {
             region: self.region,
             clear: self.clear,
             net: self.net.clone(),
+            pin: self.pin.clone(),
+            function: self.function.clone(),
             protection: self.protection,
             plated: self.plated,
             path: self.path.as_ref().map(map),
@@ -177,6 +197,8 @@ struct Plotter {
     /// Apertures retain the attributes in force at definition, even after TD.
     drill_functions: HashMap<i32, DrillFunction>,
     drill_function: DrillFunction,
+    functions: HashMap<i32, Arc<str>>,
+    function: Option<Arc<str>>,
     /// The flashed shapes of each aperture, all dark, worked out at its first flash. Redefining
     /// an aperture drops its entry.
     flashes: HashMap<i32, Rc<[Shape]>>,
@@ -193,8 +215,9 @@ struct Plotter {
     scale: f64,
     region: Option<Vec<Contour>>,
     contour: Option<Contour>,
-    net: Option<Rc<str>>,
-    nets: HashMap<String, Rc<str>>,
+    net: Option<Arc<str>>,
+    nets: HashMap<String, Arc<str>>,
+    pin: Option<Arc<Pin>>,
     /// Output buffers: the image, then one per open aperture block.
     stack: Vec<(Option<i32>, Vec<Item>)>,
     /// Aperture blocks opened beyond [`MAX_BLOCK_DEPTH`], whose content goes to the enclosing
@@ -258,7 +281,7 @@ pub fn read_bytes(bytes: &[u8]) -> Image {
 /// [`read_bytes`] for one file of a set, whose files together stay inside `budget`. A file that
 /// reaches what the files before it left is cut like one that reaches its own limit, with the
 /// same warning.
-pub fn read_bytes_within(bytes: &[u8], budget: &mut SetBudget) -> Image {
+pub(crate) fn read_bytes_within(bytes: &[u8], budget: &mut SetBudget) -> Image {
     let limits = Limits::default().with(budget.0, usize::min);
     let (image, left) = read_counted(bytes, limits);
     let used = limits.with(left, usize::saturating_sub);
@@ -269,7 +292,7 @@ pub fn read_bytes_within(bytes: &[u8], budget: &mut SetBudget) -> Image {
 /// What the Gerber files of one set may still take together, in memory and in work: four times
 /// the limits of one file at the start. For [`read_bytes_within`].
 #[derive(Debug, Clone)]
-pub struct SetBudget(Limits);
+pub(crate) struct SetBudget(Limits);
 
 impl Default for SetBudget {
     fn default() -> Self {
@@ -279,19 +302,21 @@ impl Default for SetBudget {
 }
 
 impl SetBudget {
-    /// The default budget of work, for `items` objects and `segments` of geometry.
-    pub(crate) fn holding(items: usize, segments: usize) -> Self {
+    /// A budget for `items` objects and `segments` of geometry, with `work`, from 0 to 1, of the
+    /// usual work on apertures.
+    pub(crate) fn holding(items: usize, segments: usize, work: f64) -> Self {
+        let usual = Self::default().0;
         Self(Limits {
             items,
             segments,
-            ..Self::default().0
+            ..usual.with(usual, |n, _| (n as f64 * work) as usize)
         })
     }
 
-    /// Adds room for as many objects, each with one segment.
-    pub(crate) fn allow(&mut self, objects: usize) {
+    /// Adds room for as many objects and segments.
+    pub(crate) fn allow(&mut self, objects: usize, segments: usize) {
         self.0.items = self.0.items.saturating_add(objects);
-        self.0.segments = self.0.segments.saturating_add(objects);
+        self.0.segments = self.0.segments.saturating_add(segments);
     }
 
     /// Whether no further object fits.
@@ -386,6 +411,8 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
         apertures: HashMap::new(),
         drill_functions: HashMap::new(),
         drill_function: DrillFunction::default(),
+        functions: HashMap::new(),
+        function: None,
         flashes: HashMap::new(),
         swept: HashMap::new(),
         bodies: HashMap::new(),
@@ -399,6 +426,7 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
         contour: None,
         net: None,
         nets: HashMap::new(),
+        pin: None,
         stack: vec![(None, Vec::new())],
         ignored_blocks: 0,
         blocks: Vec::new(),
@@ -416,6 +444,7 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
     let bytes = text.as_bytes();
     let ended = p.run(bytes);
     p.finish_step_repeat();
+    p.warnings.at = None;
     if !ended && !bytes.trim_ascii().is_empty() {
         p.warnings.warn(
             "gerber.gerber.no-end",
@@ -437,7 +466,7 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
     let (_, items) = p.stack.swap_remove(0);
     p.out.items = items;
     p.out.image_negative = p.image_negative;
-    p.out.warnings = p.warnings.into_vec();
+    p.out.warnings = p.warnings.into_vec_of(bytes);
     let left = Limits {
         items: limits.items.saturating_sub(p.emitted),
         segments: p.segments_left,
@@ -456,6 +485,7 @@ impl Plotter {
     fn run(&mut self, bytes: &[u8]) -> bool {
         let mut i = 0;
         while i < bytes.len() {
+            self.warnings.at = Some(i);
             match bytes[i] {
                 b'%' => {
                     let end = bytes[i + 1..]
@@ -608,24 +638,35 @@ impl Plotter {
             }
             "TO" => {
                 let mut parts = rest.split(',');
-                if parts.next() == Some(".N") {
-                    self.net = parts
-                        .next()
-                        .map(x2_unescape)
-                        .filter(|n| !n.is_empty() && n != "N/C")
-                        .map(|n| self.net_name(&n));
+                let name = parts.next();
+                let mut value = || parts.next().map(x2_unescape).filter(|v| !v.is_empty());
+                if name == Some(".N") {
+                    self.net = value().filter(|n| n != "N/C").map(|n| self.net_name(&n));
+                } else if name == Some(".P") {
+                    self.pin = value().zip(value()).map(|(designator, number)| {
+                        Arc::new(Pin {
+                            designator,
+                            number,
+                            name: value(),
+                        })
+                    });
                 }
             }
             "TD" => {
                 if rest.is_empty() || rest == ".N" {
                     self.net = None;
                 }
+                if rest.is_empty() || rest == ".P" {
+                    self.pin = None;
+                }
                 if rest.is_empty() || rest == ".AperFunction" {
+                    self.function = None;
                     self.drill_function = DrillFunction::default();
                 }
             }
             "TA" => {
                 if let Some(function) = rest.strip_prefix(".AperFunction,") {
+                    self.function = Some(x2_unescape(function).into());
                     self.drill_function = DrillFunction {
                         plated: layers::plating_from_function(function),
                         protection: layers::via_type_from_function(function),
@@ -663,12 +704,12 @@ impl Plotter {
     }
 
     /// One shared string per net name.
-    fn net_name(&mut self, name: &str) -> Rc<str> {
+    fn net_name(&mut self, name: &str) -> Arc<str> {
         if let Some(n) = self.nets.get(name) {
-            return Rc::clone(n);
+            return Arc::clone(n);
         }
-        let n: Rc<str> = name.into();
-        self.nets.insert(name.to_owned(), Rc::clone(&n));
+        let n: Arc<str> = name.into();
+        self.nets.insert(name.to_owned(), Arc::clone(&n));
         n
     }
 
@@ -813,6 +854,9 @@ impl Plotter {
         if self.drill_function != DrillFunction::default() {
             self.drill_functions.insert(d, self.drill_function);
         }
+        if let Some(function) = &self.function {
+            self.functions.insert(d, Arc::clone(function));
+        }
     }
 
     fn macro_limit(&mut self) {
@@ -844,6 +888,7 @@ impl Plotter {
     fn forget_aperture(&mut self, d: i32) {
         self.apertures.remove(&d);
         self.drill_functions.remove(&d);
+        self.functions.remove(&d);
         self.flashes.remove(&d);
         self.swept.remove(&d);
         self.bodies.remove(&d);
@@ -983,6 +1028,8 @@ impl Plotter {
             region: false,
             clear: self.clear,
             net: self.net.clone(),
+            pin: self.pin.clone(),
+            function: self.aperture.and_then(|d| self.functions.get(&d)).cloned(),
             protection: drill.protection,
             plated: drill.plated,
             path: None,
@@ -1687,6 +1734,8 @@ impl Plotter {
                 region: true,
                 clear: self.clear,
                 net: self.net.clone(),
+                pin: self.pin.clone(),
+                function: self.function.clone(),
                 protection: None,
                 plated: None,
                 path: None,
@@ -1725,6 +1774,9 @@ impl Plotter {
                 it.clear ^= self.clear;
                 if it.net.is_none() {
                     it.net.clone_from(&self.net);
+                }
+                if it.pin.is_none() {
+                    it.pin.clone_from(&self.pin);
                 }
                 if !self.push_item(it) {
                     break;

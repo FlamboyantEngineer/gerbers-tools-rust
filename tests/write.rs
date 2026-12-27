@@ -523,6 +523,38 @@ fn pen(width: Coord) -> Stroke {
     }
 }
 
+/// GT-WRITE-3.1: a filled rectangle is one flash wherever it lies on the sheet.
+#[test]
+fn a_rectangle_far_from_the_origin_is_a_flash() {
+    let half = Point::new(150_001, 250_003);
+    let places = [
+        (0, 0),
+        (123_456_789, -98_765_431),
+        (-499_999_999, 499_999_997),
+        (300_000_001, 280_000_003),
+    ];
+    let mut board = Board::new(2);
+    board.graphics = places
+        .map(|(x, y)| {
+            let at = Point::new(x, y);
+            let shape = Shape::Rect {
+                min: at - half,
+                max: at + half,
+                corner_radius: 0,
+            };
+            dark(Layer::TOP_COPPER, shape)
+        })
+        .into();
+    let (written, _) = round_trip(&board, Layer::TOP_COPPER, &Options::default());
+    assert_eq!(
+        written.text.matches("D03*").count(),
+        places.len(),
+        "{}",
+        written.text
+    );
+    assert!(!written.text.contains("G36*"), "{}", written.text);
+}
+
 /// GT-WRITE-2.1, 2.3, 3.1: the exact file for the openings of a stencil.
 #[test]
 fn equal_openings_share_an_aperture() {

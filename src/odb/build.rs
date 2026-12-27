@@ -2272,6 +2272,7 @@ fn push_pad(
         drill,
         net,
         die: None,
+        id: None,
     });
 }
 

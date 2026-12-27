@@ -1439,10 +1439,11 @@ fn report(design: &mut Design, file: &str, warnings: &[Warning]) {
 
 fn report_into(diagnostics: &mut Vec<Diagnostic>, file: &str, warnings: &[Warning]) {
     for w in warnings {
-        diagnostics.push(Diagnostic {
-            severity: w.severity,
-            code: w.code.to_owned(),
-            message: format!("{file}: {}", w.text()),
+        let message = format!("{file}: {}", w.text());
+        diagnostics.push(match w.severity {
+            ecad_model::Severity::Info => Diagnostic::info(w.code, message),
+            ecad_model::Severity::Warning => Diagnostic::warning(w.code, message),
+            ecad_model::Severity::Error => Diagnostic::error(w.code, message),
         });
     }
 }

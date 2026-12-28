@@ -15,6 +15,7 @@ change of behaviour updates its requirement and its tests in the same pull reque
 | [GROUPS.md](GROUPS.md) | Finding boards among files, job files (`.gbrjob`) | `tests/groups.rs`, `tests/job_files.rs`, `tests/source_files.rs` |
 | [NETLIST.md](NETLIST.md) | IPC-D-356 records, and net assignment to copper | `tests/netlist.rs`, `src/netlist.rs` |
 | [ODB.md](ODB.md) | ODB++ jobs | `tests/odb.rs`, `src/odb/` |
+| [STATISTICS.md](STATISTICS.md) | Areas, drill list, holes to plug, thickness and build of a board | `tests/statistics.rs` |
 | [WRITE.md](WRITE.md) | Writing a layer as Gerber and holes as Excellon | `tests/write.rs` |
 | [ARCHIVES.md](ARCHIVES.md) | ZIP, tar, gzip and `compress` | `src/odb/archive.rs`, `tests/odb.rs` |
 | [DIAGNOSTICS.md](DIAGNOSTICS.md) | Every diagnostic code, how repeats merge, and every limit | `src/warning.rs` |

@@ -134,6 +134,25 @@ for file in &set.files {
 
 To read one format without a board, see the modules `gerber`, `excellon`, `ipc356` and `job`.
 
+## Statistics
+
+`statistics` gives what a board house asks about a board: the area of the copper, the exposed copper, the solder mask and the
+silkscreen with their inverse, the drill list, the holes to plug, the finished thickness and the layers of the build.
+
+```rust
+use gerber_tools::{SourceFile, read_set, statistics};
+
+let top = "%FSLAX46Y46*%%MOMM*%%ADD10R,4X2*%D10*X5000000Y2000000D03*M02*";
+let design = read_set(&[SourceFile { name: "board-F_Cu.gbr", text: top }]);
+let found = statistics::of(&design).unwrap();
+assert!((found.copper[0].surface.unwrap().covered_mm2 - 8.0).abs() < 1e-3);
+for drill in &found.drills {
+    println!("{} holes of {} nm", drill.count, drill.diameter);
+}
+```
+
+What the files do not tell is `None`, such as the holes to plug of most sets. [The rules](specs/STATISTICS.md).
+
 ## Write files
 
 ```rust

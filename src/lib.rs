@@ -49,6 +49,11 @@
 //! is opened. [`odb::archive`] unpacks archives in memory. A
 //! [`Warning`] is one problem these report.
 //!
+//! # Statistics
+//!
+//! [`statistics::of`] gives what a board house asks about a design that was read: areas of copper, exposed copper,
+//! solder mask and silkscreen, the drill list, the holes to plug, the finished thickness and the layers of the build.
+//!
 //! # Conventions
 //!
 //! Lengths are integer nanometres, Y up, angles in degrees counter-clockwise. Input is taken
@@ -80,6 +85,7 @@ pub mod odb;
 mod protection;
 mod set;
 mod source;
+pub mod statistics;
 #[cfg(test)]
 mod summary;
 pub mod warning;
@@ -692,7 +698,8 @@ impl<'a> SetReader<'a> {
             }
             if let Some((code, text)) = art.polarity_warning {
                 let note = Diagnostic::warning(code, format!("{}: {text}", art.name));
-                design.diagnostics.push(note.in_file(art.path));
+                let note = note.in_file(art.path).on_layer(layer.key());
+                design.diagnostics.push(note);
             }
             let items = std::mem::take(&mut art.image.items);
             if let Some(mark) = art.mark {

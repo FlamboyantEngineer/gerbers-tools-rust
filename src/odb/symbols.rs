@@ -263,6 +263,19 @@ impl Std {
         })
     }
 
+    /// Whether it joins copper or marks a place, and is no land.
+    pub fn is_thermal(self) -> bool {
+        matches!(
+            self,
+            Std::ThermalRound(..)
+                | Std::ThermalSquare(..)
+                | Std::ThermalSquareRound(..)
+                | Std::ThermalRect(..)
+                | Std::Moire(..)
+                | Std::Null
+        )
+    }
+
     /// The symbol's geometry around its origin: dark pieces only.
     pub fn pieces(self) -> Vec<Exposed> {
         let outline = |c: Contour| {

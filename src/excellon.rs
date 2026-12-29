@@ -25,6 +25,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use ecad_model::board::ViaProtection;
+use ecad_model::fabrication::{Evidence, HoleFunction};
 use ecad_model::geometry::{Coord, NM_PER_MIL, NM_PER_MM, Point};
 use ecad_model::layer::Side;
 
@@ -136,13 +137,28 @@ pub fn read_bytes(bytes: &[u8]) -> DrillFile {
 /// assert_eq!(excellon::read_with(text, &options).holes[0].start.x, 100_000_000);
 /// ```
 pub fn read_with(bytes: &[u8], options: &ReadOptions<'_>) -> DrillFile {
-    read_within(bytes, options, None, MAX_HOLES).0
+    read_within(bytes, options, None, MAX_HOLES).file
 }
 
-/// A drill file as [`read_within`] gives it: the file, the number format that a set may try to
-/// improve on, and whether its layer pair comes from its name only (which a set must confirm,
-/// since a date or a revision can look like one).
-pub(crate) type ReadDrill = (DrillFile, Option<Format>, bool);
+/// What a drill file says of a hole beside its geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct HoleFacts {
+    pub(crate) function: Option<HoleFunction>,
+    /// How [`Drilled::plated`] is known.
+    pub(crate) plating: Evidence,
+}
+
+/// A drill file as [`read_within`] gives it.
+pub(crate) struct ReadDrill {
+    pub(crate) file: DrillFile,
+    /// One for each hole of the file.
+    pub(crate) facts: Vec<HoleFacts>,
+    /// The number format that a set may try to improve on.
+    pub(crate) assumed: Option<Format>,
+    /// Whether the layer pair comes from the name of the file only, which a set must confirm: a date
+    /// or a revision can look like one.
+    pub(crate) pair_from_name: bool,
+}
 
 /// The number format of integer coordinates in a drill file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,9 +228,7 @@ pub(crate) fn read_within(
             "the file ends without M30; its end may be missing",
         );
     }
-    let assumed = r.assumed;
-    let (file, pair_from_name) = r.finish(options, &text);
-    (file, assumed, pair_from_name)
+    r.finish(options, &text)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -258,6 +272,10 @@ struct Reader {
     /// Sticky via protection for the tools defined next (`TA.AperFunction`).
     current_protection: ViaProtection,
     tool_protection: HashMap<u32, ViaProtection>,
+    /// The use of the tools defined next (`TA.AperFunction`), of each tool and of each hole.
+    current_function: Option<HoleFunction>,
+    tool_functions: HashMap<u32, HoleFunction>,
+    functions: Vec<Option<HoleFunction>>,
     file_function: Option<String>,
     pos: Point,
     incremental: bool,
@@ -512,6 +530,9 @@ impl Reader {
             current_type: None,
             current_protection: ViaProtection::default(),
             tool_protection: HashMap::new(),
+            current_function: None,
+            tool_functions: HashMap::new(),
+            functions: Vec::new(),
             file_function: None,
             pos: Point::ZERO,
             incremental: false,
@@ -710,6 +731,8 @@ impl Reader {
                     ..h.clone()
                 };
                 self.out.holes.push(copy);
+                let function = self.functions.get(k).copied().flatten();
+                self.functions.push(function);
             }
         }
     }
@@ -722,12 +745,14 @@ impl Reader {
                 self.file_function = Some(f.trim().to_owned());
             } else if let Some(f) = a.strip_prefix("TA.APERFUNCTION,") {
                 self.current_type = layers::plating_from_function(f);
+                self.current_function = layers::hole_from_function(f);
                 // A one-sided type does not name its side, which is then taken to be the top.
                 self.current_protection = layers::via_type_from_function(f)
                     .map(|kind| ViaProtection::from_ipc4761(kind, Side::Top))
                     .unwrap_or_default();
             } else if matches!(a.trim_end_matches('*'), "TD" | "TD.APERFUNCTION") {
                 self.current_type = None;
+                self.current_function = None;
                 self.current_protection = ViaProtection::default();
             }
             return;
@@ -943,6 +968,10 @@ impl Reader {
             self.tools.insert(n, dia);
             self.tool_order.push(n);
             self.tool_protection.insert(n, self.current_protection);
+            match self.current_function {
+                Some(function) => self.tool_functions.insert(n, function),
+                None => self.tool_functions.remove(&n),
+            };
             if let Some(t) = self.current_type {
                 self.tool_plated.insert(n, t);
             } else {
@@ -1091,6 +1120,8 @@ impl Reader {
         if self.at_limit() {
             return;
         }
+        self.functions
+            .push(self.tool_functions.get(&self.tool).copied());
         self.out.holes.push(Drilled {
             start,
             end,
@@ -1306,14 +1337,13 @@ impl Reader {
         }
     }
 
-    /// The file, and whether its layer pair comes from its name.
-    fn finish(mut self, options: &ReadOptions<'_>, text: &str) -> (DrillFile, bool) {
+    fn finish(mut self, options: &ReadOptions<'_>, text: &str) -> ReadDrill {
         let functions = [self.file_function.as_deref(), options.job_function];
-        self.out.plated = functions
+        let stated = functions
             .iter()
             .flatten()
-            .find_map(|f| layers::plating_from_function(f))
-            .or_else(|| layers::plating_from_name(options.name));
+            .find_map(|f| layers::plating_from_function(f));
+        self.out.plated = stated.or_else(|| layers::plating_from_name(options.name));
         let from_function = functions
             .iter()
             .flatten()
@@ -1321,7 +1351,21 @@ impl Reader {
         self.out.layers = from_function.or_else(|| layers::layer_pair_from_name(options.name));
         let pair_from_name = from_function.is_none() && self.out.layers.is_some();
         let file = self.out.plated;
-        for h in &mut self.out.holes {
+        let mut facts = Vec::with_capacity(self.out.holes.len());
+        for (h, function) in self
+            .out
+            .holes
+            .iter_mut()
+            .zip(std::mem::take(&mut self.functions))
+        {
+            let plating = if h.plated.or(stated).is_some() {
+                Evidence::Stated
+            } else if file.is_some() {
+                Evidence::Inferred
+            } else {
+                Evidence::Unknown
+            };
+            facts.push(HoleFacts { function, plating });
             h.plated = h.plated.or(file);
         }
         if self.tools.is_empty() && self.comment_sizes.is_empty() && !self.out.holes.is_empty() {
@@ -1349,7 +1393,12 @@ impl Reader {
         });
         self.out.format_assumed = self.guessed;
         self.out.warnings = self.warnings.into_vec_of(text.as_bytes());
-        (self.out, pair_from_name)
+        ReadDrill {
+            file: self.out,
+            facts,
+            assumed: self.assumed,
+            pair_from_name,
+        }
     }
 }
 

@@ -122,7 +122,10 @@ connected copper and names it.
   copper by its netlist and its index there.
 - **9.4** Each netlist comes with its records and its `Placement`: the mirroring, the shift and the share of the points that
   match (GT-NET-2). `Placement::apply` gives the board position of a record. Net names in the records are those of the board (GT-NET-6).
-- **9.5** The order is by net, layer and position, the same on every read.
+- **9.5** `NetlistReport::coverage` holds what the check leaves open: the points on copper with several nets or on several
+  pieces of copper, and the nets that may be shorted or open unnoticed (GT-STAT-3.3, 3.5). `Placement::residual` is how far
+  the pads and holes still are from the points, the median in X and in Y.
+- **9.6** The order is by net, layer and position, the same on every read.
 
 ## Known gaps
 

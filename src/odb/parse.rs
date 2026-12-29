@@ -194,6 +194,13 @@ impl Attrs {
             .find(|(i, _)| *i == index)
             .and_then(|(_, v)| v.as_deref())
     }
+
+    /// Whether the yes-or-no attribute `index` is set. It is written without a value.
+    pub fn is_set(&self, index: usize) -> bool {
+        let no = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "0" | "no" | "false");
+        let mut found = self.list.iter().filter(|(i, _)| *i == index);
+        found.any(|(_, v)| !v.as_deref().is_some_and(no))
+    }
 }
 
 /// Splits a record at its first `;` outside single quotes: a quoted value (a `PRP` value, the
@@ -261,28 +268,24 @@ pub struct Orient {
 }
 
 impl Orient {
+    /// A turn clockwise with a mirror after it, as files write it. A turn before the mirror is the opposite one after it.
+    fn turned(cw: f64, mirror: bool) -> Self {
+        Self {
+            cw: if mirror { -cw } else { cw },
+            mirror,
+        }
+    }
+
     /// Reads an orientation definition from `words`: a legacy code `0`..`7` (multiples of 90
     /// degrees, `4`..`7` mirrored), or `8 <angle>` / `9 <angle>` (any angle, `9` mirrored).
     /// Returns it and how many words it used.
     fn read(words: &[&str]) -> Option<(Orient, usize)> {
         let code: i64 = words.first()?.parse().ok()?;
         match code {
-            0..=7 => Some((
-                Orient {
-                    cw: (code % 4) as f64 * 90.0,
-                    mirror: code >= 4,
-                },
-                1,
-            )),
+            0..=7 => Some((Self::turned((code % 4) as f64 * 90.0, code >= 4), 1)),
             8 | 9 => {
                 let angle: f64 = words.get(1)?.parse().ok().filter(|a: &f64| a.is_finite())?;
-                Some((
-                    Orient {
-                        cw: angle,
-                        mirror: code == 9,
-                    },
-                    2,
-                ))
+                Some((Self::turned(angle, code == 9), 2))
             }
             _ => None,
         }
@@ -1000,6 +1003,33 @@ pub struct PackagePin {
     pub name: String,
     /// Centre in the package frame.
     pub center: Point,
+    /// How it is mounted.
+    pub mount: Option<Mount>,
+}
+
+/// The mount type of a package pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mount {
+    /// `S` and `D`: on the surface.
+    Surface,
+    /// `T` and `R`: a lead in a hole.
+    Through,
+    /// `P`: pressed into a hole.
+    PressFit,
+    /// `H`: a hole without a lead.
+    Hole,
+}
+
+impl Mount {
+    fn read(word: &str) -> Option<Self> {
+        Some(match word {
+            "S" | "D" => Self::Surface,
+            "T" | "R" => Self::Through,
+            "P" => Self::PressFit,
+            "H" => Self::Hole,
+            _ => return None,
+        })
+    }
 }
 
 /// A package (footprint) definition.
@@ -1169,6 +1199,7 @@ pub fn eda(text: &str, default_units: Units, quota: &Quota, warnings: &mut Warni
                     pkg.pins.push(PackagePin {
                         name: (*name).to_owned(),
                         center: units.point(x, y),
+                        mount: w.get(7).and_then(|m| Mount::read(m)),
                     });
                 }
             }

@@ -106,8 +106,12 @@ Folders and case do not matter. The first rule that fits decides.
 - **5.3** The thickness is the job file's, else 1.6 mm (GT-SET-3.2). The stack-up is the job's `MaterialStackup` when it
   has as many copper layers as the board, else it is left out with the note `gerber.layers.stackup-mismatch`. Its rows
   `Copper`, `Dielectric`, `SolderMask`, `Legend` and `SolderPaste` give the thickness, name, material, permittivity,
-  loss tangent and colour (`R<n>G<n>B<n>`, `#rrggbb` or the name of a usual ink); others are skipped. The first mask
-  and legend with a colour give those of the board.
+  loss tangent, colour (`R<n>G<n>B<n>`, `#rrggbb` or the name of a usual ink) and `Notes`, which become the description
+  of the material; others are skipped. The first mask and legend with a colour give those of the board. A row without a
+  thickness has 0.
+- **5.4** `FabricationData::thickness` is the thickness that the job file states, and `None` for the usual 1.6 mm.
+  `ImpedanceControlled`, `EdgePlating`, `EdgeConnector` and `EdgeConnectorBevelled` of its `GeneralSpecs` give `Board::build`
+  when they are `true`.
 
 ## GT-LAYER-6 Polarity
 
@@ -125,7 +129,7 @@ Folders and case do not matter. The first rule that fits decides.
   also stay graphics of the layer. Boards of a panel that touch are outlines of their own when each is drawn
   whole. Closed drawings without an area are left out, with `gerber.layers.flat-outline`.
 - **7.2** When the outline layer has nothing to join, mechanical layer 1 is used if it closes, with the note
-  `gerber.layers.outline-from-mechanical`; then a netlist's `BOARD_EDGE` (GT-NET-7).
+  `gerber.layers.outline-from-mechanical`; what does not close there only counts as open in `ProfileReport`; then a netlist's `BOARD_EDGE` (GT-NET-7).
 - **7.3** Strokes that do not close give `gerber.layers.open-outline`. If a closed contour covers the whole
   drawing, or they cover at least half its box together, the closed contours are the outline. If not, the box of the drawing
   is the outline and the closed contours are cut-outs. A box without an area is no outline: 7.2 goes on.
@@ -139,3 +143,37 @@ Folders and case do not matter. The first rule that fits decides.
 - **8.3** A layer pair in the name of a filling or capping file (`-filling-front-in1`, GT-DRILL-6.2) limits it to the
   holes with that span. A mark on one side counts only for holes that reach the side.
 - **8.4** Marks at no such hole give one `gerber.layers.no-hole-to-protect` for the file.
+
+## GT-LAYER-9 Lands
+
+`Board::fabrication` says which graphics of a positive copper layer are lands, as a `LandRecord` for each.
+
+- **9.1** Every dark flash (`D03`) is a land, also in an aperture block and in the copies of a step and repeat. Its
+  record names the graphics it became, its net's pin (`TO.P`), and its origin, size, shape and rotation (`%LR`, `%LM`
+  and `%LS` included). A flash whose aperture has no function has a record without one.
+- **9.2** The function comes from `TA.AperFunction`:
+
+| Aperture function | `LandFunction` |
+| --- | --- |
+| `ComponentPad` | `ThroughHole` |
+| `SMDPad` | `SurfaceMount` |
+| `BGAPad` | `Bga` |
+| `ConnectorPad` | `Connector` |
+| `HeatsinkPad` | `Thermal` |
+| `ViaPad` | `Via` |
+| `TestPad` | `Test` |
+| `CastellatedPad` | `Castellated` |
+| `FiducialPad` | `Fiducial` |
+| `WasherPad` | `Mechanical` |
+| `OtherPad`, another name that ends in `Pad` | none, but a land |
+
+  `CuDef` and `SMDef` say what gives the land its size. Every other function (`Conductor`, `EtchedComponent`,
+  `NonConductor`, `ThermalReliefPad`, `AntiPad`, `Profile`, …) says that the flash is no land.
+- **9.3** The shape is that of a standard circle, rectangle or obround, and of a macro that covers a rectangle, a rounded
+  rectangle, an oval or a circle around its origin: one box, or two or four equal discs whose area with what
+  lies between them is that of the macro within 0.5 %. Its own rotation counts towards that of the flash. Others have no
+  shape, and the size of their box before the rotation.
+- **9.4** A region (`G36`) is a land only when its function is that of one. It has no flash. Draws are no lands.
+- **9.5** A flash without a function whose longer side is below 50 µm paints an area and is no land.
+- **9.6** The flashes of a negative copper layer are its gaps, and clear ones are gaps too: no lands.
+- **9.7** A set gives up to 500 000 records; the first file that has more gets the note `gerber.layers.land-limit`.

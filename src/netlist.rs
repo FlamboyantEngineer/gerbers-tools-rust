@@ -102,7 +102,7 @@ struct Plated {
 
 /// Whether a record names copper. A tooling hole does not. An unplated hole does when it has a
 /// land, which then has a net of its own; the hole joins no layers.
-fn electrical(p: &TestPoint) -> bool {
+pub(crate) fn electrical(p: &TestPoint) -> bool {
     p.kind % 100 != 67
         && p.hole
             .is_none_or(|h| h.plated != Some(false) || p.size.0.max(p.size.1) > h.diameter)
@@ -230,8 +230,40 @@ pub struct NetlistReport {
     pub opens: Vec<Open>,
     /// Copper objects that clearances cut into parts on different nets, by graphic.
     pub split: Vec<SplitObject>,
-    /// Points with a net that are on no copper.
+    /// Points with a net that are on no copper. For the netlist of an ODB++ job, those on no land.
     pub unplaced: Vec<NetlistPoint>,
+    /// What the check could not decide or did not look at. `None` in a report that an older version of this crate stored.
+    pub coverage: Option<CheckCoverage>,
+}
+
+/// What the check of a [`NetlistReport`] leaves open.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct CheckCoverage {
+    /// Points with a net on copper that also has another one, or on several pieces of copper that nothing joins.
+    pub ambiguous: Vec<NetlistPoint>,
+    /// Points with a net on copper that has only another one, or none. Only in an ODB++ job, whose copper has the nets of
+    /// `eda/data`: the copper of a Gerber set takes its nets from the points.
+    pub mismatched: Vec<NetlistPoint>,
+    /// The nets that are in no short, but may be in one that was not looked for, in alphabetical order.
+    pub unchecked_shorts: Vec<String>,
+    /// The nets that are not open, but may be so unnoticed, in alphabetical order.
+    pub unchecked_opens: Vec<String>,
+}
+
+/// What a netlist was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[non_exhaustive]
+pub enum NetlistFormat {
+    /// An IPC-D-356 file.
+    #[default]
+    Ipc356,
+    /// The netlist of a step of an ODB++ job. It names no pins.
+    OdbPlusPlus,
 }
 
 /// A netlist of a [`NetlistReport`].
@@ -241,6 +273,9 @@ pub struct NetlistReport {
 pub struct CheckedNetlist {
     /// The name of its file, as the caller gave it.
     pub name: String,
+    /// What it was read from.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub format: NetlistFormat,
     /// Its records, at the positions of the file. The names of nets are those of
     /// [`Board::nets`]: a name that the file has shortened is the full one.
     pub netlist: Netlist,
@@ -264,6 +299,9 @@ pub struct Placement {
     /// the netlist fits nowhere and lies as its file has it. `None` when there was nothing to
     /// compare.
     pub matched: Option<f64>,
+    /// How far the pads and holes still are from the points looked at, the median in X and in Y. `None` when none is at a
+    /// pad or hole.
+    pub residual: Option<Point>,
 }
 
 impl Placement {
@@ -337,6 +375,12 @@ pub struct NetlistPoint {
     pub point: usize,
 }
 
+impl NetlistPoint {
+    pub(crate) fn new(netlist: usize, point: usize) -> Self {
+        Self { netlist, point }
+    }
+}
+
 impl NetlistReport {
     /// The component pins of the netlists: one for each net of a pin, where its first point is.
     /// Vias, which writers call `VIA`, are not pins.
@@ -360,12 +404,7 @@ impl NetlistReport {
                     pin: p.pin.clone(),
                     net,
                     position: file.placement.apply(p.position),
-                    side: match p.access {
-                        Some(1) => Some(Side::Top),
-                        Some(2) if !physical => Some(Side::Bottom),
-                        Some(n) if n == count => Some(Side::Bottom),
-                        _ => None,
-                    },
+                    side: access_side(p, physical, count),
                 });
             }
         }
@@ -373,10 +412,21 @@ impl NetlistReport {
     }
 }
 
+/// The one side of a board with `count` copper layers from which a point can be touched. `physical` is
+/// [`has_physical_access`] of its netlist.
+pub(crate) fn access_side(p: &TestPoint, physical: bool, count: u8) -> Option<Side> {
+    match p.access {
+        Some(1) => Some(Side::Top),
+        Some(2) if !physical => Some(Side::Bottom),
+        Some(n) if n == count => Some(Side::Bottom),
+        _ => None,
+    }
+}
+
 /// Whether a netlist counts layers through the stack. Some writers use A02 for the back
 /// regardless of stack size. Only in-range surface accesses establish physical numbering: a
 /// buried via or tooling hole is not evidence about SMD numbering.
-fn has_physical_access(netlist: &Netlist, count: u8) -> bool {
+pub(crate) fn has_physical_access(netlist: &Netlist, count: u8) -> bool {
     netlist.points.iter().any(|p| {
         p.kind % 100 == 27 && !unplated(p) && p.access.is_some_and(|a| a > 2 && a <= count)
     })
@@ -433,7 +483,12 @@ pub(crate) fn check(
         .iter()
         .map(|(name, n)| {
             let points: Vec<&TestPoint> = n.points.iter().filter(|p| electrical(p)).collect();
-            align(&anchors, &anchor_set, tried, &points, name, diagnostics)
+            let placed = align(&anchors, &anchor_set, tried, &points, name, diagnostics);
+            let sampled = sampled(&points).map(|p| anchor_set.nearest_offset(placed.apply(p)));
+            Placement {
+                residual: median(sampled.flatten()),
+                ..placed
+            }
         })
         .collect();
 
@@ -502,6 +557,11 @@ pub(crate) fn check(
     let mut coverage = Vec::new();
     let mut seed_owner: Vec<Option<Found>> = vec![None; seeds.len()];
     let mut hole_owners = vec![None; holes.len()];
+    // Copper that is not followed: negative planes, and layers that are left out or have no file.
+    let is_listed = |l: &Layer| board.layers.iter().any(|i| i.layer == *l);
+    let mut unfollowed: Vec<Layer> = board.copper_layers();
+    unfollowed.retain(|l| !positive.contains(l));
+    unfollowed.retain(|l| board.negative_planes.contains(l) || !is_listed(l));
     let pitches = pitches(board, &positive, paint);
     let base = pitch(board, &positive);
     let used = || pitches.iter().flatten().copied();
@@ -540,6 +600,9 @@ pub(crate) fn check(
     let mut parts_limited = false;
     let mut search_limited = false;
     for (&layer, &pitch) in positive.iter().zip(&pitches) {
+        if pitch.is_none() {
+            unfollowed.push(layer);
+        }
         let Some(grid) = pitch.and_then(|p| Grid::paint(board, layer, p, &mut islands)) else {
             continue;
         };
@@ -640,6 +703,32 @@ pub(crate) fn check(
                 at: seed.at,
             };
             add_net(&mut nets_of, root, place);
+        }
+    }
+    let mut coverage_of = NetCoverage::default();
+    for (hole, owner) in holes.iter().zip(&hole_owners) {
+        if unfollowed.iter().any(|&l| hole.span.contains(l)) {
+            coverage_of.partial.extend(owner.map(|o| islands.find(o)));
+        }
+    }
+    for (seed, owner) in seeds.iter().zip(&seed_owner) {
+        if let Some(owner) = owner {
+            let roots = coverage_of.roots.entry(seed.net).or_default();
+            roots.insert(islands.find(*owner));
+        }
+    }
+    let mut ambiguous = Vec::new();
+    for (point, range) in &ranges {
+        let owners = seed_owner[range.start..range.end].iter().flatten();
+        let roots: BTreeSet<usize> = owners.map(|&o| islands.find(o)).collect();
+        let record = &netlists[point.netlist].1.points[point.point];
+        if roots.is_empty() {
+            coverage_of.lost.extend(record.net.as_deref());
+        }
+        let is_shared = |root| nets_of.get(root).is_some_and(|nets| nets.len() > 1);
+        // An unplated hole may have a land of the net on each side.
+        if roots.iter().any(is_shared) || roots.len() > 1 && !unplated(record) {
+            ambiguous.push(*point);
         }
     }
     report.unplaced = ranges
@@ -825,6 +914,23 @@ pub(crate) fn check(
         ));
     }
     outline_from_netlist(board, &netlists, &placements, &file, diagnostics);
+    let of_net = |name: &str| aliases.get(name).copied().or_else(|| interner.get(name));
+    let names = |failed: &BTreeSet<NetId>, all: bool| -> Vec<String> {
+        let nets = netlists.iter().flat_map(|(_, n)| n.nets());
+        let open = nets.filter(|net| all || !coverage_of.is_whole(net));
+        let open = open.filter_map(of_net).filter(|id| !failed.contains(id));
+        let names: BTreeSet<&str> = open.map(|id| board.nets[id].name.as_str()).collect();
+        names.into_iter().map(str::to_owned).collect()
+    };
+    let places = report.shorts.iter().flat_map(|s| &s.places);
+    let shorted: BTreeSet<NetId> = places.map(|p| p.net).collect();
+    let opened: BTreeSet<NetId> = report.opens.iter().map(|o| o.net).collect();
+    report.coverage = Some(CheckCoverage {
+        ambiguous,
+        mismatched: Vec::new(),
+        unchecked_shorts: names(&shorted, false),
+        unchecked_opens: names(&opened, !board.negative_planes.is_empty()),
+    });
     let full_names: HashMap<String, &str> = aliases
         .into_iter()
         .map(|(short, id)| (short.to_owned(), board.nets[id].name.as_str()))
@@ -842,12 +948,32 @@ pub(crate) fn check(
             }
             CheckedNetlist {
                 name: name.to_owned(),
+                format: NetlistFormat::Ipc356,
                 netlist,
                 placement,
             }
         })
         .collect();
     Some(report)
+}
+
+/// How much of the copper of each net of the netlists was followed.
+#[derive(Default)]
+struct NetCoverage<'a> {
+    /// The islands that the points of a net are on, by its name in the netlist.
+    roots: HashMap<&'a str, BTreeSet<usize>>,
+    /// Islands with a plated hole that goes through copper which is not followed.
+    partial: HashSet<usize>,
+    /// Nets with a point on no copper.
+    lost: HashSet<&'a str>,
+}
+
+impl NetCoverage<'_> {
+    /// Whether all points of a net are on copper that is followed as far as it goes.
+    fn is_whole(&self, net: &str) -> bool {
+        let is_followed = |roots: &BTreeSet<usize>| !roots.iter().any(|r| self.partial.contains(r));
+        !self.lost.contains(net) && self.roots.get(net).is_some_and(is_followed)
+    }
 }
 
 /// The nets of each island, with the first place that names each.
@@ -1208,39 +1334,37 @@ fn layer_bbox(board: &Board, layer: Layer) -> BBox {
 /// Where netlist points can match the artwork: plated hole centres and the centres of
 /// flashed copper (filled circles and small filled polygons).
 fn anchors(board: &Board) -> Vec<Point> {
-    let mut out: Vec<Point> = board
-        .holes
-        .iter()
-        .filter(|h| h.drill.plated)
+    let holes = board.holes.iter().filter(|h| h.drill.plated);
+    holes
         .map(|h| h.position)
-        .collect();
-    for g in &board.graphics {
-        if !g.layer.is_copper() || g.clear || !g.filled {
-            continue;
-        }
-        match &g.shape {
-            Shape::Circle { center, .. } => out.push(*center),
-            Shape::Polygon(p) => {
-                let b = p.outline.bbox();
-                if b.width() < 10_000_000 && b.height() < 10_000_000 {
-                    out.push(b.center());
-                }
-            }
-            _ => {}
-        }
+        .chain(board.graphics.iter().filter_map(flash_center))
+        .collect()
+}
+
+/// The centre of a copper graphic that may be a flash.
+pub(crate) fn flash_center(g: &Graphic) -> Option<Point> {
+    if !g.layer.is_copper() || g.clear || !g.filled {
+        return None;
     }
-    out
+    match &g.shape {
+        Shape::Circle { center, .. } => Some(*center),
+        Shape::Polygon(p) => {
+            let b = p.outline.bbox();
+            (b.width() < 10_000_000 && b.height() < 10_000_000).then(|| b.center())
+        }
+        _ => None,
+    }
 }
 
 /// Positions with their index, by cell.
-struct PointSet {
+pub(crate) struct PointSet {
     cells: HashMap<(i64, i64), Vec<(Point, usize)>>,
 }
 
 impl PointSet {
     const CELL: i64 = MATCH_TOLERANCE * 2;
 
-    fn new(points: impl IntoIterator<Item = Point>) -> Self {
+    pub(crate) fn new(points: impl IntoIterator<Item = Point>) -> Self {
         let mut cells: HashMap<(i64, i64), Vec<(Point, usize)>> = HashMap::new();
         for (k, p) in points.into_iter().enumerate() {
             let cell = cells
@@ -1254,7 +1378,7 @@ impl PointSet {
     }
 
     /// Offsets and indices of the positions within the tolerance of `p`.
-    fn offsets(&self, p: Point) -> impl Iterator<Item = (Point, usize)> {
+    pub(crate) fn offsets(&self, p: Point) -> impl Iterator<Item = (Point, usize)> {
         let (cx, cy) = (p.x.div_euclid(Self::CELL), p.y.div_euclid(Self::CELL));
         (-1..=1)
             .flat_map(|dx| (-1..=1).map(move |dy| (dx, dy)))
@@ -1276,6 +1400,36 @@ impl PointSet {
     }
 }
 
+/// Up to 400 points, spread over the file.
+fn sampled(points: &[&TestPoint]) -> impl Iterator<Item = Point> {
+    let step = points.len().div_ceil(400).max(1);
+    points.iter().step_by(step).map(|p| p.position)
+}
+
+/// The median of offsets, in X and in Y by themselves.
+pub(crate) fn median(offsets: impl Iterator<Item = Point>) -> Option<Point> {
+    let (mut xs, mut ys): (Vec<_>, Vec<_>) = offsets.map(|d| (d.x, d.y)).unzip();
+    if xs.is_empty() {
+        return None;
+    }
+    let mid = xs.len() / 2;
+    Some(Point::new(
+        *xs.select_nth_unstable(mid).1,
+        *ys.select_nth_unstable(mid).1,
+    ))
+}
+
+/// Finds how one netlist lines up with `anchors`, as [`align`] does.
+pub(crate) fn align_one(
+    anchors: &[Point],
+    set: &PointSet,
+    points: &[&TestPoint],
+    file: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Placement {
+    align(anchors, set, MAX_ANCHORS, points, file, diagnostics)
+}
+
 /// Finds how the netlist lines up with the artwork. Keeps the identity when most points
 /// already match (or nothing can be compared), and when too few points agree on a shift.
 fn align(
@@ -1289,9 +1443,7 @@ fn align(
     if anchors.is_empty() || points.is_empty() {
         return Placement::default();
     }
-    // Up to 400 points, spread over the file.
-    let step = points.len().div_ceil(400).max(1);
-    let sample: Vec<Point> = points.iter().step_by(step).map(|p| p.position).collect();
+    let sample: Vec<Point> = sampled(points).collect();
     let score = |t: Placement| {
         sample
             .iter()
@@ -1384,17 +1536,11 @@ fn align(
     if s >= 0.5 && s >= identity + 0.2 {
         // The vote finds a bin, not the origin. Refine its centre using the
         // median residual so IPC rounding and non-centred pads don't bias it.
-        let (mut xs, mut ys): (Vec<_>, Vec<_>) = sample
+        let near = sample
             .iter()
-            .filter_map(|&p| set.nearest_offset(t.apply(p)))
-            .map(|d| (d.x, d.y))
-            .unzip();
-        let mid = xs.len() / 2;
+            .filter_map(|&p| set.nearest_offset(t.apply(p)));
         let refined = Placement {
-            shift: Point::new(
-                t.shift.x + *xs.select_nth_unstable(mid).1,
-                t.shift.y + *ys.select_nth_unstable(mid).1,
-            ),
+            shift: t.shift + median(near).unwrap_or_default(),
             ..t
         };
         let refined_score = score(refined);

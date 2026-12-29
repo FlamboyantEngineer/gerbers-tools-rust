@@ -7,21 +7,29 @@ use ecad_model::board::{
     Board, BoardText, Component, Drill, Graphic, Hole, NetId, NetInterner, Pad, PadCopper, PadKind,
     PadShape, TextRole, Track, Via, ViaMask, ViaProtection, Zone,
 };
+use ecad_model::fabrication::{
+    Evidence, Flash, HoleFunction, HoleRecord, LandFunction, LandRecord,
+};
 use ecad_model::geometry::{
-    BBox, Contour, Coord, Point, Polygon, Shape, Size, Stroke, Text, TextMetrics, TextStyle,
-    normalize_degrees, signed_area,
+    BBox, Contour, Coord, PathSegment, Point, Polygon, Shape, Size, Stroke, Text, TextMetrics,
+    TextStyle, normalize_degrees, signed_area,
 };
 use ecad_model::layer::{Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial};
+use ecad_model::outline::DEFAULT_TOLERANCE;
 use ecad_model::stackup::DielectricKind;
-use ecad_model::{Design, Diagnostic};
+use ecad_model::{Design, Diagnostic, Owner};
 
-use super::parse::{self, Block, Comp, Eda, Feature, Features, Kind, Orient, SubnetKind, Units};
+use super::facts::{Basis, Tools, Uses};
+use super::parse::{
+    self, Block, Comp, Eda, Feature, Features, Kind, Mount, Orient, SubnetKind, Units,
+};
 use super::symbols::Std;
-use super::{Job, Quota, Step};
+use super::{Job, MatrixLayer, Quota, Step};
 use crate::Error;
 use crate::aperture::{Budget, Exposed, Piece, convex_hull, pieces_cost, stadium};
 use crate::protection::{self, Mark, Marks};
 use crate::warning::Warnings;
+use crate::{NetlistReport, ProfileReport, ProfileSource};
 
 /// Deepest nesting of user symbols inside user symbols.
 const MAX_SYMBOL_DEPTH: usize = 8;
@@ -780,6 +788,7 @@ struct Land {
     rotation: f64,
     /// The `ID` of its feature.
     id: Option<String>,
+    function: Option<LandFunction>,
 }
 
 /// A drilled feature.
@@ -792,6 +801,39 @@ struct Drilled {
     span: Option<LayerSpan>,
     /// The `ID` of its feature.
     id: Option<String>,
+    facts: DrillFacts,
+}
+
+impl Drilled {
+    /// Whether the job says that it is plated.
+    fn is_known_plated(&self) -> bool {
+        self.plated && self.facts.plating != Evidence::Unknown
+    }
+}
+
+/// What the job says of a drilled feature beside its geometry.
+#[derive(Clone, Copy)]
+struct DrillFacts {
+    function: Option<HoleFunction>,
+    plating: Evidence,
+    span: Evidence,
+    basis: Basis,
+    /// The number of its layer among the drill layers.
+    source: usize,
+}
+
+impl DrillFacts {
+    fn record(self, owner: Owner, function: Option<HoleFunction>) -> HoleRecord {
+        HoleRecord {
+            function,
+            plating: self.plating,
+            span: self.span,
+            basis: self.basis.0,
+            finished: self.basis.1,
+            source: Some(self.source),
+            ..HoleRecord::new(owner)
+        }
+    }
 }
 
 impl Drilled {
@@ -812,7 +854,7 @@ fn naming<'n>(note: Diagnostic, names: impl IntoIterator<Item = &'n str>) -> Dia
     names.into_iter().fold(note, Diagnostic::about)
 }
 
-/// The copper layers a drill layer runs between; `None` for a through drill. An end that is no
+/// The copper layers a drill layer runs between, `None` for a through drill, and whether the job states them. An end that is no
 /// copper row (a dielectric, a mask) stands for the nearest copper towards the other end. A
 /// span that cannot be understood is reported and reads as through.
 fn span_of(
@@ -820,9 +862,9 @@ fn span_of(
     layers: &[MLayer],
     rows: &HashMap<&str, usize>,
     warnings: &mut Warnings,
-) -> Option<LayerSpan> {
+) -> (Option<LayerSpan>, Evidence) {
     if l.start.is_none() && l.end.is_none() {
-        return None;
+        return (None, Evidence::Unknown);
     }
     let copper = |i: usize| layers[i].layer.filter(|_| layers[i].class == Class::Copper);
     let ends = || {
@@ -848,9 +890,12 @@ fn span_of(
                 ),
             )
             .on_layer(&l.name);
-        return None;
+        return (None, Evidence::Unknown);
     };
-    (span != LayerSpan::THROUGH).then_some(span)
+    (
+        (span != LayerSpan::THROUGH).then_some(span),
+        Evidence::Stated,
+    )
 }
 
 /// Up to [`MAX_NAMES`] names, and how many more there are.
@@ -970,12 +1015,50 @@ impl Grid {
     }
 }
 
+/// What the reader learned beside the board.
+#[derive(Default)]
+pub(crate) struct Facts {
+    pub step: String,
+    pub layers: Vec<MatrixLayer>,
+    pub profile: ProfileReport,
+    pub netlist: Option<NetlistReport>,
+    /// The thickness in a tool table.
+    pub thickness: Option<Coord>,
+}
+
+/// The layers of the matrix for the caller. `drawn` has the number of objects of each.
+fn listed(
+    job: &Job<'_>,
+    sdir: &str,
+    layers: &[MLayer],
+    drawn: &HashMap<&str, usize>,
+) -> Vec<MatrixLayer> {
+    let mut coppers = 0;
+    let mut row = |l: &MLayer| {
+        let is_copper = l.board && l.class == Class::Copper;
+        coppers += usize::from(is_copper);
+        MatrixLayer {
+            name: l.name.clone(),
+            function: l.function.clone(),
+            board: l.board,
+            layer: l.layer,
+            position: is_copper.then_some(coppers),
+            negative: l.negative,
+            supplied: ["features", "components"]
+                .iter()
+                .any(|file| job.has(&format!("{sdir}/layers/{}/{file}", l.key))),
+            objects: drawn.get(l.key.as_str()).copied().unwrap_or(0),
+        }
+    };
+    layers.iter().map(&mut row).collect()
+}
+
 /// Reads the job into `design`.
 pub(crate) fn read(
     job: &Job<'_>,
     options: &super::Options,
     design: &mut Design,
-) -> Result<(), Error> {
+) -> Result<Facts, Error> {
     let info = job.text("misc/info").unwrap_or_default();
     let (info_fields, _) = parse::structured(&info, &job.quota);
     let job_units = parse::get(&info_fields, "UNITS")
@@ -1094,6 +1177,12 @@ pub(crate) fn read(
     let mut comp_ids: HashMap<(bool, usize), Option<usize>> = HashMap::new();
     // The package and `TOP` records of each component, by component id.
     let mut comp_pins: Vec<ComponentPins> = Vec::new();
+    board.fabrication.unstated = vec![
+        LandFunction::Bga,
+        LandFunction::Connector,
+        LandFunction::Thermal,
+        LandFunction::Castellated,
+    ];
     for l in mlayers
         .iter()
         .filter(|l| l.board && l.class == Class::Component)
@@ -1229,8 +1318,11 @@ pub(crate) fn read(
             }
             continue;
         }
-        let tools = tool_plating(job, &format!("{sdir}/layers/{}/tools", l.key));
-        let span = span_of(l, &mlayers, &rows, &mut warnings);
+        let mut tools = Tools::read(job, &format!("{sdir}/layers/{}/tools", l.key), job_units);
+        let (span, span_known) = span_of(l, &mlayers, &rows, &mut warnings);
+        let uses = Uses::of(f);
+        let source = board.fabrication.hole_sources.len();
+        board.fabrication.hole_sources.push(l.name.clone());
         let drill_attribute = f.attr_index(".drill");
         let layer_tags = tags.get(l.key.as_str());
         for (i, item) in f.items.iter().enumerate() {
@@ -1245,15 +1337,15 @@ pub(crate) fn read(
                     }),
                 _ => None,
             };
-            let plated = tools
-                .get(&item.dcode)
-                .copied()
+            let stated = tools
+                .get(item)
+                .and_then(|t| t.plated)
                 .or(symbol_plating)
                 .or_else(|| {
                     let option: usize = item.attrs.value(drill_attribute?)?.parse().ok()?;
                     Some(option != 1)
-                })
-                .unwrap_or(true);
+                });
+            let plated = stated.unwrap_or(true);
             let width = |symbol: usize| {
                 f.symbols
                     .get(&symbol)
@@ -1261,20 +1353,45 @@ pub(crate) fn read(
                     .and_then(Std::line_width)
                     .map(|(w, _)| w)
             };
+            // An oval is a slot: its width, and the way from its middle to one end of its middle line.
+            let slot = |symbol: usize, orient: Orient| {
+                let oval = f.symbols.get(&symbol);
+                match oval.and_then(|s| Std::parse(&s.name, s.units)) {
+                    Some(Std::Oval(w, h)) if w > 0 && h > 0 => {
+                        let half = Point::new((w - h).max(0) / 2, (h - w).max(0) / 2);
+                        Some((w.min(h), orient.apply(Point::new(0, 0), half)))
+                    }
+                    _ => width(symbol).map(|d| (d, Point::new(0, 0))),
+                }
+            };
+            let mut facts = |width: Coord| DrillFacts {
+                function: uses.hole(item, tools.get(item)),
+                plating: match stated {
+                    Some(_) => Evidence::Stated,
+                    None => Evidence::Unknown,
+                },
+                span: span_known,
+                basis: tools.basis(item, width, plated, &job.quota),
+                source,
+            };
             let drilled = match &item.kind {
                 Kind::Pad {
-                    at, symbol, resize, ..
-                } => width(*symbol).map(|d| {
+                    at,
+                    symbol,
+                    resize,
+                    orient,
+                } => slot(*symbol, *orient).map(|(d, half)| {
                     if resize.is_some() {
                         warnings.warn(RESIZED.0, RESIZED.1);
                     }
                     Drilled {
-                        at: *at,
-                        end: *at,
+                        at: *at - half,
+                        end: *at + half,
                         diameter: d,
                         plated,
                         span,
                         id: feature_id(item, &job.quota),
+                        facts: facts(d),
                     }
                 }),
                 Kind::Line { start, end, symbol } => width(*symbol).map(|d| Drilled {
@@ -1284,6 +1401,7 @@ pub(crate) fn read(
                     plated,
                     span,
                     id: feature_id(item, &job.quota),
+                    facts: facts(d),
                 }),
                 _ => {
                     warnings.warn(
@@ -1336,6 +1454,7 @@ pub(crate) fn read(
     // Every drawing layer.
     let mut pin_lands: HashMap<(usize, usize), (Option<NetId>, Vec<Land>)> = HashMap::new();
     let mut via_lands: HashMap<usize, (Option<NetId>, Vec<Land>)> = HashMap::new();
+    let mut drawn: HashMap<&str, usize> = HashMap::new();
     let mut late_copper: Vec<(&str, usize)> = Vec::new();
     let mut uncut_lands = 0usize;
     let mut marks: Vec<(&str, Marks)> = Vec::new();
@@ -1351,6 +1470,14 @@ pub(crate) fn read(
         };
         let f = &f;
         feature_counts.insert(&l.key, f.items.len());
+        let mut draws = |item: &Feature| match &item.kind {
+            Kind::Text { text, .. } => !text.trim().is_empty(),
+            _ => symbols
+                .feature_box(f, item)
+                .is_some_and(|b| b.width() > 0 && b.height() > 0),
+        };
+        let positive = f.items.iter().filter(|it| !it.negative);
+        drawn.insert(&l.key, positive.filter(|it| draws(it)).count());
         if l.class == Class::Other
             && let Some(mark) = Mark::from_layer_name(&l.key)
         {
@@ -1363,8 +1490,11 @@ pub(crate) fn read(
                 l.name.as_str(),
                 Marks {
                     mark,
-                    span: named
-                        .then(|| span_of(l, &mlayers, &rows, &mut warnings).unwrap_or_default()),
+                    span: named.then(|| {
+                        span_of(l, &mlayers, &rows, &mut warnings)
+                            .0
+                            .unwrap_or_default()
+                    }),
                     places: f.items.iter().filter_map(place).collect(),
                 },
             ));
@@ -1388,6 +1518,8 @@ pub(crate) fn read(
             .filter(|(_, it)| copper && it.negative)
             .filter_map(|(i, it)| Some((i, symbols.feature_box(f, it)?)))
             .collect();
+        let has_nets = !board.nets.is_empty();
+        let uses = Uses::of(f);
         let mut late_on_layer = 0usize;
         for (i, item) in f.items.iter().enumerate() {
             if let Kind::Pad {
@@ -1403,6 +1535,9 @@ pub(crate) fn read(
             };
             let net = tag.and_then(|t| t.net);
             let late = first_negative.is_some_and(|k| i > k);
+            // In a job with nets, a line that is in no net and no trace is text or a drawing in copper.
+            let is_trace = tag.is_some_and(|t| t.role == Role::Trace);
+            let is_track = net.is_some() || is_trace || !has_nets;
             if late && !item.negative {
                 // What would have been a track or a zone.
                 let round = |symbol: usize| {
@@ -1437,6 +1572,7 @@ pub(crate) fn read(
                         };
                         if let Some(mut land) = land {
                             land.id = feature_id(item, &job.quota);
+                            land.function = uses.land(item);
                             let e = pin_lands.entry((c, p)).or_insert((net, Vec::new()));
                             e.1.push(land);
                             continue;
@@ -1457,6 +1593,7 @@ pub(crate) fn read(
                         };
                         if let Some(mut land) = land {
                             land.id = feature_id(item, &job.quota);
+                            land.function = uses.land(item);
                             via_lands
                                 .entry(v)
                                 .or_insert_with(|| (net, Vec::new()))
@@ -1465,7 +1602,7 @@ pub(crate) fn read(
                             continue;
                         }
                     }
-                    (_, Kind::Line { start, end, symbol }) if !late => {
+                    (_, Kind::Line { start, end, symbol }) if !late && is_track => {
                         if let Some((w, false)) = Symbols::std(f, *symbol).and_then(Std::line_width)
                         {
                             board.tracks.push(Track {
@@ -1491,7 +1628,7 @@ pub(crate) fn read(
                             symbol,
                             cw,
                         },
-                    ) if !late => {
+                    ) if !late && is_track => {
                         if let Some((w, false)) = Symbols::std(f, *symbol).and_then(Std::line_width)
                         {
                             board.tracks.push(Track {
@@ -1526,7 +1663,16 @@ pub(crate) fn read(
                     _ => {}
                 }
             }
+            let first = board.graphics.len();
             emit(&mut board, &mut symbols, &mut warnings, f, item, layer, net);
+            // What is left of the land of a pin here was erased by a later feature.
+            let is_erased = matches!(tag.map(|t| t.role), Some(Role::Pin(..)));
+            if copper && !item.negative && !is_erased {
+                let function = uses
+                    .land(item)
+                    .or_else(|| matches!(tag?.role, Role::Via(_)).then_some(LandFunction::Via));
+                record_flash(&mut board, &mut symbols, f, item, function, first);
+            }
         }
         if late_on_layer > 0 {
             late_copper.push((l.name.as_str(), late_on_layer));
@@ -1590,15 +1736,15 @@ pub(crate) fn read(
     pins.sort_by_key(|(k, _)| *k);
     for ((c, p), (net, lands)) in pins {
         let holes = pin_holes.remove(&(c, p)).unwrap_or_default();
-        let number = pin_number(c, p, &eda, &comp_pins);
-        add_pads(&mut board, c, &number, net, lands, &holes, &job.quota);
+        let pin = PinOf::find(c, p, &eda, &comp_pins);
+        add_pads(&mut board, &pin, net, lands, &holes, &job.quota);
     }
     // A pin whose drill has no copper (an unplated mounting hole).
     let mut rest: Vec<_> = pin_holes.into_iter().collect();
     rest.sort_by_key(|(k, _)| *k);
     for ((c, p), holes) in rest {
-        let number = pin_number(c, p, &eda, &comp_pins);
-        add_pads(&mut board, c, &number, None, Vec::new(), &holes, &job.quota);
+        let pin = PinOf::find(c, p, &eda, &comp_pins);
+        add_pads(&mut board, &pin, None, Vec::new(), &holes, &job.quota);
     }
     // Vias.
     let mut vias: Vec<_> = via_holes.into_iter().collect();
@@ -1625,6 +1771,9 @@ pub(crate) fn read(
             .push(note.times(crate::counted(odd_vias)));
     }
     for h in free_holes {
+        let owner = Owner::Hole(board.holes.len());
+        let record = h.facts.record(owner, h.facts.function);
+        board.fabrication.holes.push(record);
         board.holes.push(hole_of(&h));
     }
     open_vias(&mut board, &job.quota);
@@ -1640,12 +1789,12 @@ pub(crate) fn read(
         }
     }
 
-    read_profile(job, &sdir, job_units, &mut board, design);
+    let profile = read_profile(job, &sdir, job_units, &mut board, design);
     if has_eda {
         name_negative_planes(&mlayers, &tags, &mut board, design);
     }
     let kicad = parse::get(&info_fields, "ODB_SOURCE") == Some("KiCad EDA");
-    stackup(
+    let thickness = stackup(
         job,
         &sdir,
         &mlayers,
@@ -1653,6 +1802,18 @@ pub(crate) fn read(
         kicad,
         &mut board,
         &mut warnings,
+    );
+
+    let netlist = super::netlist::check(
+        job,
+        &sdir,
+        super::netlist::Style {
+            units: job_units,
+            kicad,
+        },
+        &board,
+        &mut warnings,
+        &mut design.diagnostics,
     );
 
     if !symbols.unknown.is_empty() {
@@ -1681,7 +1842,13 @@ pub(crate) fn read(
         }
     }
     design.board = Some(board);
-    Ok(())
+    Ok(Facts {
+        layers: listed(job, &sdir, &mlayers, &drawn),
+        step,
+        profile,
+        netlist,
+        thickness,
+    })
 }
 
 fn pin_component(tag: Option<Tag>) -> Option<usize> {
@@ -1691,25 +1858,81 @@ fn pin_component(tag: Option<Tag>) -> Option<usize> {
     }
 }
 
-/// Plating per tool number from a drill layer's `tools` file.
-fn tool_plating(job: &Job<'_>, path: &str) -> HashMap<i64, bool> {
-    let Some(text) = job.shared_text(path) else {
-        return HashMap::new();
+/// The shape of a flashed symbol, when it is one that pads have, and its size before it is turned.
+fn flash_form(
+    symbols: &mut Symbols<'_, '_>,
+    symbol: &parse::SymbolRef,
+    orient: Orient,
+) -> Option<(PadShape, Size)> {
+    let (mut shape, size) = symbols
+        .land_shape(&symbol.name, symbol.units)
+        .and_then(Std::pad_shape)?;
+    if orient.mirror
+        && let PadShape::Chamfered { corners, .. } = &mut shape
+    {
+        corners.swap(0, 1);
+        corners.swap(2, 3);
+    }
+    Some((shape, size))
+}
+
+/// The longer side of the smallest pad feature without a use that counts as a land: 50 um. Smaller ones paint areas.
+const MIN_LAND: Coord = 50_000;
+
+/// Records the pad feature `item` of a copper layer, which became the graphics from `first` on, as a land.
+fn record_flash(
+    board: &mut Board,
+    symbols: &mut Symbols<'_, '_>,
+    f: &Features,
+    item: &Feature,
+    function: Option<LandFunction>,
+    first: usize,
+) {
+    let end = board.graphics.len();
+    let Kind::Pad {
+        at, symbol, orient, ..
+    } = &item.kind
+    else {
+        return;
     };
-    let (_, blocks) = parse::structured(&text, &job.quota);
-    blocks
-        .iter()
-        .filter(|b| b.name == "TOOLS")
-        .filter_map(|b| {
-            let num = b.get("NUM")?.parse().ok()?;
-            // A table that does not say leaves the answer to the symbol and the attributes.
-            match b.get("TYPE")?.to_ascii_uppercase().as_str() {
-                "PLATED" | "VIA" => Some((num, true)),
-                "NON_PLATED" => Some((num, false)),
-                _ => None,
-            }
-        })
-        .collect()
+    let Some(symbol) = f.symbols.get(symbol).filter(|_| end > first) else {
+        return;
+    };
+    let std = Std::parse(&symbol.name, symbol.units);
+    if function.is_none() && std.is_some_and(Std::is_thermal) {
+        return;
+    }
+    let form = flash_form(symbols, symbol, *orient);
+    let (shape, size) = if let Some((shape, size)) = form {
+        (Some(shape), size)
+    } else {
+        let mut bounds = BBox::EMPTY;
+        for (piece, _) in symbols
+            .pieces(&symbol.name, symbol.units)
+            .iter()
+            .flat_map(|p| p.iter())
+        {
+            bounds.union(&piece_box(piece));
+        }
+        if bounds.is_empty() {
+            return;
+        }
+        (None, Size::new(bounds.width(), bounds.height()))
+    };
+    if function.is_none() && size.width.max(size.height) < MIN_LAND {
+        return;
+    }
+    board.fabrication.lands.push(LandRecord {
+        more: (first + 1..end).collect(),
+        function,
+        flash: Some(Flash {
+            position: *at,
+            shape,
+            size,
+            rotation: normalize_degrees(-orient.cw) + 0.0,
+        }),
+        ..LandRecord::new(Owner::Graphic(first))
+    });
 }
 
 /// The copper of a pin or via feature: a model pad shape where one fits, else its outline.
@@ -1725,16 +1948,7 @@ fn land_of(
         } => {
             let s = f.symbols.get(symbol)?;
             let rotation = normalize_degrees(-orient.cw) + 0.0;
-            if let Some((mut shape, size)) = symbols
-                .land_shape(&s.name, s.units)
-                .and_then(Std::pad_shape)
-            {
-                if orient.mirror
-                    && let PadShape::Chamfered { corners, .. } = &mut shape
-                {
-                    corners.swap(0, 1);
-                    corners.swap(2, 3);
-                }
+            if let Some((shape, size)) = flash_form(symbols, s, *orient) {
                 return Some(Land {
                     layer,
                     at: *at,
@@ -1742,6 +1956,7 @@ fn land_of(
                     size,
                     rotation,
                     id: None,
+                    function: None,
                 });
             }
             // Free-form: the pieces in the pad's own frame (mirror only; the rotation is the
@@ -1801,6 +2016,7 @@ fn custom_land(layer: Layer, at: Point, rotation: f64, polygons: Vec<Polygon>) -
         size: Size::new(b.width(), b.height()),
         rotation,
         id: None,
+        function: None,
     })
 }
 
@@ -1814,8 +2030,9 @@ fn piece_polygon(p: &Piece) -> Polygon {
     }
 }
 
-/// Draws a land that is not a pad or via as filled copper.
+/// Draws a via land without a hole as filled copper.
 fn land_graphic(board: &mut Board, land: &Land, net: Option<NetId>) {
+    let first = board.graphics.len();
     let pad = PadCopper {
         shape: land.shape.clone(),
         size: land.size,
@@ -1830,6 +2047,20 @@ fn land_graphic(board: &mut Board, land: &Land, net: Option<NetId>) {
         board.graphics.push(Graphic {
             id: land.id.clone(),
             ..filled(land.layer, shape, net, false)
+        });
+    }
+    let end = board.graphics.len();
+    if end > first {
+        board.fabrication.lands.push(LandRecord {
+            more: (first + 1..end).collect(),
+            function: land.function.or(Some(LandFunction::Via)),
+            flash: Some(Flash {
+                position: land.at,
+                shape: Some(land.shape.clone()),
+                size: land.size,
+                rotation: land.rotation,
+            }),
+            ..LandRecord::new(Owner::Graphic(first))
         });
     }
 }
@@ -2182,22 +2413,58 @@ struct ComponentPins {
     toeprints: Vec<parse::Toeprint>,
 }
 
-/// The pad number of toeprint `toeprint` of a component. `SNT TOP` counts the component's
-/// `TOP` records, which need not follow the package's pin order: the record names its pin and
-/// gives its package pin index. Without the record, the package pin at that position.
-fn pin_number(component: usize, toeprint: usize, eda: &Eda, comp_pins: &[ComponentPins]) -> String {
-    let comp = comp_pins.get(component);
-    let package = comp
-        .and_then(|c| c.package)
-        .and_then(|i| eda.packages.get(i));
-    let package_pin = |i: usize| package.and_then(|p| p.pins.get(i)).map(|p| p.name.clone());
-    match comp.and_then(|c| c.toeprints.get(toeprint)) {
-        Some(t) if !t.name.is_empty() => Some(t.name.clone()),
-        Some(t) => package_pin(t.pin),
-        None => package_pin(toeprint),
+/// A pin of a component, as its pads need it.
+struct PinOf {
+    component: usize,
+    number: String,
+    mount: Option<Mount>,
+}
+
+impl PinOf {
+    /// Toeprint `toeprint` of a component. `SNT TOP` counts the component's `TOP` records, which need
+    /// not follow the package's pin order: the record names its pin and gives its package pin index.
+    /// Without the record, the package pin at that position.
+    fn find(component: usize, toeprint: usize, eda: &Eda, comp_pins: &[ComponentPins]) -> Self {
+        let comp = comp_pins.get(component);
+        let record = comp.and_then(|c| c.toeprints.get(toeprint));
+        let package_pin = comp
+            .and_then(|c| c.package)
+            .and_then(|i| eda.packages.get(i))
+            .and_then(|p| p.pins.get(record.map_or(toeprint, |t| t.pin)));
+        let own = record.map(|t| &t.name).filter(|n| !n.is_empty());
+        let number = own.or(package_pin.map(|p| &p.name));
+        Self {
+            component,
+            number: match number {
+                Some(n) if !n.is_empty() => n.clone(),
+                _ => toeprint.saturating_add(1).to_string(),
+            },
+            mount: package_pin.and_then(|p| p.mount),
+        }
     }
-    .filter(|n| !n.is_empty())
-    .unwrap_or_else(|| toeprint.saturating_add(1).to_string())
+
+    /// What its land is for, where the features do not say.
+    fn land(&self, hole: Option<&Drilled>) -> Option<LandFunction> {
+        match self.mount {
+            Some(Mount::Surface) => Some(LandFunction::SurfaceMount),
+            Some(Mount::Through | Mount::PressFit) => Some(LandFunction::ThroughHole),
+            Some(Mount::Hole) => Some(LandFunction::Mechanical),
+            None => hole
+                .filter(|h| h.is_known_plated())
+                .map(|_| LandFunction::ThroughHole),
+        }
+    }
+
+    /// What its hole is for, where the features do not say.
+    fn hole(&self, hole: &Drilled) -> Option<HoleFunction> {
+        match self.mount {
+            Some(Mount::PressFit) => Some(HoleFunction::PressFit),
+            Some(Mount::Hole) => Some(HoleFunction::Mechanical),
+            Some(Mount::Surface | Mount::Through) | None => {
+                hole.is_known_plated().then_some(HoleFunction::Component)
+            }
+        }
+    }
 }
 
 /// How far apart lands of one pin may lie to be one pad: 1 um.
@@ -2207,8 +2474,7 @@ const SAME_PLACE: Coord = 1_000;
 /// drill found at that place.
 fn add_pads(
     board: &mut Board,
-    component: usize,
-    number: &str,
+    pin: &PinOf,
     net: Option<NetId>,
     lands: Vec<Land>,
     holes: &[Drilled],
@@ -2260,17 +2526,10 @@ fn add_pads(
         if let Some(i) = hole {
             taken[i] = true;
         }
-        push_pad(
-            board,
-            component,
-            number,
-            net,
-            &group,
-            hole.map(|i| &holes[i]),
-        );
+        push_pad(board, pin, net, &group, hole.map(|i| &holes[i]));
     }
     for (h, _) in holes.iter().zip(&taken).filter(|(_, taken)| !**taken) {
-        push_pad(board, component, number, net, &[], Some(h));
+        push_pad(board, pin, net, &[], Some(h));
     }
 }
 
@@ -2314,8 +2573,7 @@ fn layer_copper(lands: &[Land], position: Point, rotation: f64) -> PadCopper {
 
 fn push_pad(
     board: &mut Board,
-    component: usize,
-    number: &str,
+    pin: &PinOf,
     net: Option<NetId>,
     group: &[Land],
     hole: Option<&Drilled>,
@@ -2372,6 +2630,23 @@ fn push_pad(
             }
         }
     }
+    let owner = Owner::Pad(board.pads.len());
+    if !group.is_empty() {
+        let stated = group.iter().find_map(|l| l.function);
+        if let Some(function) = stated.or_else(|| pin.land(hole)) {
+            board.fabrication.lands.push(LandRecord {
+                function: Some(function),
+                ..LandRecord::new(owner)
+            });
+        }
+    }
+    if let Some(h) = hole {
+        let function = h.facts.function.or_else(|| pin.hole(h));
+        board
+            .fabrication
+            .holes
+            .push(h.facts.record(owner, function));
+    }
     board.pads.push(Pad {
         id: match (group.first(), hole) {
             (Some(land), _) => land.id.clone(),
@@ -2379,8 +2654,8 @@ fn push_pad(
             (None, None) => None,
         },
         function: None,
-        component: Some(component),
-        number: number.to_owned(),
+        component: Some(pin.component),
+        number: pin.number.clone(),
         kind,
         position,
         rotation,
@@ -2451,10 +2726,12 @@ fn add_vias(
     for h in holes {
         let span = h.span.unwrap_or(LayerSpan::THROUGH);
         let mut diameters: Vec<(Layer, Coord)> = Vec::new();
+        let mut function = None;
         for i in grid.near(h.at, h.diameter, quota) {
             let l = &lands[i];
             if span.contains(l.layer) && l.at.distance(h.at) <= h.diameter as f64 {
                 used[i] = true;
+                function = function.or(l.function);
                 if !matches!(l.shape, PadShape::Circle) {
                     odd += 1;
                 }
@@ -2472,6 +2749,20 @@ fn add_vias(
                 layer_diameters.push((layer, d));
             }
         }
+        // The net list says that it is a via.
+        let owner = Owner::Via(board.vias.len());
+        let is_micro = h.facts.function == Some(HoleFunction::Microvia);
+        let use_of_hole = if is_micro {
+            HoleFunction::Microvia
+        } else {
+            HoleFunction::Via
+        };
+        let record = h.facts.record(owner, Some(use_of_hole));
+        board.fabrication.holes.push(record);
+        board.fabrication.lands.push(LandRecord {
+            function: function.or(Some(LandFunction::Via)),
+            ..LandRecord::new(owner)
+        });
         board.vias.push(Via {
             position: h.at,
             diameter,
@@ -2563,15 +2854,36 @@ fn open_vias(board: &mut Board, quota: &Quota) {
     }
 }
 
+/// Whether the two ends of a contour are apart.
+pub(crate) fn is_open(contour: &Contour) -> bool {
+    let end = contour
+        .segments
+        .last()
+        .map_or(contour.start, PathSegment::end);
+    end.distance(contour.start) > DEFAULT_TOLERANCE as f64
+}
+
+/// Whether a contour encloses no area.
+pub(crate) fn is_flat(contour: &Contour) -> bool {
+    let size = contour.bbox();
+    size.width() == 0 || size.height() == 0 || contour.signed_area() == 0.0
+}
+
 /// The board outline from the step profile.
-fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, design: &mut Design) {
+fn read_profile(
+    job: &Job<'_>,
+    sdir: &str,
+    units: Units,
+    board: &mut Board,
+    design: &mut Design,
+) -> ProfileReport {
     let Some(text) = job.text(&format!("{sdir}/profile")) else {
         diag(
             design,
             "odb.profile.missing",
             "the step has no profile: no board outline".to_owned(),
         );
-        return;
+        return ProfileReport::default();
     };
     let mut w = Warnings::default();
     let f = parse::features(&text, units, &job.quota, &mut w);
@@ -2609,6 +2921,13 @@ fn read_profile(job: &Job<'_>, sdir: &str, units: Units, board: &mut Board, desi
                 .layers
                 .push(LayerInfo::new(Layer::BoardOutline, "profile"));
         }
+    }
+    let contours = || board.outlines.iter().chain(&board.cutouts);
+    ProfileReport {
+        source: Some(ProfileSource::Profile),
+        open: contours().filter(|c| is_open(c)).count(),
+        flat: contours().filter(|c| !is_open(c) && is_flat(c)).count(),
+        ..ProfileReport::default()
     }
 }
 
@@ -2689,7 +3008,7 @@ fn copper_thickness(weight: f64, units: Units, layer: &str, warnings: &mut Warni
 
 /// The stack-up from the layer attributes: dielectric thickness (`.layer_dielectric`),
 /// copper thickness (KiCad's `.layer_dielectric`, else `.copper_weight`), permittivity and
-/// loss tangent.
+/// loss tangent. Returns the thickness of the board that the job states.
 fn stackup(
     job: &Job<'_>,
     sdir: &str,
@@ -2698,8 +3017,9 @@ fn stackup(
     kicad: bool,
     board: &mut Board,
     warnings: &mut Warnings,
-) {
+) -> Option<Coord> {
     let mut entries = Vec::new();
+    let mut assumed = Vec::new();
     for l in layers.iter().filter(|l| l.board) {
         let material = match l.class {
             Class::Copper => StackMaterial::Copper,
@@ -2711,7 +3031,7 @@ fn stackup(
             _ => continue,
         };
         let text = job
-            .text(&format!("{sdir}/layers/{}/attrlist", l.key))
+            .optional_text(&format!("{sdir}/layers/{}/attrlist", l.key))
             .unwrap_or_default();
         let (fields, _) = parse::structured(&text, &job.quota);
         let au = parse::get(&fields, "UNITS")
@@ -2736,9 +3056,13 @@ fn stackup(
             StackMaterial::Silkscreen => None,
             _ => layer_thickness(),
         };
-        let thickness = thickness.unwrap_or(match material {
-            StackMaterial::Copper => COPPER_OZ.round() as Coord,
-            _ => 0,
+        let thickness = thickness.unwrap_or_else(|| {
+            if material == StackMaterial::Copper {
+                assumed.push(entries.len());
+                COPPER_OZ.round() as Coord
+            } else {
+                0
+            }
         });
         entries.push(StackEntry {
             layer: match material {
@@ -2808,6 +3132,8 @@ fn stackup(
                 .then(|| u.size(t))
                 .filter(|&t| t > 0)
         });
+    let stated = drilled.or_else(|| stated_thickness(job, sdir, units));
+    board.fabrication.thickness = stated;
     if known {
         let sum: Coord = entries
             .iter()
@@ -2819,7 +3145,8 @@ fn stackup(
         if !touching || whole {
             board.thickness = sum;
             board.stackup = entries;
-            return;
+            board.fabrication.assumed_layers = assumed;
+            return stated;
         }
         warnings.info(
             "odb.stackup.partial",
@@ -2827,5 +3154,28 @@ fn stackup(
              is left out",
         );
     }
-    board.thickness = drilled.unwrap_or(ecad_model::layer::DEFAULT_BOARD_THICKNESS);
+    board.thickness = stated.unwrap_or(ecad_model::layer::DEFAULT_BOARD_THICKNESS);
+    stated
+}
+
+/// `.board_thickness` of the step, else of the job: mils or micrometres. Some writers keep inches or millimetres; no
+/// board is as thin as such a value would be otherwise.
+fn stated_thickness(job: &Job<'_>, sdir: &str, units: Units) -> Option<Coord> {
+    /// 20 um.
+    const THINNEST: Coord = 20_000;
+    let read = |path: &str| {
+        let (fields, _) = parse::structured(&job.optional_text(path)?, &job.quota);
+        let units = parse::get(&fields, "UNITS")
+            .and_then(Units::parse)
+            .unwrap_or(units);
+        let value: f64 = parse::get(&fields, ".board_thickness")?.parse().ok()?;
+        let thickness = units.size(value);
+        let thickness = if thickness < THINNEST {
+            units.coord(value)
+        } else {
+            thickness
+        };
+        (value.is_finite() && thickness > 0).then_some(thickness)
+    };
+    read(&format!("{sdir}/attrlist")).or_else(|| read("misc/attrlist"))
 }

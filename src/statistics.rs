@@ -1,4 +1,7 @@
-//! Areas, holes and layers of a board that was read, in the types of [`ecad_model::statistics`].
+//! Areas, holes and layers of a board that was read, in the types of [`ecad_model::statistics`], which are all here too.
+//!
+//! [`of`] gives the usual figures and [`details`] everything else, from the outline to the paste. [`prepare`] is for a
+//! program that wants some of it: it hands out [`Measurements`] that count as the reader read.
 //!
 //! ```
 //! use ecad_model::geometry::mm;
@@ -23,15 +26,22 @@
 //! assert!(found.silkscreen[0].is_none() && found.to_plug.is_none());
 //! ```
 
-pub use ecad_model::statistics::{
-    BoardStatistics, Build, BuildLayer, BuildPart, CopperSurface, DrillCount, FinishedThickness,
-    HolesToPlug, PlugHole, StatisticsOptions, Surface, ThicknessSource, both_sides,
-};
+pub mod holes;
+pub mod layers;
+pub mod netlist;
 
+// Everything of the shared statistics, so that a new part of them is here without a change.
+pub use ecad_model::statistics::*;
+
+use std::borrow::Cow;
+
+use ecad_model::board::Board;
+use ecad_model::geometry::Coord;
 use ecad_model::layer::{DEFAULT_BOARD_THICKNESS, Layer};
-use ecad_model::{Design, SourceFormat};
+use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::SetRead;
+use crate::odb::JobRead;
 
 /// The statistics of the board of a design that this crate read. `None` without a board.
 ///
@@ -43,41 +53,153 @@ pub fn of(design: &Design) -> Option<BoardStatistics> {
 /// [`of`] with `options`. The layers that the reader drew against their polarity are added to
 /// [`StatisticsOptions::inverted`].
 pub fn with(design: &Design, options: &StatisticsOptions) -> Option<BoardStatistics> {
-    let mut options = options.clone();
-    let turned = design.diagnostics.iter().filter(|d| {
-        matches!(
-            &*d.code,
-            "gerber.layers.positive-mask" | "gerber.layers.negative-image"
-        )
-    });
-    let layers = turned.filter_map(|d| d.layer.as_deref()?.parse::<Layer>().ok());
-    options.inverted.extend(layers);
-    let mut found = BoardStatistics::with(design.board.as_ref()?, &options);
-    // The readers fill in the usual thickness and do not say so in the design.
-    let is_read = matches!(
-        design.source.format,
-        SourceFormat::Gerber | SourceFormat::OdbPlusPlus
-    );
-    let thickness = &mut found.thickness;
-    if is_read
-        && thickness.source == ThicknessSource::Board
-        && thickness.value == DEFAULT_BOARD_THICKNESS
-    {
-        thickness.source = ThicknessSource::Assumed;
-    }
-    Some(found)
+    Some(prepare(design, options)?.measurements().summary())
 }
 
-impl SetRead {
-    /// The statistics of the board, as [`of`] gives them. They also tell a thickness of 1.6 mm that the job file states
-    /// from the usual one.
-    pub fn statistics(&self) -> Option<BoardStatistics> {
-        let mut found = of(&self.design)?;
-        if self.thickness == Some(found.thickness.value)
-            && found.thickness.source == ThicknessSource::Assumed
-        {
-            found.thickness.source = ThicknessSource::Board;
+/// The detailed statistics of the board of a design that this crate read. `None` without a board.
+///
+/// ```
+/// use gerber_tools::{SourceFile, read_set, statistics};
+///
+/// let copper = "%FSLAX46Y46*%%MOMM*%%ADD10R,4X2*%D10*X5000000Y5000000D03*M02*";
+/// let design = read_set(&[SourceFile { name: "b-F_Cu.gbr", text: copper }]);
+/// let found: statistics::DetailedStatistics = statistics::details(&design).unwrap();
+/// # let _ = found;
+/// ```
+pub fn details(design: &Design) -> Option<DetailedStatistics> {
+    details_with(
+        design,
+        &StatisticsOptions::default(),
+        &DetailOptions::default(),
+    )
+}
+
+/// [`details`] with options for the areas, as [`with`] takes them, and for the details.
+pub fn details_with(
+    design: &Design,
+    options: &StatisticsOptions,
+    details: &DetailOptions,
+) -> Option<DetailedStatistics> {
+    Some(prepare(design, options)?.measurements().details(details))
+}
+
+/// Prepares the board of a design that this crate read for measuring. `None` without a board.
+///
+/// ```
+/// use gerber_tools::statistics::{self, DetailOptions, StatisticsOptions};
+/// use gerber_tools::{SourceFile, read_set};
+///
+/// let copper = "%FSLAX46Y46*%%MOMM*%%ADD10R,4X2*%D10*X5000000Y5000000D03*M02*";
+/// let design = read_set(&[SourceFile { name: "b-F_Cu.gbr", text: copper }]);
+/// let prepared = statistics::prepare(&design, &StatisticsOptions::default()).unwrap();
+/// // Both use the same areas, which are worked out once.
+/// let measurements = prepared.measurements();
+/// let summary = measurements.summary();
+/// let pads = measurements.pads(&DetailOptions::default());
+/// # let _ = (summary, pads);
+/// ```
+pub fn prepare<'a>(design: &'a Design, options: &StatisticsOptions) -> Option<Prepared<'a>> {
+    Prepared::new(design, options, None)
+}
+
+/// A board that this crate read, and how to measure it: with the layers turned that are drawn against their polarity,
+/// and without a thickness that no file states.
+#[derive(Debug, Clone)]
+pub struct Prepared<'a> {
+    board: Cow<'a, Board>,
+    options: StatisticsOptions,
+}
+
+impl<'a> Prepared<'a> {
+    /// `stated` is the thickness that a file gives, where the caller knows it.
+    pub(crate) fn new(
+        design: &'a Design,
+        options: &StatisticsOptions,
+        stated: Option<Coord>,
+    ) -> Option<Self> {
+        let mut options = options.clone();
+        let turned = design.diagnostics.iter().filter(|d| {
+            matches!(
+                &*d.code,
+                "gerber.layers.positive-mask" | "gerber.layers.negative-image"
+            )
+        });
+        let layers = turned.filter_map(|d| d.layer.as_deref()?.parse::<Layer>().ok());
+        options.inverted.extend(layers);
+        let mut board = Cow::Borrowed(design.board.as_ref()?);
+        // The readers fill in the usual thickness, or the sum of the stack-up of a job, and do not say so in the
+        // design. The shared statistics take a board without a thickness as one whose source has none.
+        let is_filled_in = match design.source.format {
+            SourceFormat::Gerber => board.thickness == DEFAULT_BOARD_THICKNESS,
+            SourceFormat::OdbPlusPlus => {
+                board.thickness == DEFAULT_BOARD_THICKNESS || !board.stackup.is_empty()
+            }
+            _ => false,
+        };
+        let thickness = match stated.or(board.fabrication.thickness) {
+            Some(stated) => stated,
+            None if is_filled_in => 0,
+            None => board.thickness,
+        };
+        if board.thickness != thickness {
+            board.to_mut().thickness = thickness;
         }
-        Some(found)
+        Some(Self { board, options })
     }
+
+    /// The board as it is measured. Its thickness is 0 when no file states one.
+    pub fn board(&self) -> &Board {
+        &self.board
+    }
+
+    /// The options, with the layers that are turned.
+    pub fn options(&self) -> &StatisticsOptions {
+        &self.options
+    }
+
+    /// The board being measured. Ask one for all that is wanted, since it keeps the areas.
+    pub fn measurements(&self) -> Measurements<'_> {
+        Measurements::new(&self.board, &self.options)
+    }
+}
+
+/// What a set and a job have in common: both know the thickness that a file states.
+macro_rules! measured_as_read {
+    ($read:ty) => {
+        impl $read {
+            /// [`prepare`] for this board. A thickness of 1.6 mm that a file states counts as stated.
+            pub fn prepare(&self, options: &StatisticsOptions) -> Option<Prepared<'_>> {
+                Prepared::new(&self.design, options, self.thickness)
+            }
+
+            /// The statistics of the board, as [`of`] gives them.
+            pub fn statistics(&self) -> Option<BoardStatistics> {
+                let prepared = self.prepare(&StatisticsOptions::default())?;
+                Some(prepared.measurements().summary())
+            }
+
+            /// The detailed statistics of the board, as [`details`] gives them.
+            pub fn details(&self) -> Option<DetailedStatistics> {
+                let prepared = self.prepare(&StatisticsOptions::default())?;
+                Some(prepared.measurements().details(&DetailOptions::default()))
+            }
+
+            /// What the comparison with the reference netlists found, and how much copper has a known net. `None` without
+            /// a board.
+            pub fn netlist_coverage(&self) -> Option<netlist::NetlistCoverage> {
+                let prepared = self.prepare(&StatisticsOptions::default())?;
+                let measurements = prepared.measurements();
+                let report = self.netlist.as_ref();
+                Some(netlist::coverage(report, &prepared, &measurements))
+            }
+        }
+    };
+}
+
+measured_as_read!(SetRead);
+measured_as_read!(JobRead);
+
+/// A note on something that the files do not tell.
+fn note(code: &str, message: &str) -> Diagnostic {
+    Diagnostic::info(format!("gerber.statistics.{code}"), message)
 }

@@ -46,6 +46,8 @@
 pub mod archive;
 mod build;
 mod entries;
+mod facts;
+mod netlist;
 pub(crate) mod parse;
 pub(crate) mod symbols;
 
@@ -56,12 +58,16 @@ use std::io::{Read, Seek};
 use std::rc::Rc;
 
 use ecad_model::files::{Loaded, SourceFiles, Tracked};
+use ecad_model::geometry::Coord;
+use ecad_model::layer::Layer;
 use ecad_model::{Design, SourceFormat};
 
-use crate::Error;
+pub(crate) use build::{is_flat, is_open};
+
 use crate::aperture::Budget;
 use crate::source::with_file;
 use crate::warning::Warnings;
+use crate::{Error, NetlistReport, ProfileReport};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +146,78 @@ pub struct Step {
     /// It is the one read without [`Options::step`]: the first with parts that is no panel, else
     /// the first with parts, else the first that is no panel, else the first.
     pub preferred: bool,
+}
+
+/// A job as it was read. The functions whose names end in `_with` give it, the others only its design.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct JobRead {
+    /// The board, and the problems.
+    pub design: Design,
+    /// The name of the step that was read.
+    pub step: String,
+    /// The layers of the matrix, in the order of its rows.
+    pub layers: Vec<MatrixLayer>,
+    /// What of the profile of the step does not close.
+    pub profile: ProfileReport,
+    /// The netlist of the step, and how its points lie on the lands of the board; `None` without one. Shorts and open nets
+    /// are not looked for.
+    pub netlist: Option<NetlistReport>,
+    /// The thickness that the job states (GT-ODB-10.4). That of the board may be the sum of its stack-up
+    /// or the usual 1.6 mm instead.
+    pub thickness: Option<Coord>,
+    /// The files that were read from the source, in alphabetical order. Empty for a job from memory.
+    pub read: Vec<String>,
+    /// The files that are missing or cannot be read, in alphabetical order.
+    pub missing: Vec<String>,
+}
+
+impl JobRead {
+    fn loaded(self, source: Tracked<&mut dyn SourceFiles>) -> Self {
+        let loaded = source.loaded(self.design);
+        Self {
+            design: loaded.design,
+            read: loaded.read,
+            missing: loaded.missing,
+            ..self
+        }
+    }
+}
+
+impl From<JobRead> for Loaded {
+    fn from(job: JobRead) -> Self {
+        let mut loaded = Self::default();
+        loaded.design = job.design;
+        loaded.read = job.read;
+        loaded.missing = job.missing;
+        loaded
+    }
+}
+
+/// A row of the matrix of a job, and what the step has for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub struct MatrixLayer {
+    /// Its name.
+    pub name: String,
+    /// Its `TYPE`, with `ADD_TYPE` behind a comma.
+    pub function: String,
+    /// Whether it is a layer of the board. The others are documents and are not read.
+    pub board: bool,
+    /// The layer of the board that it draws on, when it draws.
+    pub layer: Option<Layer>,
+    /// The place of a copper layer from the top, counted from 1.
+    pub position: Option<usize>,
+    /// Whether it is a negative image.
+    pub negative: bool,
+    /// Whether the step has a file of features or components for it.
+    pub supplied: bool,
+    /// How many features it draws. Negative ones, those without an area and those of a drill or component layer do not
+    /// count.
+    pub objects: usize,
 }
 
 const MATRIX: &str = "matrix/matrix";
@@ -622,6 +700,26 @@ impl<'a> Job<'a> {
     /// The text of a file: UTF-8, or Latin-1 when it is not valid UTF-8. A file that cannot be
     /// read or unpacked reads as missing, with a diagnostic.
     pub(crate) fn text(&self, rel: &str) -> Option<String> {
+        self.read_text(rel, |error| {
+            self.damage.borrow_mut().get_or_insert(error);
+        })
+    }
+
+    /// Like [`Self::text`] for a file that the board does not need: where the archive is damaged there, it only reads as
+    /// missing.
+    pub(crate) fn optional_text(&self, rel: &str) -> Option<String> {
+        self.read_text(rel, |error| {
+            self.warnings
+                .borrow_mut()
+                .warning(
+                    "odb.job.damaged-file",
+                    format!("{rel} cannot be unpacked and reads as missing ({error})"),
+                )
+                .about(rel);
+        })
+    }
+
+    fn read_text(&self, rel: &str, damaged: impl FnOnce(Error)) -> Option<String> {
         let decoded = |data: &[u8]| {
             self.unpacked(rel, data)
                 .map(|bytes| crate::warning::decode(&bytes).into_owned())
@@ -631,7 +729,7 @@ impl<'a> Job<'a> {
             (Contents::Zipped(file), _) => match file.inflated(rel) {
                 Ok(data) => decoded(&data),
                 Err(error) => {
-                    self.damage.borrow_mut().get_or_insert(error);
+                    damaged(error);
                     None
                 }
             },
@@ -704,6 +802,19 @@ pub fn archive_steps(name: &str, bytes: &[u8], options: &Options) -> Result<Vec<
 ///
 /// When the files hold no ODB++ job (no `matrix/matrix`), or the job or step asked for is missing.
 pub fn read_files(name: &str, files: &[OdbFile<'_>], options: &Options) -> Result<Design, Error> {
+    Ok(read_files_with(name, files, options)?.design)
+}
+
+/// [`read_files`] that also tells what the step has for each layer of the matrix, and what the files state.
+///
+/// # Errors
+///
+/// As [`read_files`].
+pub fn read_files_with(
+    name: &str,
+    files: &[OdbFile<'_>],
+    options: &Options,
+) -> Result<JobRead, Error> {
     read_within(name, files, options, options.limits.into())
 }
 
@@ -712,18 +823,27 @@ fn read_within(
     files: &[OdbFile<'_>],
     options: &Options,
     costs: Costs,
-) -> Result<Design, Error> {
+) -> Result<JobRead, Error> {
     let job = Job::new(files, options.root.as_deref(), costs)?;
     read_job(name, &job, options)
 }
 
-fn read_job(name: &str, job: &Job<'_>, options: &Options) -> Result<Design, Error> {
+fn read_job(name: &str, job: &Job<'_>, options: &Options) -> Result<JobRead, Error> {
     let mut design = Design::new(SourceFormat::OdbPlusPlus, name);
-    job.intact(build::read(job, options, &mut design))?;
+    let facts = job.intact(build::read(job, options, &mut design))?;
     let mut warnings = job.warnings.take();
     job.quota.report(&job.costs.limits, &mut warnings);
     crate::report(&mut design, "job", &warnings.into_vec());
-    Ok(design)
+    Ok(JobRead {
+        design,
+        step: facts.step,
+        layers: facts.layers,
+        profile: facts.profile,
+        netlist: facts.netlist,
+        thickness: facts.thickness,
+        read: Vec::new(),
+        missing: Vec::new(),
+    })
 }
 
 /// Reads an ODB++ archive (`.tgz`, `.tar.gz`, `.tar`, `.zip`, also with nested
@@ -743,6 +863,15 @@ fn read_job(name: &str, job: &Job<'_>, options: &Options) -> Result<Design, Erro
 /// A damaged archive, one past [`Options::limits`], one that holds no ODB++ job, or a missing step.
 /// Damage inside a file of a zip counts when the board needs the file.
 pub fn read_archive(name: &str, bytes: &[u8], options: &Options) -> Result<Design, Error> {
+    Ok(read_archive_with(name, bytes, options)?.design)
+}
+
+/// [`read_archive`] that also tells what [`read_files_with`] does.
+///
+/// # Errors
+///
+/// As [`read_archive`].
+pub fn read_archive_with(name: &str, bytes: &[u8], options: &Options) -> Result<JobRead, Error> {
     in_archive(name, bytes, options, |job| read_job(name, job, options))
 }
 
@@ -807,11 +936,25 @@ pub fn open_job(
     source: &mut dyn SourceFiles,
     options: &Options,
 ) -> Result<Loaded, Error> {
+    Ok(open_job_with(name, job, source, options)?.into())
+}
+
+/// [`open_job`] that also tells what [`read_files_with`] does.
+///
+/// # Errors
+///
+/// As [`open_job`].
+pub fn open_job_with(
+    name: &str,
+    job: &JobFiles,
+    source: &mut dyn SourceFiles,
+    options: &Options,
+) -> Result<JobRead, Error> {
     let mut source = Tracked::new(source);
-    let design = in_source(job, &mut source, options, |job| {
+    let read = in_source(job, &mut source, options, |job| {
         read_job(name, job, options)
     })?;
-    Ok(source.loaded(design))
+    Ok(read.loaded(source))
 }
 
 /// Reads an ODB++ archive from a source of files. The design gets the file name of `path`.
@@ -824,12 +967,25 @@ pub fn open_archive(
     source: &mut dyn SourceFiles,
     options: &Options,
 ) -> Result<Loaded, Error> {
+    Ok(open_archive_with(path, source, options)?.into())
+}
+
+/// [`open_archive`] that also tells what [`read_files_with`] does.
+///
+/// # Errors
+///
+/// As [`open_archive`].
+pub fn open_archive_with(
+    path: &str,
+    source: &mut dyn SourceFiles,
+    options: &Options,
+) -> Result<JobRead, Error> {
     let mut source = Tracked::new(source);
     let name = path.rsplit('/').next().unwrap_or(path);
-    let design = with_file(&mut source, path, |bytes| {
-        read_archive(name, bytes, options)
+    let read = with_file(&mut source, path, |bytes| {
+        read_archive_with(name, bytes, options)
     })??;
-    Ok(source.loaded(design))
+    Ok(read.loaded(source))
 }
 
 #[cfg(test)]
@@ -855,7 +1011,9 @@ mod tests {
             },
         ];
         files.extend(more.iter().map(|&(path, data)| OdbFile { path, data }));
-        read_within("job", &files, &Options::default(), costs).unwrap()
+        read_within("job", &files, &Options::default(), costs)
+            .unwrap()
+            .design
     }
 
     fn count(d: &Design, code: &str) -> usize {
@@ -980,7 +1138,9 @@ mod tests {
                 ..Limits::default()
             }
             .into();
-            read_within("job", &files, &Options::default(), costs).unwrap()
+            read_within("job", &files, &Options::default(), costs)
+                .unwrap()
+                .design
         };
         let d = read("SO8", 3, ".a");
         for code in ["odb.job.too-large", "odb.symbols.too-large"] {
@@ -1034,7 +1194,9 @@ mod tests {
                 work,
                 ..Limits::default().into()
             };
-            let d = read_within("job", &files, &Options::default(), costs).unwrap();
+            let d = read_within("job", &files, &Options::default(), costs)
+                .unwrap()
+                .design;
             let n = count(&d, "odb.job.too-much-work");
             assert_eq!(n, limited, "{:?}", d.diagnostics);
             assert_eq!(d.board.unwrap().vias.len(), N);

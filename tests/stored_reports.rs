@@ -35,6 +35,35 @@ fn a_set_and_its_options_can_be_stored() {
     assert!(set.files[1].drill_format.is_some());
     let stored: SetRead = again(&set);
     assert_eq!(stored, set);
+    let coverage = set.netlist_coverage().unwrap();
+    assert_eq!(again(&coverage), coverage);
+    // A report of an older version holds no coverage, so nothing is said of points and nets.
+    let mut old = set.clone();
+    old.netlist.as_mut().unwrap().coverage = None;
+    let found = old.netlist_coverage().unwrap();
+    assert_eq!(
+        (found.points, found.shorts, found.unplaced_points),
+        (None, None, Some(1))
+    );
+    assert_eq!(found.notes[0].code, "gerber.statistics.old-report");
+}
+
+/// GT-CORE-1.8: what the reader says about a job.
+#[test]
+fn a_job_that_was_read_can_be_stored() {
+    let matrix = b"STEP {\nCOL=1\nNAME=pcb\n}\nLAYER {\nROW=1\nTYPE=SIGNAL\nNAME=top\n}\n";
+    let file = odb::OdbFile {
+        path: "matrix/matrix",
+        data: matrix,
+    };
+    let job = odb::read_files_with("a", &[file], &odb::Options::default()).unwrap();
+    assert_eq!(
+        (&*job.layers[0].name, job.layers[0].supplied),
+        ("top", false)
+    );
+    let stored: odb::JobRead = again(&job);
+    assert_eq!(stored, job);
+    assert_eq!(again(&job.layer_coverage()), job.layer_coverage());
 }
 
 /// GT-CORE-1.8: options that name only some fields have the defaults for the others.

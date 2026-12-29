@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use ecad_model::Design;
 use ecad_model::geometry::mm;
+use ecad_model::layer::Side;
+use ecad_model::{Board, Design, Layer, SourceFormat};
 use gerber_tools::odb::{self, OdbFile};
 use gerber_tools::statistics::{
-    self, BoardStatistics, BuildPart, StatisticsOptions, Surface, ThicknessSource,
+    self, BoardStatistics, BuildPart, DetailOptions, StatisticsOptions, Surface, ThicknessSource,
 };
 use gerber_tools::{SetOptions, SetRead, SourceFile, group_files, open_group_with, read_set};
 
@@ -137,8 +138,7 @@ fn a_job_file_states_the_thickness_and_the_build() {
         (stated.value, stated.source),
         (mm(1.6), ThicknessSource::Board)
     );
-    let alone = statistics::of(&set.design).unwrap().thickness;
-    assert_eq!(alone.source, ThicknessSource::Assumed);
+    assert_eq!(statistics::of(&set.design).unwrap().thickness, stated);
 
     let stack = r#""MaterialStackup":[
         {"Type":"Copper","Thickness":0.035,"Name":"F.Cu"},
@@ -167,6 +167,47 @@ fn a_job_file_states_the_thickness_and_the_build() {
         (s.thickness.value, s.thickness.source),
         (770_000, ThicknessSource::Stackup)
     );
+}
+
+/// GT-STAT-1.8, 1.9: some parts measured on their own are those of all the details, with the mask turned back.
+#[test]
+fn a_prepared_board_is_measured_as_the_whole() {
+    let mask = "%TF.FilePolarity,Positive*%%FSLAX46Y46*%%MOMM*%G36*X0Y0D02*X20000000D01*\
+        Y4000000D01*X0D01*Y0D01*G37*M02*";
+    let design = read(&[OUTLINE, COPPER, ("b-F_Mask.gbr", mask), DRILL]);
+    let options = StatisticsOptions::default();
+    let prepared = statistics::prepare(&design, &options).unwrap();
+    assert_eq!(prepared.options().inverted, [Layer::SolderMask(Side::Top)]);
+    let measured = prepared.measurements();
+    assert_eq!(measured.summary(), statistics::of(&design).unwrap());
+    let detail = DetailOptions::default();
+    let all = statistics::details(&design).unwrap();
+    assert_eq!(measured.profile(&detail), all.profile);
+    assert_eq!(measured.mask(&detail), all.mask);
+    assert_eq!(statistics::details(&Design::default()), None);
+    assert!(statistics::prepare(&Design::default(), &options).is_none());
+}
+
+/// GT-STAT-1.5: a thickness that no file states is not handed on, and one that a file states is.
+#[test]
+fn only_a_stated_thickness_is_measured() {
+    let options = StatisticsOptions::default();
+    let names = r#""FilesAttributes":[{"Path":"b-F_Cu.gbr"},{"Path":"b-Edge_Cuts.gbr"},{"Path":"b-PTH.drl"}]"#;
+    let measured = |specs: &str| {
+        let set = with_job(&format!(r#"{{"GeneralSpecs":{{{specs}}},{names}}}"#));
+        assert!(set.details().is_some());
+        let own = set.prepare(&options).unwrap().board().thickness;
+        let alone = statistics::prepare(&set.design, &options).unwrap();
+        (own, alone.board().thickness)
+    };
+    assert_eq!(measured(""), (0, 0));
+    assert_eq!(measured(r#""BoardThickness":1.6"#), (mm(1.6), mm(1.6)));
+    assert_eq!(measured(r#""BoardThickness":0.8"#), (mm(0.8), mm(0.8)));
+    let mut native = Design::default();
+    native.source.format = SourceFormat::KiCad;
+    native.board = Some(Board::new(2));
+    let kept = statistics::prepare(&native, &options).unwrap();
+    assert_eq!(kept.board().thickness, mm(1.6));
 }
 
 /// GT-STAT-1.1, 1.7: an ODB++ job is measured, and its text is noted.

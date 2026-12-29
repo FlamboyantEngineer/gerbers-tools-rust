@@ -26,6 +26,8 @@ file or a netlist, whatever the hint.
   that of GT-LAYER-6.1.
 - **2.2** For a drill file, `span` is that of its holes, and `drill_format` with `drill_format_assumed` is GT-DRILL-2.8,
   after the check against the artwork (GT-DRILL-2.6).
+- **2.3** `position` is the place of a copper file from the top, counted from 1 (GT-STAT-2.2), and `objects` is how many
+  objects a Gerber file draws, without clear ones and those without an area.
 
 ## GT-SET-3 The set
 
@@ -34,4 +36,7 @@ file or a netlist, whatever the hint.
   a guess.
 - **3.3** `Design::source.generator` is the `TF.GenerationSoftware` of the first artwork that has one, else that of the
   job file: vendor, program and version with spaces between them.
-- **3.4** `Limits` lowers what a set may take (GT-LIMIT-1.1).
+- **3.4** `SetRead::declared` has the number of layers, the copper layers of the stack-up and the size that the job file
+  gives, also when the stack-up is left out (GT-LAYER-5.3). `SetRead::profile` tells what the outline was made from and how
+  many drawings do not close.
+- **3.5** `Limits` lowers what a set may take (GT-LIMIT-1.1).

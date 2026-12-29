@@ -53,6 +53,10 @@
 //!
 //! [`statistics::of`] gives what a board house asks about a design that was read: areas of copper, exposed copper,
 //! solder mask and silkscreen, the drill list, the holes to plug, the finished thickness and the layers of the build.
+//! [`statistics::details`] adds all other figures of the shared model, such as widths, clearances, rings, openings,
+//! nets and mass. [`SetRead::layer_coverage`] and [`odb::JobRead::layer_coverage`] compare the files with what they
+//! declare, and [`SetRead::netlist_coverage`] and [`odb::JobRead::netlist_coverage`] tell how much of a reference
+//! netlist was compared.
 //!
 //! # Conventions
 //!
@@ -75,6 +79,8 @@
 mod aperture;
 mod error;
 pub mod excellon;
+mod fabrication;
+mod flash;
 pub mod gerber;
 mod groups;
 pub mod ipc356;
@@ -96,22 +102,29 @@ use std::collections::hash_map::Entry;
 use ecad_model::board::{
     Board, Drill, Graphic, Hole, NetId, NetInterner, TestPoint, ViaProtection,
 };
+use ecad_model::fabrication::{DiameterBasis, Evidence, HoleRecord};
 use ecad_model::geometry::{BBox, Contour, Coord, PathSegment, Point, Shape, Stroke};
 use ecad_model::layer::{Layer, LayerInfo, LayerSpan, Side, StackMaterial};
 use ecad_model::outline;
-use ecad_model::{Design, Diagnostic, SourceFormat};
+use ecad_model::{Design, Diagnostic, Owner, SourceFormat};
+use excellon::HoleFacts;
+use fabrication::{LandFinder, stronger};
 use job::{Job, JobFile};
 use protection::{Mark, Marks};
+use statistics::holes::{HoleStatistics, SAME_DIAMETER, SAME_PLACE, SourceHole};
 
 pub use error::{Error, FileFault, JobProblem};
 pub use netlist::{
-    CheckedNetlist, NetPlace, NetlistPoint, NetlistReport, Open, Placement, Short, SplitObject,
+    CheckCoverage, CheckedNetlist, NetPlace, NetlistFormat, NetlistPoint, NetlistReport, Open,
+    Placement, Short, SplitObject,
 };
 pub use warning::Warning;
 
 pub use groups::{GerberGroup, group_files, open_group, open_group_with, read_group};
 pub use layers::{FileKind, FileRole, identify, identify_bytes, role_of_name};
-pub use set::{FileHint, FileReport, Limits, SetOptions, SetRead};
+pub use set::{
+    DeclaredBoard, FileHint, FileReport, Limits, ProfileReport, ProfileSource, SetOptions, SetRead,
+};
 
 /// What is read can be handed to another thread.
 const _: fn() = || {
@@ -241,13 +254,19 @@ struct Artwork<'a> {
     mark: Option<Mark>,
     hint: FileHint,
     image: gerber::Image,
+    /// The flashes of the image that can be lands.
+    flashes: Vec<flash::Flashed>,
 }
 
 /// One drill file, Excellon or Gerber.
 struct Drills<'a> {
     order: usize,
     holes: Vec<excellon::Drilled>,
+    /// One for each hole.
+    facts: Vec<HoleFacts>,
     layers: DrillLayers,
+    /// How `layers` are known.
+    span_known: Evidence,
     name: &'a str,
     path: &'a str,
     format: Option<excellon::Format>,
@@ -289,6 +308,15 @@ impl DrillLayers {
             Self::Named(span)
         } else {
             Self::Through
+        }
+    }
+
+    /// How the layers are known. A name alone is a guess, and a set still has to confirm one with numbers.
+    fn evidence(self) -> Evidence {
+        match self {
+            Self::Numbered(..) => Evidence::Stated,
+            Self::Named(_) => Evidence::Inferred,
+            Self::Through | Self::FromName(..) => Evidence::Unknown,
         }
     }
 
@@ -383,7 +411,7 @@ impl SetBudget {
 
     /// Reads a Gerber file up to what the set has left, with one warning for the rest. Once
     /// nothing is left, files are only identified.
-    fn read_gerber(&mut self, text: &str) -> gerber::Image {
+    fn read_gerber(&mut self, text: &str) -> (gerber::Image, Vec<flash::Flashed>) {
         if !self.images.is_full() {
             return gerber::read_bytes_within(text.as_bytes(), &mut self.images);
         }
@@ -404,7 +432,7 @@ impl SetBudget {
             count: 1,
             others: 0,
         });
-        image
+        (image, Vec::new())
     }
 }
 
@@ -462,6 +490,8 @@ impl<'a> SetReader<'a> {
             name: path.to_owned(),
             kind,
             function: None,
+            position: None,
+            objects: 0,
             negative: false,
             span: None,
             drill_format: None,
@@ -475,10 +505,14 @@ impl<'a> SetReader<'a> {
                     job_function,
                     format: hint.drill_format,
                 };
-                let (mut d, format, pair_from_name) =
-                    excellon::read_within(data, &options, None, max_holes);
+                let excellon::ReadDrill {
+                    file: mut d,
+                    mut facts,
+                    assumed: format,
+                    pair_from_name,
+                } = excellon::read_within(data, &options, None, max_holes);
                 self.budget.holes = self.budget.holes.saturating_sub(d.holes.len());
-                set_plating(&mut d.holes, hint.plated);
+                set_plating(&mut d.holes, &mut facts, hint.plated);
                 let first = self.design.diagnostics.len();
                 report_file(&mut self.design.diagnostics, name, path, &d.warnings);
                 self.drill_files.push((order, name));
@@ -488,13 +522,16 @@ impl<'a> SetReader<'a> {
                 self.files[order].function = layers::file_function_in(&text)
                     .or(job_function)
                     .map(|f| f.trim().to_owned());
+                let layers = hint.span.map_or_else(
+                    || DrillLayers::new(d.layers, pair_from_name, name),
+                    DrillLayers::given,
+                );
                 self.drills.push(Drills {
                     order,
                     holes: d.holes,
-                    layers: hint.span.map_or_else(
-                        || DrillLayers::new(d.layers, pair_from_name, name),
-                        DrillLayers::given,
-                    ),
+                    facts,
+                    layers,
+                    span_known: layers.evidence(),
                     name,
                     path,
                     format: d.format,
@@ -512,7 +549,7 @@ impl<'a> SetReader<'a> {
                 });
             }
             FileKind::Gerber(_) => {
-                let image = self.budget.read_gerber(&text);
+                let (image, flashes) = self.budget.read_gerber(&text);
                 report_file(&mut self.design.diagnostics, name, path, &image.warnings);
                 // The file's own attribute (also as a G04 #@! comment) wins over the job.
                 let function = image
@@ -600,6 +637,7 @@ impl<'a> SetReader<'a> {
                     function,
                     mark,
                     image,
+                    flashes,
                 });
             }
             FileKind::Netlist => {
@@ -646,8 +684,10 @@ impl<'a> SetReader<'a> {
                 .thickness
                 .unwrap_or(ecad_model::layer::DEFAULT_BOARD_THICKNESS),
             finish: job.finish.clone(),
+            build: job.build,
             ..Board::default()
         };
+        board.fabrication.thickness = job.thickness;
         design.source.generator = artwork
             .iter()
             .filter_map(|a| a.image.file_attributes.get("GenerationSoftware"))
@@ -702,6 +742,7 @@ impl<'a> SetReader<'a> {
                 design.diagnostics.push(note);
             }
             let items = std::mem::take(&mut art.image.items);
+            files[art.order].objects = items.iter().filter(|it| draws(it)).count();
             if let Some(mark) = art.mark {
                 let dark = items.iter().filter(|it| it.filled && !it.clear);
                 marks.push((
@@ -723,17 +764,21 @@ impl<'a> SetReader<'a> {
             let items = if layer == Layer::Drill && (hinted || drill_function.is_some()) {
                 let plated = drill_function.and_then(layers::plating_from_function);
                 let max_holes = budget.holes.min(excellon::MAX_HOLES);
-                let (mut holes, rest) = gerber_holes(items, plated, max_holes, &mut design, art);
+                let (mut holes, mut facts, rest) =
+                    gerber_holes(items, plated, max_holes, &mut design, art);
                 budget.holes = budget.holes.saturating_sub(holes.len());
-                set_plating(&mut holes, art.hint.plated);
+                set_plating(&mut holes, &mut facts, art.hint.plated);
                 let pair = drill_function.and_then(layers::layer_pair_from_function);
+                let layers = art.hint.span.map_or_else(
+                    || DrillLayers::new(pair, false, art.name),
+                    DrillLayers::given,
+                );
                 drills.push(Drills {
                     order: art.order,
                     holes,
-                    layers: art.hint.span.map_or_else(
-                        || DrillLayers::new(pair, false, art.name),
-                        DrillLayers::given,
-                    ),
+                    facts,
+                    layers,
+                    span_known: layers.evidence(),
                     name: art.name,
                     path: art.path,
                     format: None,
@@ -752,7 +797,24 @@ impl<'a> SetReader<'a> {
                 .get("GenerationSoftware")
                 .and_then(|v| v.first())
                 .is_some_and(|vendor| vendor.eq_ignore_ascii_case("KiCad"));
-            for it in items {
+            // The flashes of a negative plane are its gaps.
+            let flashes = std::mem::take(&mut art.flashes);
+            let mut lands = named_copper.then(|| LandFinder::new(&board, flashes));
+            for (index, it) in items.into_iter().enumerate() {
+                if let Some(finder) = &mut lands
+                    && !finder.see(&mut board, index, &it)
+                {
+                    lands = None;
+                    let note = Diagnostic::info(
+                        "gerber.layers.land-limit",
+                        format!(
+                            "{}: too many flashes to record as lands; the rest are graphics only",
+                            art.name
+                        ),
+                    );
+                    let note = note.in_file(art.path).on_layer(layer.key());
+                    design.diagnostics.push(note);
+                }
                 if !it.clear && matches!(layer, Layer::BoardOutline | Layer::Mechanical(1)) {
                     if it.region {
                         regions.push((layer, it.shape.clone()));
@@ -823,6 +885,7 @@ impl<'a> SetReader<'a> {
         refit_guessed_formats(&board, &mut drills, &mut design);
         design.diagnostics.extend(ignored_pairs);
         add_holes(&mut board, &drills);
+        let holes = count_holes(&drills, board.copper_layer_count);
         for (file, path, layer) in &marks {
             let missed = protection::apply(layer, &mut board);
             if missed > 0 {
@@ -835,7 +898,16 @@ impl<'a> SetReader<'a> {
             }
         }
         for art in &artwork {
-            files[art.order].kind = FileKind::Gerber(Some(art.layer));
+            let report = &mut files[art.order];
+            report.kind = FileKind::Gerber(Some(art.layer));
+            let stated = art.function.as_deref().and_then(layers::copper_level);
+            report.position = match art.layer {
+                Layer::Copper(_) if !art.fixed && stated.is_some() => stated,
+                Layer::TOP_COPPER => Some(1),
+                Layer::BOTTOM_COPPER => Some(board.copper_layer_count.max(1)),
+                Layer::Copper(n) => Some(n.saturating_add(1)),
+                _ => None,
+            };
         }
         for drill in &drills {
             let report = &mut files[drill.order];
@@ -843,11 +915,18 @@ impl<'a> SetReader<'a> {
             report.drill_format = drill.format;
             report.drill_format_assumed = drill.format_assumed;
         }
-        assemble_outline(&mut board, &regions, &mut design);
+        let mut profile = assemble_outline(&mut board, &regions, &mut design);
+        let unbounded = board.outlines.is_empty();
         let first = design.diagnostics.len();
         let paint = netlist::MAX_PAINT * options.limits.share();
         let mut netlist =
             netlist::check(&mut board, netlists, kicad, paint, &mut design.diagnostics);
+        if unbounded && !board.outlines.is_empty() {
+            profile = ProfileReport {
+                source: Some(ProfileSource::Netlist),
+                ..ProfileReport::default()
+            };
+        }
         if let Some(report) = &mut netlist {
             let given = files.iter().filter(|f| f.kind == FileKind::Netlist);
             for (checked, file) in report.netlists.iter_mut().zip(given) {
@@ -868,8 +947,11 @@ impl<'a> SetReader<'a> {
             files,
             netlist,
             thickness: job.thickness,
+            declared: DeclaredBoard::of(job),
+            profile,
             read: Vec::new(),
             missing: Vec::new(),
+            holes,
         }
     }
 }
@@ -972,10 +1054,13 @@ fn shown(text: &str) -> String {
 }
 
 /// Sets the plating that a caller gave for all holes of a file.
-fn set_plating(holes: &mut [excellon::Drilled], plated: Option<bool>) {
+fn set_plating(holes: &mut [excellon::Drilled], facts: &mut [HoleFacts], plated: Option<bool>) {
     if plated.is_some() {
         for hole in holes {
             hole.plated = plated;
+        }
+        for fact in facts {
+            fact.plating = Evidence::Stated;
         }
     }
 }
@@ -989,6 +1074,7 @@ fn confirm_name_pairs(drills: &mut [Drills<'_>], count: u8) -> Vec<Diagnostic> {
         if let DrillLayers::FromName(a, b) = d.layers {
             if b <= count {
                 d.layers = DrillLayers::Numbered(a, b);
+                d.span_known = Evidence::Inferred;
             } else {
                 d.layers = DrillLayers::Through;
                 let note = Diagnostic::info(
@@ -1119,7 +1205,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
             continue;
         }
         let f = g.format;
-        let mut best: Option<((bool, f64), excellon::DrillFile, excellon::Format)> = None;
+        let mut best: Option<((bool, f64), excellon::ReadDrill, excellon::Format)> = None;
         // Smaller moves first: they win ties (a single hole has no area to compare).
         for k in [-1_isize, 1, -2, 2] {
             let (Some(int_digits), Some(dec_digits)) = (
@@ -1141,14 +1227,13 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
                 job_function: g.job_function,
                 format: None,
             };
-            let (mut read, _, _) =
-                excellon::read_within(&g.data, &options, Some(format), g.max_holes);
-            set_plating(&mut read.holes, g.plated);
-            let b = holes_bbox(&read.holes);
+            let mut read = excellon::read_within(&g.data, &options, Some(format), g.max_holes);
+            set_plating(&mut read.file.holes, &mut read.facts, g.plated);
+            let b = holes_bbox(&read.file.holes);
             if !fits_within(&b, &art) {
                 continue;
             }
-            let landed = astray && lands.share(&read.holes) >= 0.5;
+            let landed = astray && lands.share(&read.file.holes) >= 0.5;
             if inside && !landed {
                 continue;
             }
@@ -1162,9 +1247,10 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
         }
         let mut replacement = Vec::new();
         let note = if let Some((_, read, format)) = best {
-            d.holes = read.holes;
-            d.format = read.format;
-            report_file(&mut replacement, g.name, d.path, &read.warnings);
+            d.holes = read.file.holes;
+            d.facts = read.facts;
+            d.format = read.file.format;
+            report_file(&mut replacement, g.name, d.path, &read.file.warnings);
             let why = if inside {
                 "miss the pads"
             } else {
@@ -1314,8 +1400,9 @@ fn gerber_holes(
     max_holes: usize,
     design: &mut Design,
     file: &Artwork<'_>,
-) -> (Vec<excellon::Drilled>, Vec<gerber::Item>) {
+) -> (Vec<excellon::Drilled>, Vec<HoleFacts>, Vec<gerber::Item>) {
     let mut holes = Vec::new();
+    let mut facts = Vec::new();
     let mut rest = Vec::new();
     let mut limited = false;
     let mut left_over = 0usize;
@@ -1326,7 +1413,17 @@ fn gerber_holes(
             rest.push(it);
             continue;
         }
-        let plated = plated.or(it.plated).or(name_plating);
+        let stated = plated.or(it.plated);
+        let plated = stated.or(name_plating);
+        let function = it.function.as_deref();
+        let fact = HoleFacts {
+            function: function.and_then(layers::hole_from_function),
+            plating: match (stated, plated) {
+                (Some(_), _) => Evidence::Stated,
+                (None, Some(_)) => Evidence::Inferred,
+                (None, None) => Evidence::Unknown,
+            },
+        };
         // As in an Excellon file, a one-sided type is taken to mean the top.
         let protection = it
             .protection
@@ -1346,6 +1443,7 @@ fn gerber_holes(
             && diameter <= excellon::MAX_DIAMETER
         {
             holes.push(hole(start, end, diameter));
+            facts.push(fact);
             continue;
         }
         match it.shape {
@@ -1384,6 +1482,8 @@ fn gerber_holes(
                 rest.push(it);
             }
         }
+        // An arc makes several holes.
+        facts.resize(holes.len(), fact);
     }
     if left_over > 0 {
         let note = Diagnostic::warning(
@@ -1406,7 +1506,7 @@ fn gerber_holes(
         );
         design.diagnostics.push(note.in_file(file.path));
     }
-    (holes, rest)
+    (holes, facts, rest)
 }
 
 /// The copper layer of a 1-based layer number on a board with `count` copper layers.
@@ -1435,6 +1535,9 @@ struct IndexedHole<'a> {
     non_plated: bool,
     /// What closes the hole in the Gerber files.
     protection: ViaProtection,
+    /// What else the Gerber files say of it, and how its span is known there.
+    facts: HoleFacts,
+    span_known: Evidence,
 }
 
 /// The span, then the start, the end and the diameter in steps of [`HoleIndex::CELL`].
@@ -1442,9 +1545,9 @@ type HoleCell = (Option<LayerSpan>, [Coord; 5]);
 
 impl<'a> HoleIndex<'a> {
     /// Largest difference of a coordinate of the same hole.
-    const TOLERANCE: Coord = 3_000;
+    const TOLERANCE: Coord = SAME_PLACE;
     /// Largest difference of its diameter.
-    const DIAMETER_TOLERANCE: Coord = 4_000;
+    const DIAMETER_TOLERANCE: Coord = SAME_DIAMETER;
     /// Edge of a cell of the index.
     const CELL: Coord = 10_000;
     /// Most different holes kept in one cell, so that a crowded one stays cheap to search. A
@@ -1468,6 +1571,8 @@ impl<'a> HoleIndex<'a> {
                 plated: false,
                 non_plated: false,
                 protection: ViaProtection::default(),
+                facts: HoleFacts::default(),
+                span_known: Evidence::Unknown,
             });
         }
     }
@@ -1514,11 +1619,61 @@ impl<'a> HoleIndex<'a> {
     }
 }
 
+/// What the drill files of a board with `count` copper layers have, file by file.
+fn count_holes(drills: &[Drills], count: u8) -> HoleStatistics {
+    let mut holes = Vec::with_capacity(drills.iter().map(|d| d.holes.len()).sum());
+    for (file, d) in drills.iter().enumerate() {
+        let layers = d.layers.span(count);
+        let mut pieces = d.holes.iter().zip(&d.facts).peekable();
+        while let Some((first, facts)) = pieces.next() {
+            let mut last = first;
+            let mut bounds = None;
+            // The pieces of one cut follow each other.
+            while let Some((next, _)) =
+                pieces.next_if(|(h, _)| first.route.is_some() && h.route == first.route)
+            {
+                let bounds = bounds.get_or_insert_with(|| ends(first));
+                bounds.include(next.start);
+                bounds.include(next.end);
+                last = next;
+            }
+            holes.push(SourceHole {
+                file: Some(file),
+                ends: [first.start, last.end],
+                cut: bounds.map(|b| [b.min, b.max]),
+                diameter: first.diameter,
+                plated: first.plated.unwrap_or(true),
+                plating: if first.plated.is_some() {
+                    facts.plating
+                } else {
+                    Evidence::Unknown
+                },
+                layers,
+                span: d.span_known,
+                protection: first.protection,
+                basis: DiameterBasis::Unspecified,
+                has_finished: false,
+            });
+        }
+    }
+    let files = drills.iter().map(|d| d.path.to_owned()).collect();
+    HoleStatistics::count(files, &holes)
+}
+
+/// The box around both ends of a hole.
+fn ends(hole: &excellon::Drilled) -> BBox {
+    let mut bounds = BBox::EMPTY;
+    bounds.include(hole.start);
+    bounds.include(hole.end);
+    bounds
+}
+
 /// Adds the holes of all drill files. A Gerber drill file's hole is dropped when an Excellon
 /// file has the same hole (both are usually exported). Keep the Excellon
 /// geometry and prefer its explicit plating, but retain unambiguous Gerber
 /// plating when the drill program lacks that information.
 fn add_holes(board: &mut Board, drills: &[Drills]) {
+    board.fabrication.hole_sources = drills.iter().map(|d| d.path.to_owned()).collect();
     let count = board.copper_layer_count;
     let mut excellon = HoleIndex::default();
     if drills.iter().any(|d| d.from_gerber && !d.holes.is_empty())
@@ -1532,23 +1687,26 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
         }
         for d in drills.iter().filter(|d| d.from_gerber) {
             let span = d.layers.span(count);
-            for h in &d.holes {
+            for (h, facts) in d.holes.iter().zip(&d.facts) {
                 for k in excellon.find(span, h) {
-                    excellon.entries[k].plated |= h.plated == Some(true);
-                    excellon.entries[k].non_plated |= h.plated == Some(false);
+                    let entry = &mut excellon.entries[k];
+                    entry.plated |= h.plated == Some(true);
+                    entry.non_plated |= h.plated == Some(false);
                     if !h.protection.is_none() {
-                        excellon.entries[k].protection = h.protection;
+                        entry.protection = h.protection;
                     }
+                    entry.facts.function = entry.facts.function.or(facts.function);
+                    entry.facts.plating = stronger(entry.facts.plating, facts.plating);
+                    entry.span_known = stronger(entry.span_known, d.span_known);
                 }
             }
         }
     }
-    for d in drills {
+    for (source, d) in drills.iter().enumerate() {
         let span = d.layers.span(count);
-        for h in &d.holes {
+        for (h, facts) in d.holes.iter().zip(&d.facts) {
             // An Excellon hole finds itself, and with it what the Gerber files say.
-            let complete = h.plated.is_some() && !h.protection.is_none();
-            let duplicate = if excellon.entries.is_empty() || !d.from_gerber && complete {
+            let duplicate = if excellon.entries.is_empty() {
                 None
             } else {
                 excellon
@@ -1563,6 +1721,22 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
             let plated = h
                 .plated
                 .unwrap_or_else(|| duplicate.is_none_or(|m| m.plated || !m.non_plated));
+            let mut record = HoleRecord {
+                function: facts.function,
+                plating: facts.plating,
+                span: d.span_known,
+                source: Some(source),
+                ..HoleRecord::new(Owner::Hole(board.holes.len()))
+            };
+            if let Some(m) = duplicate {
+                record.function = record.function.or(m.facts.function);
+                record.span = stronger(record.span, m.span_known);
+                // Gerber files that disagree with this one, or with each other, confirm nothing.
+                if (plated, !plated) == (m.plated, m.non_plated) {
+                    record.plating = stronger(record.plating, m.facts.plating);
+                }
+            }
+            board.fabrication.holes.push(record);
             let (dx, dy) = ((h.end.x - h.start.x) as f64, (h.end.y - h.start.y) as f64);
             let length = dx.hypot(dy);
             let center = Point::new(
@@ -1597,7 +1771,17 @@ fn add_holes(board: &mut Board, drills: &[Drills]) {
 /// of the drawing are kept (the open strokes are notes or dimensions beside the board);
 /// otherwise the bounding box becomes the outline and the closed contours become cut-outs.
 /// Either way one warning says so. Closed drawings without an area are left out and counted.
-fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut Design) {
+fn assemble_outline(
+    board: &mut Board,
+    regions: &[(Layer, Shape)],
+    design: &mut Design,
+) -> ProfileReport {
+    let report = |source, o: &outline::Outlines, flat| ProfileReport {
+        source: Some(source),
+        open: o.open_chains,
+        flat,
+        bounding_box: false,
+    };
     let shapes_of = |layer: Layer| -> Vec<Shape> {
         board
             .graphics
@@ -1619,7 +1803,10 @@ fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut 
     }
     // A box without an area (a single line) is no board either.
     let flat = all.is_empty() || all.width() == 0 || all.height() == 0;
+    let mut profile = ProfileReport::default();
     if flat && !shapes.is_empty() {
+        let (o, without_area) = outline::assemble_counted(&shapes, outline::DEFAULT_TOLERANCE);
+        profile = report(ProfileSource::Profile, &o, without_area);
         design.diagnostics.push(Diagnostic::warning(
             "gerber.layers.open-outline",
             "board outline does not close: the profile drawings enclose no area",
@@ -1628,9 +1815,9 @@ fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut 
     if flat {
         let shapes = shapes_of(Layer::Mechanical(1));
         if shapes.is_empty() {
-            return;
+            return profile;
         }
-        let (o, _) = outline::assemble_counted(&shapes, outline::DEFAULT_TOLERANCE);
+        let (o, without_area) = outline::assemble_counted(&shapes, outline::DEFAULT_TOLERANCE);
         if !o.outlines.is_empty() {
             let has_profile = board.layers.iter().any(|l| l.layer == Layer::BoardOutline);
             design.diagnostics.push(Diagnostic::info(
@@ -1642,10 +1829,13 @@ fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut 
                     "no profile layer; the board outline is taken from mechanical layer 1"
                 },
             ));
+            profile = report(ProfileSource::Mechanical, &o, without_area);
             board.outlines = o.outlines;
             board.cutouts = o.cutouts;
+        } else if profile.source.is_none() {
+            profile = report(ProfileSource::Mechanical, &o, without_area);
         }
-        return;
+        return profile;
     }
     let (o, without_area) = outline::assemble_counted(&shapes, outline::DEFAULT_TOLERANCE);
     if without_area > 0 {
@@ -1654,10 +1844,11 @@ fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut 
             format!("{without_area} closed drawing(s) of the profile enclose no area; left out"),
         ));
     }
+    let mut profile = report(ProfileSource::Profile, &o, without_area);
     if o.open_segments == 0 {
         board.outlines = o.outlines;
         board.cutouts = o.cutouts;
-        return;
+        return profile;
     }
     let area = |b: &BBox| b.width() as f64 * b.height() as f64;
     let covered = o.outlines.iter().any(|c| {
@@ -1678,6 +1869,7 @@ fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut 
         board.outlines = o.outlines;
         board.cutouts = o.cutouts;
     } else {
+        profile.bounding_box = true;
         message.push_str("; the outline is the bounding box of the profile drawings");
         board.outlines = std::iter::once(Contour::rect(all.min, all.max))
             .chain(o.cutouts)
@@ -1687,6 +1879,13 @@ fn assemble_outline(board: &mut Board, regions: &[(Layer, Shape)], design: &mut 
     design
         .diagnostics
         .push(Diagnostic::warning("gerber.layers.open-outline", message));
+    profile
+}
+
+/// Whether an object puts something on its layer.
+fn draws(item: &gerber::Item) -> bool {
+    let b = item.shape.bbox();
+    !item.clear && (item.width > 0 || item.filled && b.width() > 0 && b.height() > 0)
 }
 
 /// Turns warnings of an ODB++ job into diagnostics, one per kind. `subject` stands before their
@@ -2541,7 +2740,7 @@ mod budget_tests {
     fn a_file_stops_at_what_the_set_has_left() {
         let huge = COPPER.replace("X10Y10", "X3000Y3000");
         let mut left = SetBudget::new(&budget(150, PLENTY, 0));
-        let image = left.read_gerber(&huge);
+        let (image, _) = left.read_gerber(&huge);
         assert_eq!(image.items.len(), 150);
         assert!(image.items.capacity() < 1_000);
         assert!(left.images.is_full());
@@ -2551,7 +2750,7 @@ mod budget_tests {
         );
         let mut left = SetBudget::new(&budget(PLENTY, PLENTY, 0));
         let (_, _, before) = left.images.left();
-        assert_eq!(left.read_gerber(&macros).warnings, []);
+        assert_eq!(left.read_gerber(&macros).0.warnings, []);
         let (_, _, after) = left.images.left();
         assert!(before - after > 15_000, "{before} {after}");
     }

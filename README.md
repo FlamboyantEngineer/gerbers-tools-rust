@@ -151,7 +151,19 @@ for drill in &found.drills {
 }
 ```
 
+`statistics::details` gives everything else that the shared model measures: the profile, copper islands and density, widths and
+clearances, holes, rings, mask, legend, stack-up, spans, mass, nets, pads and paste. To measure only some of it, take the
+`Measurements` of `statistics::prepare`. Both read Gerber sets and ODB++ jobs.
+
+`SetRead::layer_coverage` and `odb::JobRead::layer_coverage` compare the files with what they declare: missing and
+duplicate copper layers, empty files, contours that do not close, and the size of the board. `read_set_with`,
+`open_group_with` and `odb::read_files_with` give these two. Their `netlist_coverage` tells how much of a reference netlist was
+compared: matched points, nets checked for shorts and interruptions, and copper with a known net.
+
 What the files do not tell is `None`, such as the holes to plug of most sets. [The rules](specs/STATISTICS.md).
+
+`statistics::holes` tells how complete the drill files are: repeated and contradicting holes, and how much of the plating,
+layers and finished diameters they state. [The rules](specs/STATISTICS-HOLES.md).
 
 ## Write files
 

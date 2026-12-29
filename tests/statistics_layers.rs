@@ -3,11 +3,15 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use ecad_model::{Layer, Side};
 use gerber_tools::odb::{self, JobRead, OdbFile};
 use gerber_tools::statistics::layers::{
-    ArtworkCount, CountSource, DuplicatePosition, Extent, LayerCoverage,
+    ArtworkCount, CountSource, DuplicatePosition, Extent, LayerCoverage, ResolvedCount,
+    ResolvedCoverage,
 };
-use gerber_tools::statistics::{StatisticsOptions, ThicknessSource};
+use gerber_tools::statistics::{
+    DetailedStatistics, Prepared, Provenance, StatisticsOptions, ThicknessSource,
+};
 use gerber_tools::{
     FileHint, ProfileSource, SetOptions, SetRead, SourceBytes, group_files, open_group_with,
     read_set_with,
@@ -95,6 +99,7 @@ fn copper_files_are_compared_with_the_job_file() {
         (Some(4), Some(CountSource::JobFile))
     );
     assert_eq!((copper.files, copper.supplied, copper.nonempty), (4, 3, 2));
+    assert_eq!(copper.drawing_files, 2);
     assert_eq!(copper.missing.as_deref(), Some(&[3][..]));
     let twice = DuplicatePosition {
         position: 2,
@@ -141,7 +146,7 @@ fn a_set_without_a_job_file_declares_little() {
 fn a_hint_places_a_file() {
     let text = art("Copper,L2,Inr", PAD);
     let hint = FileHint {
-        layer: Some(ecad_model::Layer::Copper(4)),
+        layer: Some(Layer::Copper(4)),
         ..FileHint::default()
     };
     let options = SetOptions::default().with_hint("a.gbr", hint);
@@ -269,7 +274,10 @@ fn job(rows: &[(&str, &str, &str)], files: &[(&str, &str)]) -> JobRead {
         .chain(
             files
                 .iter()
-                .map(|(path, text)| (format!("steps/pcb/{path}"), *text)),
+                .map(|(path, text)| match path.strip_prefix("../../") {
+                    Some(path) => (path.to_owned(), *text),
+                    None => (format!("steps/pcb/{path}"), *text),
+                }),
         )
         .collect();
     let files: Vec<OdbFile<'_>> = files
@@ -403,4 +411,461 @@ fn a_stack_of_dielectrics_declares_no_copper() {
         &[("a.gbr", art("Copper,L1,Top", PAD))],
     );
     assert_eq!((found.copper.stackup, found.copper.declared), (None, None));
+}
+
+/// The coverage of a set or a job with the areas.
+macro_rules! measured {
+    ($read:expr, $options:expr) => {{
+        let read = &$read;
+        let prepared: Prepared<'_> = read.prepare(&$options).unwrap();
+        let found = read.layer_coverage_with(&prepared, &prepared.measurements());
+        found.unwrap()
+    }};
+    ($read:expr) => {
+        measured!($read, StatisticsOptions::default())
+    };
+}
+
+/// Layers with an area, without one and without an answer.
+fn counts(count: ResolvedCount) -> (usize, usize, usize) {
+    (count.nonzero, count.zero, count.unavailable)
+}
+
+fn resolved(found: &LayerCoverage) -> &ResolvedCoverage {
+    found.resolved.as_ref().unwrap()
+}
+
+fn area(found: &LayerCoverage, layer: Layer) -> Option<f64> {
+    let mut rows = resolved(found).layers.iter();
+    rows.find(|row| row.layer == layer).unwrap().area_mm2
+}
+
+const BOARD: &str = "UNITS=MM\nS P 0\nOB 0 0 I\nOS 20 0\nOS 20 10\nOS 0 10\nOS 0 0\nOE\nSE\n";
+const ODB_PAD: &str = "UNITS=MM\n$0 r1000\nP 5 5 0 P 0 0\n";
+
+/// A set and a job of one board. The first copper layer has a pad that a clear one erases, the second is a plane that is
+/// cleared everywhere, the third lies beside the board and the fourth has a pad. The bottom mask has no opening, the
+/// bottom legend is beside the board and the top paste is erased.
+fn twins() -> (SetRead, JobRead) {
+    let erased = "X5000000Y5000000D03*%LPC*%D03*M02*";
+    let beside = "X35000000Y5000000D03*M02*";
+    let cleared = "%ADD11R,30X20*%D11*X10000000Y5000000D03*M02*";
+    let plane = art("Copper,L2,Inr", cleared);
+    let set = read(&[
+        ("edge.gbr", art("Profile,NP", &format!("{RECTANGLE}M02*"))),
+        ("l1.gbr", art("Copper,L1,Top", erased)),
+        ("l2.gbr", format!("%TF.FilePolarity,Negative*%{plane}")),
+        ("l3.gbr", art("Copper,L3,Inr", beside)),
+        ("l4.gbr", art("Copper,L4,Bot", PAD)),
+        ("mt.gbr", art("Soldermask,Top", PAD)),
+        ("mb.gbr", art("Soldermask,Bot", EMPTY)),
+        ("lt.gbr", art("Legend,Top", PAD)),
+        ("lb.gbr", art("Legend,Bot", beside)),
+        ("pt.gbr", art("Paste,Top", erased)),
+        ("pb.gbr", art("Paste,Bot", PAD)),
+    ]);
+    let rows = [
+        ("SOLDER_PASTE", "pt", "POSITIVE"),
+        ("SILK_SCREEN", "lt", "POSITIVE"),
+        ("SOLDER_MASK", "mt", "POSITIVE"),
+        ("SIGNAL", "l1", "POSITIVE"),
+        ("POWER_GROUND", "l2", "NEGATIVE"),
+        ("SIGNAL", "l3", "POSITIVE"),
+        ("SIGNAL", "l4", "POSITIVE"),
+        ("SOLDER_MASK", "mb", "POSITIVE"),
+        ("SILK_SCREEN", "lb", "POSITIVE"),
+        ("SOLDER_PASTE", "pb", "POSITIVE"),
+    ];
+    let erased = "UNITS=MM\n$0 r1000\nP 5 5 0 P 0 0\nP 5 5 0 N 0 0\n";
+    let beside = "UNITS=MM\n$0 r1000\nP 35 5 0 P 0 0\n";
+    let job = job(
+        &rows,
+        &[
+            ("profile", BOARD),
+            ("layers/l1/features", erased),
+            (
+                "layers/l2/features",
+                "UNITS=MM\n$0 rect30000x20000\nP 10 5 0 P 0 0\n",
+            ),
+            ("layers/l3/features", beside),
+            ("layers/l4/features", ODB_PAD),
+            ("layers/mt/features", ODB_PAD),
+            ("layers/mb/features", "UNITS=MM\n"),
+            ("layers/lt/features", ODB_PAD),
+            ("layers/lb/features", beside),
+            ("layers/pt/features", erased),
+            ("layers/pb/features", ODB_PAD),
+        ],
+    );
+    (set, job)
+}
+
+/// GT-STAT-2.3, 2.4, 2.8: an erased pad, a plane that is cleared everywhere, artwork beside the board and a mask without
+/// openings draw something and leave nothing, in a set and in a job.
+#[test]
+fn drawn_layers_are_told_from_those_with_an_area() {
+    let (set, job) = twins();
+    for found in [measured!(set), measured!(job)] {
+        assert_eq!(
+            (
+                found.copper.files,
+                found.copper.supplied,
+                found.copper.nonempty
+            ),
+            (4, 4, 4)
+        );
+        assert_eq!(found.mask.map(|m| m.empty), [0, 1]);
+        assert_eq!(found.legend.map(|m| m.empty), [0, 0]);
+        assert_eq!(found.paste.map(|m| m.empty), [0, 0]);
+        let left = resolved(&found);
+        assert_eq!(counts(left.copper), (1, 3, 0));
+        let coatings = [left.mask, left.legend, left.paste];
+        assert_eq!(coatings.map(counts), [(1, 1, 0); 3]);
+        assert_eq!(left.profile, Provenance::Stated);
+        assert!(left.holes_subtracted && left.layers.iter().all(|row| !row.is_partial));
+        let places: Vec<_> = left.layers.iter().filter_map(|row| row.position).collect();
+        assert_eq!((places, left.layers.len()), (vec![1, 2, 3, 4], 10));
+        let circle = std::f64::consts::FRAC_PI_4;
+        for row in &left.layers {
+            let area = row.area_mm2.unwrap();
+            assert!(area < 1e-9 || (area - circle).abs() < 5e-3, "{row:?}");
+        }
+        assert!(!codes(&found).iter().any(|c| c.ends_with("-layer")));
+    }
+    assert_eq!(set.layer_coverage().unwrap().resolved, None);
+}
+
+/// GT-STAT-2.8: the areas are those of the shared statistics.
+#[test]
+fn resolved_areas_agree_with_the_shared_statistics() {
+    let (set, job) = twins();
+    let check = |found: LayerCoverage, shared: DetailedStatistics| {
+        let is_same = |layer, expected: f64| {
+            let own = area(&found, layer).unwrap();
+            assert!(
+                (own - expected).abs() < 1e-6,
+                "{layer:?}: {own}, {expected}"
+            );
+        };
+        for copper in &shared.copper.layers {
+            is_same(copper.layer, copper.copper_mm2.unwrap());
+        }
+        for side in [Side::Top, Side::Bottom] {
+            let i = side as usize;
+            let opening = shared.mask.sides[i].as_ref().unwrap().opening_area_mm2;
+            is_same(Layer::SolderMask(side), opening);
+            let ink = shared.legend.sides[i].as_ref().unwrap();
+            let outside = ink.beyond_board.as_ref().unwrap().area_mm2;
+            is_same(Layer::Silkscreen(side), ink.drawn_mm2 - outside);
+            let paste = shared.paste.sides[i].as_ref().unwrap().covered_mm2;
+            is_same(Layer::SolderPaste(side), paste);
+        }
+    };
+    check(measured!(set), set.details().unwrap());
+    check(measured!(job), job.details().unwrap());
+}
+
+/// GT-STAT-2.9: without a profile nothing is inside it, which is not an area of 0.
+#[test]
+fn without_a_profile_no_area_is_known() {
+    let set = read(&[
+        ("a.gbr", art("Copper,L1,Top", PAD)),
+        ("b.gbr", art("Soldermask,Top", EMPTY)),
+    ]);
+    let job = job(
+        &[
+            ("SOLDER_MASK", "b", "POSITIVE"),
+            ("SIGNAL", "a", "POSITIVE"),
+        ],
+        &[("layers/a/features", ODB_PAD), ("layers/b/features", "")],
+    );
+    for found in [measured!(set), measured!(job)] {
+        let left = resolved(&found);
+        assert_eq!(
+            (counts(left.copper), counts(left.mask)),
+            ((0, 0, 1), (0, 0, 1))
+        );
+        assert_eq!(left.profile, Provenance::Unavailable);
+        assert_eq!(area(&found, Layer::TOP_COPPER), None);
+        assert!(codes(&found).contains(&"unbounded-layers"));
+    }
+}
+
+/// GT-STAT-2.8: a profile whose drawings do not close is inferred, and so is one of mechanical layer 1.
+#[test]
+fn a_profile_that_the_reader_closes_is_inferred() {
+    let copper = || ("b-F_Cu.gbr", art("Copper,L1,Top", PAD));
+    let sides = "X0Y0D02*X20000000D01*Y10000000D01*M02*";
+    let open = measured!(read(&[copper(), ("e.gbr", art("Profile,NP", sides))]));
+    let mechanical = format!("{HEAD}{RECTANGLE}M02*");
+    let mechanical = measured!(read(&[copper(), ("b.gm1", mechanical)]));
+    let gap = "UNITS=MM\nS P 0\nOB 0 0 I\nOS 20 0\nOS 20 10\nOS 0 10\nOE\nSE\n";
+    let files = [("profile", gap), ("layers/top/features", ODB_PAD)];
+    let gap = measured!(job(&[("SIGNAL", "top", "POSITIVE")], &files));
+    for found in [open, mechanical, gap] {
+        let left = resolved(&found);
+        assert_eq!(left.profile, Provenance::Inferred);
+        assert_eq!(counts(left.copper), (1, 0, 0));
+    }
+}
+
+/// GT-STAT-2.8: a pad that is drilled away is no copper of the finished board, but it is artwork.
+#[test]
+fn a_pad_that_is_drilled_away_leaves_nothing() {
+    let drill = "M48\nMETRIC\nT1C1.0\n%\nT1\nX5.0Y5.0\nM30\n";
+    let set = read(&[
+        ("e.gbr", art("Profile,NP", &format!("{RECTANGLE}M02*"))),
+        ("a.gbr", art("Copper,L1,Top", PAD)),
+        ("m.gbr", art("Soldermask,Top", PAD)),
+        ("b-NPTH.drl", drill.to_owned()),
+    ]);
+    let rows = [
+        ("SOLDER_MASK", "m", "POSITIVE"),
+        ("SIGNAL", "a", "POSITIVE"),
+        ("DRILL", "d", "POSITIVE"),
+    ];
+    let files = [
+        ("profile", BOARD),
+        ("layers/m/features", ODB_PAD),
+        ("layers/a/features", ODB_PAD),
+        ("layers/d/features", ODB_PAD),
+        (
+            "layers/d/tools",
+            "UNITS=MM\nTOOLS {\nNUM=1\nTYPE=NON_PLATED\nDRILL_SIZE=1000\n}\n",
+        ),
+    ];
+    let job = job(&rows, &files);
+    let artwork = StatisticsOptions {
+        subtract_holes: false,
+        ..StatisticsOptions::default()
+    };
+    for (finished, drawn) in [
+        (measured!(set), measured!(set, artwork)),
+        (measured!(job), measured!(job, artwork)),
+    ] {
+        let of = |found: &LayerCoverage| {
+            let left = resolved(found);
+            (
+                counts(left.copper),
+                counts(left.mask),
+                left.holes_subtracted,
+            )
+        };
+        assert_eq!(of(&finished), ((0, 1, 0), (0, 1, 0), true));
+        assert_eq!(of(&drawn), ((1, 0, 0), (1, 0, 0), false));
+    }
+}
+
+/// GT-STAT-2.9: a layer that was not read as a whole is not called one without an area.
+#[test]
+fn what_was_not_read_is_no_zero() {
+    let edge = || ("e.gbr", art("Profile,NP", &format!("{RECTANGLE}M02*")));
+    // D12 is no aperture, so its flash is left out.
+    let set = measured!(read(&[
+        edge(),
+        (
+            "a.gbr",
+            art("Copper,L1,Top", "D12*X5000000Y5000000D03*M02*")
+        ),
+        (
+            "b.gbr",
+            art("Copper,L2,Bot", "X5000000Y5000000D03*D12*X9000000D03*M02*"),
+        ),
+        ("c.gbr", art("Legend,Top", EMPTY)),
+    ]));
+    let left = resolved(&set);
+    assert_eq!(
+        (counts(left.copper), counts(left.legend)),
+        ((1, 0, 1), (0, 1, 0))
+    );
+    let partial: Vec<bool> = left.layers.iter().map(|row| row.is_partial).collect();
+    assert_eq!(partial, [true, true, false]);
+    let named = set
+        .notes
+        .iter()
+        .filter_map(|n| Some((&*n.code, n.layer.as_deref()?)));
+    let named: Vec<_> = named.map(|(code, _)| code).collect();
+    assert_eq!(
+        named,
+        [
+            "gerber.statistics.unmeasured-layer",
+            "gerber.statistics.partial-layer"
+        ]
+    );
+    // This crate has no font, so a text has no area.
+    let text = "UNITS=MM\nT 5 5 standard P 0 1 1 1 'R1' 1\n";
+    let rows = [
+        ("SILK_SCREEN", "sst", "POSITIVE"),
+        ("SIGNAL", "top", "POSITIVE"),
+    ];
+    let files = [
+        ("profile", BOARD),
+        ("layers/sst/features", text),
+        ("layers/top/features", "UNITS=MM\n"),
+    ];
+    let found = measured!(job(&rows, &files));
+    let left = resolved(&found);
+    assert_eq!(
+        (counts(left.copper), counts(left.legend)),
+        ((0, 1, 0), (0, 0, 1))
+    );
+    // A pad without a symbol.
+    let files = [
+        files[0],
+        ("layers/top/features", "UNITS=MM\nP 5 5 7 P 0 0\n"),
+    ];
+    let found = measured!(job(&rows, &files));
+    assert_eq!(counts(resolved(&found).copper), (0, 0, 1));
+}
+
+/// GT-STAT-2.9, GT-DIAG-1.6: what is wrong on one layer of a job leaves the others complete.
+#[test]
+fn a_bad_record_concerns_its_own_layer() {
+    let rows = [
+        ("SIGNAL", "top", "POSITIVE"),
+        ("SIGNAL", "mid", "POSITIVE"),
+        ("SIGNAL", "bot", "POSITIVE"),
+    ];
+    let partial = |bad: &str, symbols: &[(&str, &str)]| {
+        let own = format!(
+            "UNITS=MM\n$0 r1000\n$1 rect1000x500\n$2 odd\n$3 outer\nP 5 5 0 P 0 0\n{bad}\n"
+        );
+        let mut files = vec![
+            ("profile", BOARD),
+            ("layers/top/features", ODB_PAD),
+            ("layers/mid/features", &own),
+            ("layers/bot/features", ODB_PAD),
+        ];
+        files.extend(symbols);
+        let found = measured!(job(&rows, &files));
+        let rows = &resolved(&found).layers;
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.area_mm2.is_some()), "{bad}");
+        rows.iter().map(|r| r.is_partial).collect::<Vec<_>>()
+    };
+    for bad in [
+        "P 7 5 9 P 0 0",
+        "P 7 x 0 P 0 0",
+        "L 7 5 8 5 1 P 0",
+        "P 7 5 2 P 0 0",
+        "B 7 5 b f 0 0 1 2 y n n n t b 'x'",
+        "Q 1",
+        "T 7 5 standard N 0 1 1 1 'R1' 1",
+    ] {
+        assert_eq!(partial(bad, &[]), [false, true, false], "{bad}");
+    }
+    assert_eq!(partial("P 7 5 0 P 0 0", &[]), [false; 3]);
+    // A symbol that is not known inside another one, and a bad record in a symbol.
+    let outer = "../../symbols/outer/features";
+    for symbol in [
+        "UNITS=MM\n$0 r500\n$1 odd\nP 0 0 0 P 0 0\nP 0 0 1 P 0 0\n",
+        "UNITS=MM\n$0 r500\nP 0 0 0 P 0 0\nQ\n",
+    ] {
+        let found = partial("P 7 5 3 P 0 0", &[(outer, symbol)]);
+        assert_eq!(found, [false, true, false], "{symbol}");
+    }
+}
+
+/// GT-STAT-2.9: a mask and a legend that are drawn the other way round are turned back. Nothing turns paste.
+#[test]
+fn negative_coatings_are_turned_or_unknown() {
+    let negative = |text: String| format!("%TF.FilePolarity,Negative*%{text}");
+    let everything = "%ADD11R,30X20*%D11*X10000000Y5000000D03*M02*";
+    let positive = format!(
+        "%TF.FilePolarity,Positive*%{}",
+        art("Soldermask,Top", everything)
+    );
+    let set = measured!(read(&[
+        ("e.gbr", art("Profile,NP", &format!("{RECTANGLE}M02*"))),
+        ("m.gbr", positive),
+        ("n.gbr", negative(art("Soldermask,Bot", PAD))),
+        ("l.gbr", negative(art("Legend,Top", everything))),
+        ("k.gbr", negative(art("Legend,Bot", EMPTY))),
+        ("p.gbr", negative(art("Paste,Top", PAD))),
+    ]));
+    let left = resolved(&set);
+    assert_eq!(counts(left.mask), (1, 1, 0));
+    assert_eq!(counts(left.legend), (1, 1, 0));
+    assert_eq!(counts(left.paste), (0, 0, 1));
+    assert_eq!(area(&set, Layer::SolderMask(Side::Top)), Some(0.0));
+    assert!((area(&set, Layer::Silkscreen(Side::Bottom)).unwrap() - 200.0).abs() < 1e-3);
+    let rows = [
+        ("SOLDER_MASK", "smt", "NEGATIVE"),
+        ("SIGNAL", "top", "POSITIVE"),
+    ];
+    let files = [
+        ("profile", BOARD),
+        ("layers/smt/features", ODB_PAD),
+        ("layers/top/features", ODB_PAD),
+    ];
+    let found = measured!(job(&rows, &files));
+    assert_eq!(counts(resolved(&found).mask), (0, 0, 1));
+}
+
+/// GT-STAT-2.8: files with one number share a place, which has an area when one of them has.
+#[test]
+fn a_shared_place_counts_once() {
+    let clear = "X35000000Y5000000D03*M02*";
+    let set = measured!(read(&[
+        ("e.gbr", art("Profile,NP", &format!("{RECTANGLE}M02*"))),
+        ("a.gbr", art("Copper,L1,Top", PAD)),
+        ("b.gbr", art("Copper,L2,Inr", clear)),
+        ("c.gbr", art("Copper,L2,Inr", PAD)),
+        ("d.gbr", art("Copper,L3,Bot", PAD)),
+    ]));
+    assert_eq!((set.copper.files, set.copper.supplied), (4, 3));
+    let left = resolved(&set);
+    assert_eq!((counts(left.copper), left.layers.len()), ((3, 0, 0), 4));
+}
+
+/// GT-STAT-2.3, 2.4: two files that draw one layer are told from one that draws beside an empty one.
+#[test]
+fn copper_files_that_draw_are_told_from_empty_ones() {
+    let of = |second: String| {
+        let copper = coverage(&[
+            ("a.gbr", art("Copper,L1,Top", PAD)),
+            ("b.gbr", second),
+            ("c.gbr", art("Copper,L2,Bot", PAD)),
+        ])
+        .copper;
+        assert_eq!((copper.files, copper.nonempty), (3, 2));
+        copper.drawing_files
+    };
+    assert_eq!(of(art("Copper,L1,Top", PAD)), 3);
+    let empty = art("Copper,L1,Top", EMPTY);
+    assert_eq!(of(format!("%TF.FilePolarity,Negative*%{empty}")), 3);
+    assert_eq!(of(empty), 2);
+}
+
+/// GT-STAT-2.8: what rounding leaves of the walls of many holes is no opening and no copper.
+#[test]
+fn rounding_leaves_no_area() {
+    let mut drill = String::from("M48\nMETRIC\nT1C0.813\n%\nT1\n");
+    let mut pads = String::from("%ADD11C,0.813*%D11*");
+    for i in 0..600 {
+        let (x, y) = (50_000 + i % 30 * 127_373, 50_000 + i / 30 * 131_711);
+        write!(pads, "X{x}00Y{y}00D03*").unwrap();
+        writeln!(
+            drill,
+            "X{:.4}Y{:.4}",
+            f64::from(x) / 1e4,
+            f64::from(y) / 1e4
+        )
+        .unwrap();
+    }
+    let edge =
+        "X0Y0D02*X400123457Y1234567D01*X390000001Y300000001D01*X-7654321Y299999999D01*X0Y0D01*M02*";
+    let set = measured!(read(&[
+        ("e.gbr", art("Profile,NP", edge)),
+        ("a.gbr", art("Copper,L1,Top", &format!("{pads}M02*"))),
+        ("m.gbr", art("Soldermask,Top", EMPTY)),
+        ("n.gbr", art("Soldermask,Bot", &format!("{pads}M02*"))),
+        ("b-PTH.drl", drill + "M30\n"),
+    ]));
+    let left = resolved(&set);
+    assert_eq!(
+        (counts(left.copper), counts(left.mask)),
+        ((0, 1, 0), (0, 2, 0))
+    );
+    assert!(left.layers.iter().all(|row| row.area_mm2 == Some(0.0)));
 }

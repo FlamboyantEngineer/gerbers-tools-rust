@@ -73,6 +73,7 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 
 - **5.1** Read are `L` line, `A` arc, `P` pad, `S` surface with its contours, and `T` text; `B` barcodes are not
   drawn (`odb.features.barcode`). Another record gives `odb.features.unknown-record`.
+  The notes about features name their layer.
 - **5.2** A record that cannot be read gives `odb.features.bad-record` and keeps its number, so references from
   `eda/data` stay right. A surface without `SE` is closed, with `odb.features.unclosed-surface`. An unreadable
   contour record or pad orientation gives `odb.features.bad-record` too; the rest of the feature is kept.
@@ -106,6 +107,7 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   `rc_ths`, all with straight gaps. `sr_ths` is a square with a round inside, like `donut_sr`. A ring whose hole
   has no size is solid; one whose hole covers the outline draws nothing.
 - **6.4** Any other symbol is not drawn; `odb.symbols.unknown` counts the features and gives five names.
+  Notes about symbols name every layer that uses them, also inside other symbols.
 - **6.5** Symbols nest up to 8 deep. A deeper one, or one that holds itself, is not drawn, with
   `odb.symbols.recursive`.
 
@@ -117,7 +119,8 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   Without the file, `odb.eda.missing` warns, and copper has neither nets nor pads.
 - **7.2** Pads and surfaces of a pin become pads of its component. Lands at the same place (within 1 µm) on several
   layers are one pad, with a shape for each layer that differs and the drill within it. The number is the
-  name in the component's `TOP` record, else the package's pin name, else its position.
+  name in the component's `TOP` record, else the package's pin name, else its position. A second record of the hole of a
+  pin (both ends within 3 µm) is no other pad but a board hole, which keeps its record.
 - **7.3** Lands with a circle, rectangle, rounded or chamfered rectangle, oval or octagon keep that shape;
   others become custom pads.
 - **7.4** The features of a via with a plated hole become one via per hole, with the diameter on each layer.
@@ -130,7 +133,8 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   `covering_front|back` hold a pad at each via that is closed that way. It is set as the `protection` of the via or
   plated hole there (within 3 µm); the first two only on those with the span of the layer. Pads at none give
   `odb.vias.no-hole-to-protect`. The layers are drawn too.
-- **7.7** The features of a negative copper layer are its gaps, so none can hold the net of the plane. When the
+- **7.7** The features of a negative copper layer are all of its gaps, so `Board::plane_clearance` is 0 and the model adds no
+  gaps of its own around pins and vias. None can hold the net of the plane. When the
   `PLN` subnets of `eda/data` name one net there, the layer gets a zone of that net without a fill, with the outline and the
   openings of the board. With several nets (a split plane) or none it gets no zone, and the note
   `odb.layers.negative-plane-net` names it.

@@ -128,7 +128,8 @@ impl<'a> Prepared<'a> {
         options.inverted.extend(layers);
         let mut board = Cow::Borrowed(design.board.as_ref()?);
         // The readers fill in the usual thickness, or the sum of the stack-up of a job, and do not say so in the
-        // design. The shared statistics take a board without a thickness as one whose source has none.
+        // design. The shared statistics know the usual one of a board without a stack-up, but take either as declared
+        // beside a complete one.
         let is_filled_in = match design.source.format {
             SourceFormat::Gerber => board.thickness == DEFAULT_BOARD_THICKNESS,
             SourceFormat::OdbPlusPlus => {
@@ -136,13 +137,17 @@ impl<'a> Prepared<'a> {
             }
             _ => false,
         };
-        let thickness = match stated.or(board.fabrication.thickness) {
+        // Reports that an older version stored have the stated one beside the design only.
+        let stated = stated.or(board.fabrication.thickness);
+        let thickness = match stated {
             Some(stated) => stated,
             None if is_filled_in => 0,
             None => board.thickness,
         };
-        if board.thickness != thickness {
-            board.to_mut().thickness = thickness;
+        if (board.thickness, board.fabrication.thickness) != (thickness, stated) {
+            let board = board.to_mut();
+            board.thickness = thickness;
+            board.fabrication.thickness = stated;
         }
         Some(Self { board, options })
     }

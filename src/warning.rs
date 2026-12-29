@@ -65,6 +65,8 @@ impl Warning {
         match &self.layer {
             None => self.layer = Some(layer.to_owned()),
             Some(first) if first == layer => {}
+            // Layers come one after the other, and one can have many of a kind.
+            Some(_) if self.items.last().is_some_and(|item| item == layer) => {}
             Some(_) => {
                 self.about(layer);
             }
@@ -85,6 +87,10 @@ pub(crate) struct Warnings {
     index: HashMap<&'static str, Vec<usize>>,
     /// Where in the text the reader is; `None` where no place is to blame.
     pub(crate) at: Option<usize>,
+    /// The layer that is read, which each warning then names.
+    pub(crate) layer: Option<String>,
+    /// The symbol that is read, which each warning then has among its items.
+    pub(crate) symbol: Option<String>,
     /// Where each entry of `list` first occurred.
     places: Vec<Option<usize>>,
 }
@@ -161,7 +167,15 @@ impl Warnings {
             });
             self.list.len() - 1
         };
-        &mut self.list[at]
+        let warning = &mut self.list[at];
+        if let Some(layer) = &self.layer {
+            warning.on_layer(layer);
+        }
+        let symbol = self.symbol.as_ref();
+        if let Some(symbol) = symbol.filter(|s| warning.items.last() != Some(s)) {
+            warning.about(symbol);
+        }
+        warning
     }
 
     /// The warnings in order of first occurrence.

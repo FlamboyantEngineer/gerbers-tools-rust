@@ -185,6 +185,110 @@ fn stacked_vias_are_different_holes() {
     assert_eq!((found.conflicting, found.conflicts.span), (round(3), 1));
 }
 
+/// GT-STAT-4.5: holes that each lie near the next are one, in whatever order the files have them.
+#[test]
+fn a_chain_of_holes_is_one_place_in_any_order() {
+    let at = |x: &str| drill("Plated,1,2,PTH", "T1C0.3\n", &format!("T1\nX{x}Y1.0\n"));
+    let [a, b, c] = ["1.0", "1.003", "1.006"].map(at);
+    for order in [[&a, &b, &c], [&a, &c, &b], [&b, &c, &a], [&c, &a, &b]] {
+        let found = count(&[
+            ("a.drl", order[0]),
+            ("b.drl", order[1]),
+            ("c.drl", order[2]),
+        ]);
+        assert_eq!((found.unique, found.duplicates), (round(1), round(2)));
+    }
+    let far = count(&[("a.drl", &a), ("c.drl", &c)]);
+    assert_eq!(far.unique, round(2));
+}
+
+/// GT-STAT-4.12: a back drill widens the hole of a via and contradicts it in nothing.
+#[test]
+fn a_back_drill_is_a_hole_of_its_own() {
+    let at = "T1\nX1.0Y1.0\n";
+    let via = drill("Plated,1,4,PTH", "T1C0.3\n", at);
+    let bottom = inner(4);
+    let of = |others: &[&str]| {
+        let names = ["b.drl", "c.drl", "d.drl"];
+        let others = names.into_iter().zip(others.iter().copied());
+        let files: Vec<_> = [("a.drl", &*via), ("n.gbr", &*bottom)]
+            .into_iter()
+            .chain(others)
+            .collect();
+        let found = count(&files);
+        assert_sums(&found);
+        (found.unique, found.duplicates, found.conflicts.places)
+    };
+    let named = "; #@! TA.AperFunction,NonPlated,NPTH,BackDrill\nT1C0.5\n";
+    let named = drill("NonPlated,3,4,Blind", named, at);
+    let silent = drill("NonPlated,3,4,Blind", "T1C0.5\n", at);
+    let above = drill("NonPlated,1,2,Blind", "T1C0.5\n", at);
+    assert_eq!(of(&[&named]), (round(2), round(0), 0));
+    assert_eq!(of(&[&silent]), (round(2), round(0), 0));
+    assert_eq!(of(&[&named, &silent]), (round(2), round(1), 0));
+    assert_eq!(of(&[&named, &above]), (round(3), round(0), 0));
+    // An unplated hole that is no wider contradicts the plating.
+    let equal = drill("NonPlated,1,4,NPTH", "T1C0.3\n", at);
+    assert_eq!(of(&[&equal]), (round(0), round(0), 1));
+}
+
+/// GT-STAT-4.6, GT-STAT-4.12: the source report has the holes that the board has, whatever is in one axis.
+#[test]
+fn both_reports_count_the_same_holes() {
+    let of = |drills: &[(&str, f64)]| {
+        let texts = drills.iter().map(|(function, diameter)| {
+            let tools = format!("T1C{diameter}\n");
+            drill(function, &tools, "T1\nX1.0Y1.0\n")
+        });
+        let texts: Vec<String> = texts.collect();
+        let bottom = inner(4);
+        let names = ["a.drl", "b.drl", "c.drl"];
+        let mut files: Vec<(&str, &str)> = names
+            .into_iter()
+            .zip(texts.iter().map(String::as_str))
+            .collect();
+        files.push(("n.gbr", &bottom));
+        let read = set(&files);
+        files.reverse();
+        let found = read.hole_statistics();
+        assert_sums(&found);
+        let other = count(&files);
+        assert_eq!(
+            (other.unique, other.conflicts),
+            (found.unique, found.conflicts)
+        );
+        let c = found.conflicts;
+        assert_eq!(c.span, 0);
+        let board = read.details().unwrap().drilling;
+        let holes = found.unique.total() + c.places;
+        assert_eq!(
+            holes,
+            board.round + board.slots + board.back_drills,
+            "{drills:?}"
+        );
+        (holes, [c.places, c.diameter, c.plating])
+    };
+    let blind = ("Plated,1,2,Blind", 0.4);
+    let silent = ("", 0.4);
+    let deep = ("NonPlated,3,4,Blind", 0.6);
+    // Nothing tells which of the two others the silent one is.
+    assert_eq!(of(&[blind, silent, deep]), (3, [0; 3]));
+    assert_eq!(of(&[blind, silent]), (1, [0; 3]));
+    assert_eq!(of(&[blind, deep]), (2, [0; 3]));
+    // A wider unplated hole on the same layers is the same opening, unless the files call it a back drill.
+    let through = ("Plated,1,4,PTH", 0.4);
+    let bare = ("NonPlated,1,4,NPTH", 0.6);
+    assert_eq!(of(&[through, bare]), (1, [1; 3]));
+    assert_eq!(of(&[through, bare, silent]), (1, [1; 3]));
+    assert_eq!(of(&[through, deep, bare]), (2, [1; 3]));
+    // Without known layers it may be a back drill.
+    let loose = ("NonPlated", 0.6);
+    assert_eq!(of(&[through, loose]), (2, [0; 3]));
+    let plain = ("Plated", 0.4);
+    assert_eq!(of(&[plain, deep]), (2, [0; 3]));
+    assert_eq!(of(&[plain, bare]), (2, [0; 3]));
+}
+
 /// The bottom copper of a board with `count` layers.
 fn inner(count: u8) -> String {
     format!("%FSLAX46Y46*%%MOMM*%%TF.FileFunction,Copper,L{count},Bot*%%ADD10C,1*%D10*X0Y0D03*M02*")

@@ -253,6 +253,8 @@ fn matrix_layers(blocks: &[Block], board: &mut Board) -> Vec<MLayer> {
             && let Some(layer) = l.layer
         {
             board.negative_planes.push(layer);
+            // The features are all gaps that the plane has. The model would add its usual ones around pins and vias.
+            board.plane_clearance = Some(0);
         }
     }
     layers
@@ -326,9 +328,44 @@ struct Symbols<'j, 'a> {
     cuts_left: Budget,
     /// The user symbols read so far.
     user: HashSet<String>,
+    /// The symbols that each symbol is a part of.
+    parents: HashMap<String, BTreeSet<String>>,
+    /// The rows of the matrix whose layers use each symbol themselves.
+    rows: HashMap<String, BTreeSet<usize>>,
 }
 
 impl Symbols<'_, '_> {
+    /// Records the symbols of the layer in row `row`.
+    fn used_on(&mut self, row: usize, f: &Features) {
+        let pads = f.items.iter().filter_map(|item| match &item.kind {
+            Kind::Pad { symbol, .. } => Some(*symbol),
+            _ => None,
+        });
+        let used: BTreeSet<usize> = pads.collect();
+        for symbol in used.iter().filter_map(|i| f.symbols.get(i)) {
+            self.rows
+                .entry(symbol.name.clone())
+                .or_default()
+                .insert(row);
+        }
+    }
+
+    /// The rows of the layers that use one of `names`, also inside another symbol.
+    fn rows_of<'n>(&self, names: impl Iterator<Item = &'n str>) -> BTreeSet<usize> {
+        let mut rows = BTreeSet::new();
+        let mut left: Vec<&str> = names.collect();
+        let mut seen = HashSet::new();
+        while let Some(name) = left.pop() {
+            if !seen.insert(name.to_owned()) {
+                continue;
+            }
+            rows.extend(self.rows.get(name).into_iter().flatten());
+            let parents = self.parents.get(name).into_iter().flatten();
+            left.extend(parents.map(String::as_str));
+        }
+        rows
+    }
+
     /// Takes the geometry of one placement of symbol `name` (`pieces`) from the board's
     /// budget when it is a user symbol; false, with one warning, once it is spent.
     fn charge(&mut self, name: &str, pieces: &[Exposed]) -> bool {
@@ -374,7 +411,13 @@ impl Symbols<'_, '_> {
             } else {
                 self.user.insert(name.to_owned());
                 let text = self.job.text(&user).unwrap_or_default();
+                self.warnings.symbol = Some(name.to_owned());
                 let f = parse::features(&text, self.units, &self.job.quota, &mut self.warnings);
+                self.warnings.symbol = None;
+                for part in f.symbols.values() {
+                    let parents = self.parents.entry(part.name.clone()).or_default();
+                    parents.insert(name.to_owned());
+                }
                 let mut out = Vec::new();
                 let mut cost = 0usize;
                 let mut too_large = false;
@@ -837,6 +880,15 @@ impl DrillFacts {
 }
 
 impl Drilled {
+    /// Whether it is at the place of another one, whatever their diameters.
+    fn is_at(&self, other: &Self) -> bool {
+        let near = |a: Point, b: Point| {
+            (a.x - b.x).abs().max((a.y - b.y).abs()) <= crate::statistics::holes::SAME_PLACE
+        };
+        (near(self.at, other.at) && near(self.end, other.end))
+            || (near(self.at, other.end) && near(self.end, other.at))
+    }
+
     fn center(&self) -> Point {
         Point::new(
             i64::midpoint(self.at.x, self.end.x),
@@ -852,6 +904,14 @@ fn diag(design: &mut Design, code: &str, message: String) {
 /// Adds the names of what a note is about.
 fn naming<'n>(note: Diagnostic, names: impl IntoIterator<Item = &'n str>) -> Diagnostic {
     names.into_iter().fold(note, Diagnostic::about)
+}
+
+/// Names the layers that a note is about: the first as its layer, and the others as items.
+fn on_layers<'n>(note: Diagnostic, mut names: impl Iterator<Item = &'n str>) -> Diagnostic {
+    match names.next() {
+        Some(first) => naming(note.on_layer(first), names),
+        None => note,
+    }
 }
 
 /// The copper layers a drill layer runs between, `None` for a through drill, and whether the job states them. An end that is no
@@ -1111,6 +1171,8 @@ pub(crate) fn read(
         exposure_left: Budget::new(job.costs.exposure_vertices),
         cuts_left: Budget::new(job.costs.exposure_vertices),
         user: HashSet::new(),
+        parents: HashMap::new(),
+        rows: HashMap::new(),
     };
 
     // One layer's features at a time: they take far more memory than the file.
@@ -1303,6 +1365,7 @@ pub(crate) fn read(
             continue;
         };
         let f = &f;
+        warnings.layer = Some(l.name.clone());
         feature_counts.insert(&l.key, f.items.len());
         // A backdrill (KiCad 11 writes one drill layer per span) removes the plating of a via
         // part way down; its holes are tagged to the via but are not vias or board holes.
@@ -1456,9 +1519,9 @@ pub(crate) fn read(
     let mut via_lands: HashMap<usize, (Option<NetId>, Vec<Land>)> = HashMap::new();
     let mut drawn: HashMap<&str, usize> = HashMap::new();
     let mut late_copper: Vec<(&str, usize)> = Vec::new();
-    let mut uncut_lands = 0usize;
+    let mut uncut: Vec<(&str, usize)> = Vec::new();
     let mut marks: Vec<(&str, Marks)> = Vec::new();
-    for l in &mlayers {
+    for (row, l) in mlayers.iter().enumerate() {
         let Some(layer) = l.layer else {
             continue;
         };
@@ -1469,6 +1532,9 @@ pub(crate) fn read(
             continue;
         };
         let f = &f;
+        warnings.layer = Some(l.name.clone());
+        symbols.warnings.layer = Some(l.name.clone());
+        symbols.used_on(row, f);
         feature_counts.insert(&l.key, f.items.len());
         let mut draws = |item: &Feature| match &item.kind {
             Kind::Text { text, .. } => !text.trim().is_empty(),
@@ -1521,6 +1587,7 @@ pub(crate) fn read(
         let has_nets = !board.nets.is_empty();
         let uses = Uses::of(f);
         let mut late_on_layer = 0usize;
+        let mut uncut_lands = 0usize;
         for (i, item) in f.items.iter().enumerate() {
             if let Kind::Pad {
                 resize: Some(_), ..
@@ -1677,7 +1744,12 @@ pub(crate) fn read(
         if late_on_layer > 0 {
             late_copper.push((l.name.as_str(), late_on_layer));
         }
+        if uncut_lands > 0 {
+            uncut.push((l.name.as_str(), uncut_lands));
+        }
     }
+    warnings.layer = None;
+    symbols.warnings.layer = None;
     if !late_copper.is_empty() {
         let list = |&(name, n): &(&str, usize)| format!("{name} ({n})");
         let note = Diagnostic::info(
@@ -1692,6 +1764,7 @@ pub(crate) fn read(
         design.diagnostics.push(naming(note, names));
     }
 
+    let uncut_lands: usize = uncut.iter().map(|(_, n)| n).sum();
     if uncut_lands > 0 {
         let note = Diagnostic::warning(
             "odb.layers.negative-land",
@@ -1700,6 +1773,7 @@ pub(crate) fn read(
                  are drawn whole"
             ),
         );
+        let note = on_layers(note, uncut.iter().map(|(name, _)| *name));
         design
             .diagnostics
             .push(note.times(crate::counted(uncut_lands)));
@@ -1771,10 +1845,7 @@ pub(crate) fn read(
             .push(note.times(crate::counted(odd_vias)));
     }
     for h in free_holes {
-        let owner = Owner::Hole(board.holes.len());
-        let record = h.facts.record(owner, h.facts.function);
-        board.fabrication.holes.push(record);
-        board.holes.push(hole_of(&h));
+        push_hole(&mut board, &h, h.facts.function);
     }
     open_vias(&mut board, &job.quota);
     for (name, layer) in &marks {
@@ -1828,12 +1899,23 @@ pub(crate) fn read(
                 names.join(", ")
             ),
         );
-        let all = symbols.unknown.keys().map(String::as_str);
-        design
-            .diagnostics
-            .push(naming(note.times(crate::counted(n)), all));
+        let all = || symbols.unknown.keys().map(String::as_str);
+        let note = naming(note.times(crate::counted(n)), all());
+        let rows = symbols.rows_of(all());
+        let rows = rows.iter().filter_map(|&row| mlayers.get(row));
+        let note = on_layers(note, rows.map(|l| l.name.as_str()));
+        design.diagnostics.push(note);
     }
-    crate::report(design, "symbols", &symbols.warnings.into_vec());
+    let mut of_symbols = std::mem::take(&mut symbols.warnings).into_vec();
+    for problem in &mut of_symbols {
+        let rows = symbols.rows_of(problem.items.iter().map(String::as_str));
+        for name in rows.iter().filter_map(|&row| Some(&mlayers.get(row)?.name)) {
+            if !problem.items.contains(name) {
+                problem.on_layer(name);
+            }
+        }
+    }
+    crate::report(design, "symbols", &of_symbols);
     crate::report(design, &step, &warnings.into_vec());
     // What names nothing is about the step.
     for note in &mut design.diagnostics {
@@ -2528,9 +2610,25 @@ fn add_pads(
         }
         push_pad(board, pin, net, &group, hole.map(|i| &holes[i]));
     }
-    for (h, _) in holes.iter().zip(&taken).filter(|(_, taken)| !**taken) {
-        push_pad(board, pin, net, &[], Some(h));
+    let (mut done, rest): (Vec<_>, Vec<_>) = holes.iter().zip(taken).partition(|(_, taken)| *taken);
+    for (h, _) in rest {
+        // The job can have a hole twice. The pin has one pad all the same.
+        if done.iter().any(|(other, _)| other.is_at(h)) {
+            let function = h.facts.function.or_else(|| pin.hole(h));
+            push_hole(board, h, function);
+        } else {
+            push_pad(board, pin, net, &[], Some(h));
+            done.push((h, true));
+        }
     }
+}
+
+/// Adds a hole that belongs to no pad and no via.
+fn push_hole(board: &mut Board, hole: &Drilled, function: Option<HoleFunction>) {
+    let owner = Owner::Hole(board.holes.len());
+    let record = hole.facts.record(owner, function);
+    board.fabrication.holes.push(record);
+    board.holes.push(hole_of(hole));
 }
 
 /// Pad overrides share the pad's rotation. Convert each layer's lands into

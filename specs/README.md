@@ -15,7 +15,7 @@ change of behaviour updates its requirement and its tests in the same pull reque
 | [GROUPS.md](GROUPS.md) | Finding boards among files, job files (`.gbrjob`) | `tests/groups.rs`, `tests/job_files.rs`, `tests/source_files.rs` |
 | [NETLIST.md](NETLIST.md) | IPC-D-356 records, and net assignment to copper | `tests/netlist.rs`, `src/netlist.rs` |
 | [ODB.md](ODB.md) | ODB++ jobs | `tests/odb.rs`, `src/odb/` |
-| [STATISTICS.md](STATISTICS.md) | Areas, drill list, holes to plug, thickness and build of a board | `tests/statistics.rs` |
+| [STATISTICS.md](STATISTICS.md) | Areas, drill list, holes to plug, thickness and build of a board | `tests/statistics.rs`, `tests/statistics_parity.rs` |
 | [STATISTICS-LAYERS.md](STATISTICS-LAYERS.md) | Supplied, missing and empty layers, contours of the profile, declared and measured size | `tests/statistics_layers.rs` |
 | [STATISTICS-NETLIST.md](STATISTICS-NETLIST.md) | Matched points, checked nets, registration and copper with a known net | `tests/statistics_netlist.rs` |
 | [STATISTICS-HOLES.md](STATISTICS-HOLES.md) | Holes by file, duplicates and conflicts, and how much of plating, layers and diameters the files state | `tests/statistics_holes.rs` |

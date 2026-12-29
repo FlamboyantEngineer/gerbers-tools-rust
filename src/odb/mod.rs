@@ -638,9 +638,11 @@ impl<'a> Job<'a> {
             let Some(rel) = p.strip_prefix(&root).filter(|rel| is_job_file("", rel)) else {
                 continue;
             };
-            // A plain file wins over a compressed one of the same name.
+            // A plain file wins over a compressed one of the same name. For
+            // equally ranked matrix aliases keep the first, as find_jobs does.
             match map.get(rel) {
                 Some((_, false)) if packed => {}
+                Some((_, was_packed)) if rel == "matrix/matrix" && *was_packed == packed => {}
                 _ => {
                     map.insert(rel.to_owned(), (contents, packed));
                 }

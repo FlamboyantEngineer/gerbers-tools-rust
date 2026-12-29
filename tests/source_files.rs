@@ -214,6 +214,26 @@ fn an_unpacked_job_reads_its_matrix_once_at_each_root() {
     }
 }
 
+/// GT-ODB-1.6, GT-ODB-1.8: keep the discovered matrix even on case-sensitive file systems.
+#[test]
+fn the_first_of_two_matrix_aliases_is_the_one_read() {
+    let upper = "fab/MATRIX/MATRIX";
+    let lower = "fab/matrix/matrix";
+    let layer = "fab/steps/pcb/layers/top/features";
+    for (first, second) in [(upper, lower), (lower, upper)] {
+        let mut source = files(&[(first, MATRIX), (second, "bad"), (layer, FEATURES)]);
+        let job = &find_jobs(&[first, second, layer])[0];
+        assert_eq!(job.matrix, first);
+        let opened = open_job("amp", job, &mut source, &Options::default()).unwrap();
+        assert_eq!(opened.read, [first, layer]);
+        source.remove(first);
+        assert!(matches!(
+            open_job("amp", job, &mut source, &Options::default()),
+            Err(Error::Unreadable(_))
+        ));
+    }
+}
+
 /// GT-ODB-1.8: a layer out of reach is an error of the design, a matrix out of reach one of
 /// the job.
 #[test]

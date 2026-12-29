@@ -116,6 +116,19 @@ holes and slots, plating, layer pair, warnings.
   diameter within 4 µm, either direction) counts once, from the Excellon file. When that file does not say
   whether it is plated, the Gerber file does; plated wins when Gerber files disagree. The same goes
   for its via type.
+- **7.4** Each hole has a `HoleRecord` in `Board::fabrication`, with its file in `source`, an index into
+  `hole_sources`, the drill files in order.
+- **7.5** Its function is that of the tool or the aperture (`TA.AperFunction`): `ViaDrill`, `ComponentDrill`,
+  `ComponentDrill,PressFit`, `MechanicalDrill`, `CastellatedDrill` or `BackDrill`, behind `Plated,PTH,` or alone. No
+  size and no name makes a hole a via, and no file function names a microvia.
+- **7.6** Its plating is `Stated` by the tool, a comment, the file function of the file or the job, or the caller;
+  `Inferred` from the file name; else `Unknown`, and the hole counts as plated (5.2). Its span is `Stated` by the pair
+  of the file function or the caller, `Inferred` from the file name (6.2), and `Unknown` for a hole that goes through
+  because nothing says otherwise.
+- **7.7** What a Gerber drill file adds to the same hole of an Excellon file (7.3) counts: its function when the
+  Excellon file has none, and the better evidence when both agree.
+- **7.8** The basis of the diameter is always `Unspecified`. Programs write the finished diameter by convention, but
+  neither format nor a job file has a field that says so.
 
 ## Known gaps
 

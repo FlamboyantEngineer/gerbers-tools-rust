@@ -6,6 +6,7 @@
 //! files to load.
 
 use ecad_model::board::Ipc4761;
+use ecad_model::fabrication::{HoleFunction, LandDefinition, LandFunction};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
 use crate::excellon;
@@ -267,6 +268,66 @@ pub(crate) fn via_type_from_function(function: &str) -> Option<Ipc4761> {
     let mut fields = function.split([',', '*']).map(str::trim);
     fields.find(|f| f.eq_ignore_ascii_case("viadrill"))?;
     Ipc4761::from_name(fields.next()?)
+}
+
+/// The use of a hole in an aperture function such as `ViaDrill`, `ComponentDrill,PressFit` or
+/// `Plated,PTH,ViaDrill`; `None` when it names none.
+pub(crate) fn hole_from_function(function: &str) -> Option<HoleFunction> {
+    let mut fields = function.split([',', '*']).map(str::trim);
+    while let Some(field) = fields.next() {
+        let of = |name: &str| field.eq_ignore_ascii_case(name);
+        if of("viadrill") {
+            return Some(HoleFunction::Via);
+        } else if of("backdrill") {
+            return Some(HoleFunction::BackDrill);
+        } else if of("mechanicaldrill") {
+            return Some(HoleFunction::Mechanical);
+        } else if of("castellateddrill") {
+            return Some(HoleFunction::Castellated);
+        } else if of("componentdrill") {
+            let press = fields.any(|f| f.eq_ignore_ascii_case("pressfit"));
+            return Some(if press {
+                HoleFunction::PressFit
+            } else {
+                HoleFunction::Component
+            });
+        }
+    }
+    None
+}
+
+/// The use of a land in an aperture function such as `SMDPad,CuDef`, and what gives it its size. `None` when
+/// the function is that of other copper. `OtherPad` and a pad with an unknown name are lands without a use.
+pub(crate) fn land_from_function(
+    function: &str,
+) -> Option<(Option<LandFunction>, Option<LandDefinition>)> {
+    let mut fields = function.split([',', '*']).map(str::trim);
+    let kind = fields.next()?.to_ascii_lowercase();
+    let land = match kind.as_str() {
+        "componentpad" => Some(LandFunction::ThroughHole),
+        "smdpad" => Some(LandFunction::SurfaceMount),
+        "bgapad" => Some(LandFunction::Bga),
+        "connectorpad" => Some(LandFunction::Connector),
+        "heatsinkpad" => Some(LandFunction::Thermal),
+        "viapad" => Some(LandFunction::Via),
+        "testpad" => Some(LandFunction::Test),
+        "castellatedpad" => Some(LandFunction::Castellated),
+        "fiducialpad" => Some(LandFunction::Fiducial),
+        "washerpad" => Some(LandFunction::Mechanical),
+        // The spokes of a thermal relief and the gap in a plane are no land.
+        "thermalreliefpad" | "antipad" => return None,
+        other if other.ends_with("pad") => None,
+        _ => return None,
+    };
+    let definition = fields.find_map(|f| {
+        if f.eq_ignore_ascii_case("cudef") {
+            Some(LandDefinition::Copper)
+        } else {
+            f.eq_ignore_ascii_case("smdef")
+                .then_some(LandDefinition::SolderMask)
+        }
+    });
+    Some((land, definition))
 }
 
 /// Whether a `FileFunction` value is that of a drill file (not of a drill map).

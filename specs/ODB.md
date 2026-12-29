@@ -11,7 +11,8 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   (the shortest one counts, the first of several). Paths ignore case and may use `\`. Only the folders of GT-ODB-1.6 are read.
 - **1.2** A file may be packed by gzip or `compress`, with the suffix `.z`, `.Z` or `.gz` or without one: its
   first bytes decide. A plain file wins over a packed one of the same name. A file that cannot be unpacked
-  is missing for the reader, with `odb.job.damaged-file`.
+  is missing for the reader, with `odb.job.damaged-file`. So is an attribute list or a netlist where a zip is damaged;
+  damage in the files that the board needs is an error (GT-ARCHIVE-3.3).
 - **1.3** Text is UTF-8, or Latin-1 when it is not valid UTF-8.
 - **1.4** Errors: no `matrix/matrix` (`Error::NotAJob`), a matrix that cannot be read or has no steps (`Matrix`),
   a step asked for that does not exist (`MissingStep`), and those of the archive (GT-ARCHIVE-3.3). A design that is returned always has a board.
@@ -31,6 +32,10 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   a folder of its own, such as `user` or `input`, is not named. `Options::root` picks a job by its
   folder (`JobFiles::root`), in any case of letters; without a job there it is `NotAJob`. The jobs of an archive are listed by `find_jobs` over
   `archive::entry_names`.
+
+- **1.10** `read_files_with`, `read_archive_with`, `open_job_with` and `open_archive_with` read the same and give a `JobRead`:
+  the design with the name of the step, the rows of the matrix and what the step has for each, the contours of the
+  profile that do not close, the netlist (GT-ODB-12), and the thickness that the job states (GT-ODB-10.4), also when the board has another one.
 
 ## GT-ODB-2 Step
 
@@ -74,8 +79,8 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 - **5.3** Lines and arcs need a round or square symbol; others are skipped with `odb.features.line-symbol`
   (or `odb.features.symbol-index` when the table has no such number). A
   square symbol gives a line square ends that do not turn with it, and an arc round ends.
-- **5.4** Orientations are 0 to 7 (quarter turns clockwise, 4 to 7 mirrored in X first) and `8 <angle>` or
-  `9 <angle>`.
+- **5.4** Orientations are 0 to 7 (quarter turns clockwise, 4 to 7 mirrored) and `8 <angle>` or `9 <angle>`, where 9 is
+  mirrored. A feature is turned first and mirrored in X after that, as the ODB++ specification says.
 - **5.5** Negative features are clear graphics. Copper drawn after the first negative feature of its layer stays
   graphics in file order, never tracks or zones, so the clearance does not cut it; the note
   `odb.layers.negative-order` counts them. Pads are drawn after all graphics, so a later negative feature is cut
@@ -118,7 +123,8 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 - **7.4** The features of a via with a plated hole become one via per hole, with the diameter on each layer.
   Lands that are not round are drawn as circles of their longer side (`odb.vias.shape`). Lands without a hole
   stay graphics with the net. A slot of a via is a slot without a net, with the note `odb.vias.slot`.
-- **7.5** Round lines and arcs on positive copper become tracks, surfaces with a net become filled zones,
+- **7.5** Round lines and arcs on positive copper become tracks, but in a job that has nets those stay graphics that
+  have no net and are in no trace subnet: they are text and drawings in copper. Surfaces with a net become filled zones,
   everything else graphics.
 - **7.6** KiCad's `DOCUMENT` layers `filling_<top>-<bottom>`, `capping_<top>-<bottom>`, `plugging_front|back` and
   `covering_front|back` hold a pad at each via that is closed that way. It is set as the `protection` of the via or
@@ -138,7 +144,8 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 
 ## GT-ODB-8 Drills
 
-- **8.1** Pads and lines on a drill layer with a round or square symbol are holes and slots. Another symbol gives
+- **8.1** Pads and lines on a drill layer with a round or square symbol are holes and slots, and so is a pad with an
+  oval one, as KiCad writes a slot. Another symbol gives
   `odb.drill.symbol`, arcs, surfaces and text `odb.drill.unsupported`.
 - **8.2** Plated is decided by the tool table (`PLATED`, `VIA`, `NON_PLATED`), else the letter of a
   `hole` symbol (`p`, `v`, `n`), else the `.drill` attribute, else yes.
@@ -185,12 +192,62 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
   3. One ounce.
 - **10.3** It is kept only when there are dielectric layers and all have a thickness; the board thickness is then
   the sum of the copper, dielectric and mask thicknesses. If not, `THICKNESS` of a through drill
-  layer's tool table counts, else 1.6 mm. Nor is it kept when two copper layers have no dielectric between
+  layer's tool table counts, then `.board_thickness` (10.4), else 1.6 mm. Nor is it kept when two copper layers have no dielectric between
   them, unless `THICKNESS` agrees with the sum within 10 %; the note is `odb.stackup.partial`.
+- **10.4** `FabricationData::thickness` is the thickness that the job states: `THICKNESS` of a through drill layer's tool
+  table, else `.board_thickness` in the `attrlist` of the step, else in that of `misc`. The attribute is in mils or micrometres; a
+  value that would be thinner than 20 µm is in inches or millimetres.
+- **10.5** `FabricationData::assumed_layers` lists the copper layers of the stack-up that have one ounce because the job
+  gives them no thickness.
+
+## GT-ODB-11 Lands and holes
+
+`Board::fabrication` has what the job says of lands and holes. Options are read by their number, as the
+format orders them.
+
+- **11.1** The function of a land is the first of these that a feature of it has: `.test_point` (`Test`), `.pad_usage` via
+  (`Via`) or global or local fiducial (`Fiducial`), `.pad_usage` tooling hole, `.mount_hole`, `.tooling_hole` or `.mechanical`
+  (`Mechanical`), `.smd` (`SurfaceMount`).
+- **11.2** Without one, a pin has that of the mount type of its package pin in `eda/data`: `S`, `D` (`SurfaceMount`),
+  `T`, `R`, `P` (`ThroughHole`), `H` (`Mechanical`); else `ThroughHole` when it has a hole that the job says is plated. Copper of a via subnet
+  is `Via`. Any other land has none.
+- **11.3** A land that became a `Pad` has a record of that owner when its use is known, and a `Via` always has one. Another positive pad feature on a positive
+  copper layer has one of its first graphic, with its position, symbol size, shape and rotation. Without a function,
+  a feature with a thermal or moire symbol or a longer side below 50 µm is no land.
+- **11.4** Test points are lands with the function `Test`. `Board::test_points` stays empty: it is for pins without a
+  pad.
+- **11.5** Every hole has a record of its pad, via or `Hole`. Its function is `Microvia` with `.via_type` laser or photo, or a tool
+  with `TYPE2` `LASER` or `PHOTO`; `Via` with `.via_type`, `.drill` via, `.pad_usage` via, a tool of `TYPE` `VIA` or a via
+  subnet; `Mechanical` as in 11.1; `PressFit` with `.plated_type` press-fit, `TYPE2` `PRESS_FIT` or the mount type `P`. Else a
+  hole of a pin is `Mechanical` with the mount type `H`, and `Component` when the job says that it is plated.
+- **11.6** Its plating is `Stated` when 8.2 finds it, else `Unknown`. Its span is `Stated` when both ends of its layer
+  are read (8.3), else `Unknown`. Its `source` is the drill layer, an index into `hole_sources`.
+- **11.7** The tool is that of the D-code. The diameter of the hole is `Finished` when it is the `FINISH_SIZE` of the
+  tool, else `Drilled` when it is its `DRILL_SIZE`, both within 1 µm, else `Unspecified`. `finished` is the `FINISH_SIZE` where that is another
+  diameter. Sizes that are missing or 0 say nothing. A feature whose D-code names no tool, as KiCad writes them, has what all tools
+  of its diameter and plating agree on.
+- **11.8** `FabricationData::unstated` lists `Bga`, `Connector`, `Thermal` and `Castellated`: nothing
+  that is read here tells such a land from others.
+
+## GT-ODB-12 Netlist
+
+- **12.1** `steps/<step>/netlists/cadnet/netlist` is read into `JobRead::netlist`, a `NetlistReport` like that of an
+  IPC-D-356 file. `$<number> <name>` names a net, and `$NONE$` is no net. A point is
+  `<net> <radius> <x> <y> <side> [<width> <height>] <end> <cover>`, in the units of the file, with `v` behind it for a via.
+  A point without a width and a height is drilled, and its radius is that of the hole. KiCad writes the diameter there. The side is `T`, `D` (bottom), `B` (both) or `I` (inside).
+  Lines with `H` or `#` in front are skipped. Any other record, or a net without a name line, gives `odb.netlist.bad-record`. The facts come from
+  what KiCad writes; no job of another program was at hand.
+- **12.2** A point is compared with the lands on its side whose centre or hole is within 50 µm: pads, vias and flashed
+  copper. Without one, it is compared with the pads whose copper is around it. On none it is in `unplaced`, on lands without its net in `CheckCoverage::mismatched`, and on lands of its net
+  and another in `ambiguous`. The nets of the board do not change. Shorts and open nets are not looked for.
+- **12.3** The netlist is lined up with the lands as GT-NET-2.1 and 2.2 say, because KiCad moves it by the drill origin and
+  not the layers. The notes are `odb.netlist.aligned` and `odb.netlist.misaligned`. `Placement::matched` is the share of its points
+  with a land.
 
 ## Known gaps
 
-- Not read: `netlists/`, `bom`, `extents`, `wheels`, `forms`, `flows`, the job's fonts, and symbol attributes.
+- Not read: other netlists than `cadnet`, `matrix/stackup.xml`, `bom`, `extents`, `wheels`, `forms`, `flows`, the job's fonts, and symbol
+  attributes. The holes of backdrill layers have no records.
 - Panels are not expanded, routs are not holes, barcodes, negative text and resizing are not drawn.
 - Of the system attributes of components only `.comp_height` and `.no_pop` are read. `.comp_ignore` says that a
   program may pass over a part, not that the part is left off the board.

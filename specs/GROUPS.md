@@ -34,7 +34,8 @@ Code: `src/groups.rs`, and `src/job.rs` for job files alone. `group_files` finds
 ## GT-GROUP-3 Job files
 
 - **3.1** A `.gbrjob` file is JSON, in UTF-8 or Latin-1 (GT-CORE-1.9). Read are `FilesAttributes[].Path`, `FileFunction` (a string or a list of
-  strings), `FilePolarity`, and `GeneralSpecs.LayerNumber`, `BoardThickness` (mm, above 0 and below 1000)
+  strings), `FilePolarity`, and `GeneralSpecs.LayerNumber`, `BoardThickness` (mm, above 0 and below 1000),
+  `Size.X` and `Size.Y` (mm, both above 0 and below 100 000)
   and `Finish`, `MaterialStackup` (GT-LAYER-5.3) and `Header.GenerationSoftware`. The rest is ignored, `DesignRules`
   too. `job::read` gives all this without a board.
 - **3.2** A `Path` is taken from the job's folder; `..` works inside the given files. An absolute path, or

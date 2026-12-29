@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 
 use ecad_model::Design;
 use ecad_model::files::Loaded;
-use ecad_model::geometry::Coord;
-use ecad_model::layer::{Layer, LayerSpan};
+use ecad_model::geometry::{Coord, Size};
+use ecad_model::layer::{Layer, LayerSpan, StackEntry, StackMaterial};
 
+use crate::job::Job;
+use crate::statistics::holes::HoleStatistics;
 use crate::{FileKind, NetlistReport, excellon, gerber};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -109,12 +111,18 @@ pub struct SetRead {
     /// The thickness that the job file gives. Without one
     /// [`Board::thickness`](ecad_model::board::Board::thickness) is only the usual 1.6 mm.
     pub thickness: Option<Coord>,
+    /// What the job file says about the size of the board and its number of layers.
+    pub declared: DeclaredBoard,
+    /// Where the outline of the board comes from, and what of it does not close.
+    pub profile: ProfileReport,
     /// The files that were read from the source, in alphabetical order. Empty for a set from
     /// memory.
     pub read: Vec<String>,
     /// The files that are missing or cannot be read, also those that only the job file names, in
     /// alphabetical order.
     pub missing: Vec<String>,
+    /// The holes of the drill files, for [`SetRead::hole_statistics`].
+    pub(crate) holes: HoleStatistics,
 }
 
 impl From<SetRead> for Loaded {
@@ -125,6 +133,64 @@ impl From<SetRead> for Loaded {
         loaded.missing = set.missing;
         loaded
     }
+}
+
+/// What a job file declares about a board. A value that it does not give is `None`, and so are all without a job file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct DeclaredBoard {
+    /// The number of copper layers.
+    pub layer_count: Option<u8>,
+    /// The number of copper layers in its stack-up.
+    pub stackup_copper: Option<usize>,
+    /// Width and height.
+    pub size: Option<Size>,
+}
+
+impl DeclaredBoard {
+    pub(crate) fn of(job: &Job) -> Self {
+        let is_copper = |e: &&StackEntry| e.material == StackMaterial::Copper;
+        let copper = job.stackup.iter().filter(is_copper).count();
+        Self {
+            layer_count: job.layer_count,
+            stackup_copper: (copper > 0).then_some(copper),
+            size: job.size,
+        }
+    }
+}
+
+/// What the outline of a board was made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[non_exhaustive]
+pub enum ProfileSource {
+    /// The profile layer of a set, or the profile of an ODB++ step.
+    Profile,
+    /// Mechanical layer 1, where the set has no usable profile.
+    Mechanical,
+    /// The board edge of an IPC-D-356 netlist.
+    Netlist,
+}
+
+/// How the outline of a board was made. The contours are in [`ecad_model::Board::outlines`] and
+/// [`ecad_model::Board::cutouts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
+pub struct ProfileReport {
+    /// What it was made from. `None` when the files have no profile.
+    pub source: Option<ProfileSource>,
+    /// Drawings that do not close: chains of lines and arcs in a set, contours whose ends are apart in an ODB++ job. The
+    /// board has those of a job as contours, closed with a line, and not those of a set.
+    pub open: usize,
+    /// Closed drawings that enclose no area and are left out.
+    pub flat: usize,
+    /// The first outline of the board is only the box around the drawings, because they do not close.
+    pub bounding_box: bool,
 }
 
 /// What one file of a set was read as.
@@ -138,6 +204,14 @@ pub struct FileReport {
     pub kind: FileKind,
     /// The file function it has, or else the one that the job file gives it.
     pub function: Option<String>,
+    /// The place of a copper layer from the top, counted from 1: that of the hint, else the one in its file function
+    /// (`Copper,L2,Inr`), else that of its layer. Files that share a place in their file functions keep it here, although
+    /// each has a layer of its own on the board.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub position: Option<u8>,
+    /// How many objects a Gerber file draws. Clear ones and those without an area do not count.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub objects: usize,
     /// Whether it is a negative image.
     #[cfg_attr(feature = "serde", serde(default))]
     pub negative: bool,

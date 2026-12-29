@@ -3,7 +3,7 @@
 ## GT-DIAG-1 Form
 
 - **1.1** A diagnostic has a severity, a code and a message that names the file or, for a job, the layer or
-  step. Codes are `gerber.<gerber|drill|layers|netlist|write>.<name>` and `odb.<area>.<name>`; they are stable, the
+  step. Codes are `gerber.<gerber|drill|layers|netlist|write|statistics>.<name>` and `odb.<area>.<name>`; they are stable, the
   messages are not.
 - **1.2** Note is `Severity::Info`: the input was read as intended, or a guess was made and named. A warning
   means something is missing or may be wrong. Errors are `odb.job.too-large`,
@@ -67,6 +67,7 @@
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `gerber.layers.duplicate-layer` | warning | Two files draw one layer |
+| `gerber.layers.land-limit` | note | More lands than the limit; the rest have no records |
 | `gerber.layers.layer-order` | warning | The order of the inner layers is a guess |
 | `gerber.layers.missing-file` | warning | A file that a job file lists is not among the files, or may not be followed |
 | `gerber.layers.negative-image` | warning | A negative image drawn as positive |
@@ -80,6 +81,7 @@
 | `gerber.layers.unknown-file` | note | A file that is none of the formats, or a job file outside a group, left out |
 | `gerber.layers.unreadable-file` | error | A file of a group that is missing or cannot be read left out |
 | `gerber.layers.flat-outline` | warning | Closed drawings of the profile without an area left out |
+| `gerber.statistics.merged-holes` | note | In the notes of the hole statistics of a design: its holes were merged (GT-STAT-4.2) |
 
 ## GT-DIAG-5 Netlists
 
@@ -126,6 +128,9 @@
 | `odb.layers.misc` | note | Rows outside the board context not read |
 | `odb.layers.negative-plane-net` | note | Negative planes for which `eda/data` names no net or several |
 | `odb.layers.negative-order` | note | Copper after a negative feature kept as graphics |
+| `odb.netlist.aligned` | note | The netlist of the step was moved or mirrored to fit the lands |
+| `odb.netlist.bad-record` | warning | A record of the netlist of a job that cannot be read, or that names no net |
+| `odb.netlist.misaligned` | warning | Fewer than half the points of the netlist of the step match a land |
 | `odb.profile.empty` | warning | A profile without an outline |
 | `odb.profile.missing` | warning | No profile |
 | `odb.symbols.recursive` | warning | A symbol that holds itself or nests too deep |
@@ -153,6 +158,25 @@
 | `gerber.write.unchecked-holes` | warning | Areas too complex to find out whether their holes overlap |
 | `gerber.write.text` | warning | Texts left out |
 | `gerber.write.unfilled-zone` | warning | Zones without a stored fill left out |
+
+## GT-DIAG-8 Statistics
+
+These are in the notes of the statistics, not in `Design::diagnostics`. All are notes, for ODB++ jobs too.
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `gerber.statistics.copper-not-followed` | note | The netlist of an ODB++ job is compared with lands only, not searched for shorts and open nets |
+| `gerber.statistics.layer-count` | note | No file declares the number of copper layers |
+| `gerber.statistics.no-netlist` | note | There is no reference netlist |
+| `gerber.statistics.no-profile` | note | No contour of a profile closes, so there is no measured size |
+| `gerber.statistics.no-size` | note | The files do not state the size of the board |
+| `gerber.statistics.no-stackup` | note | The files declare no stack-up |
+| `gerber.statistics.no-pins` | note | The netlist of an ODB++ job names no component pins |
+| `gerber.statistics.old-report` | note | A stored netlist report does not hold what was left open |
+| `gerber.statistics.plane-nets` | note | Only some areas of a negative plane have a net |
+| `gerber.statistics.profile-too-large` | note | The profile has too many edges to look for crossings |
+| `gerber.statistics.unchecked-opens` | note | Nets that may be open unnoticed |
+| `gerber.statistics.unchecked-shorts` | note | Nets that may be in a short unnoticed |
 
 ## GT-LIMIT-1 Limits
 
@@ -197,8 +221,10 @@ diagnostic; an archive is refused.
 | Records of an ODB++ job's text files | 10 000 000 | `MAX_RECORDS` |
 | Comparisons to match holes, lands and clearances of an ODB++ job | 500 000 000 | `MAX_WORK` |
 | Vertices combined to cut the lands of an ODB++ job | 50 000 000 | `Budget::MAX_VERTICES` |
+| Pairs of edges compared to find crossings in a profile | 20 000 000 | `MAX_PAIRS` |
 | Tool diameter | 100 mm | `MAX_DIAMETER` |
 | Holes and slot pieces of the drill files of a set | 2 000 000 | `MAX_SET_HOLES` |
+| Land records of a set | 500 000 | `MAX_LANDS` |
 | Objects of the images of a set | 4 000 000, and one for 3 bytes of its files | `MAX_SET_ITEMS` |
 | Objects and segments of the images of a set | 20 000 000, and one for 3 bytes of its files | `MAX_SET_SEGMENTS` |
 

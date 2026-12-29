@@ -16,6 +16,9 @@ change of behaviour updates its requirement and its tests in the same pull reque
 | [NETLIST.md](NETLIST.md) | IPC-D-356 records, and net assignment to copper | `tests/netlist.rs`, `src/netlist.rs` |
 | [ODB.md](ODB.md) | ODB++ jobs | `tests/odb.rs`, `src/odb/` |
 | [STATISTICS.md](STATISTICS.md) | Areas, drill list, holes to plug, thickness and build of a board | `tests/statistics.rs` |
+| [STATISTICS-LAYERS.md](STATISTICS-LAYERS.md) | Supplied, missing and empty layers, contours of the profile, declared and measured size | `tests/statistics_layers.rs` |
+| [STATISTICS-NETLIST.md](STATISTICS-NETLIST.md) | Matched points, checked nets, registration and copper with a known net | `tests/statistics_netlist.rs` |
+| [STATISTICS-HOLES.md](STATISTICS-HOLES.md) | Holes by file, duplicates and conflicts, and how much of plating, layers and diameters the files state | `tests/statistics_holes.rs` |
 | [WRITE.md](WRITE.md) | Writing a layer as Gerber and holes as Excellon | `tests/write.rs` |
 | [ARCHIVES.md](ARCHIVES.md) | ZIP, tar, gzip and `compress` | `src/odb/archive.rs`, `tests/odb.rs` |
 | [DIAGNOSTICS.md](DIAGNOSTICS.md) | Every diagnostic code, how repeats merge, and every limit | `src/warning.rs` |
@@ -52,7 +55,7 @@ These hold in every area.
   or ODB++ is not supported.
 - **GT-CORE-1.8** The feature `serde`, off by default, derives `Serialize` and `Deserialize`, with the names of the
   fields and `snake_case` variants, for the options (`SetOptions`, `odb::Options`, `write::Options`), for `SetRead` with its
-  `FileReport`s and `NetlistReport`, for `Written`, `DrillSet`, `Warning`, and for the groups, jobs and steps a program
+  `FileReport`s and `NetlistReport`, for `odb::JobRead`, for `Written`, `DrillSet`, `Warning`, and for the groups, jobs and steps a program
   offers. An option that is missing has its default. To serialise a board alone, depend on `ecad-model` with its
   default `serde` feature.
 - **GT-CORE-1.9** Files can be given as they are stored (`SourceBytes`), or as text (`SourceFile`). Text is UTF-8, or Latin-1 when the file is not valid UTF-8, so names that differ in one such

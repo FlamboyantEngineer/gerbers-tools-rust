@@ -396,12 +396,12 @@ fn mirrored_chamfers_and_per_layer_pad_angles_survive_import() {
     let outline = &placed[0].outline;
     assert_eq!(outline.bbox().min, mm(1.6, 4.3));
     assert_eq!(outline.bbox().max, mm(2.4, 5.7));
-    // Mirroring moves corner 1 to the top left. The bottom land also
-    // rotates clockwise, so its top right corner is now cut.
+    // Mirroring moves corner 1 to the top left. The bottom land is turned
+    // clockwise before that, so its bottom left corner is cut.
     let points = outline.flatten(1.0);
-    assert!(!points.contains(&mm(2.4, 5.7)));
-    assert!(points.contains(&mm(2.3, 5.7)));
-    assert!(points.contains(&mm(2.4, 5.6)));
+    assert!(!points.contains(&mm(1.6, 4.3)));
+    assert!(points.contains(&mm(1.7, 4.3)));
+    assert!(points.contains(&mm(1.6, 4.4)));
 }
 
 #[test]
@@ -597,6 +597,22 @@ fn reads_a_zip() {
         "{refused:?}"
     );
     assert!(odb::is_job_archive("bad.zip", &damaged));
+
+    // GT-ODB-1.2: damage in a file that the board can do without is a note, and in another one an error.
+    let read_with_damage = |name: &str| {
+        let entry = out[cd..]
+            .windows(name.len())
+            .position(|w| w == name.as_bytes());
+        let checksum = cd + entry.unwrap() - 46 + 16;
+        let mut damaged = out.clone();
+        damaged[checksum] ^= 1;
+        odb::read_archive("demo.zip", &damaged, &Options::default())
+    };
+    let read = read_with_damage("demo/steps/pcb/layers/core/attrlist").unwrap();
+    assert!(read.board.is_some());
+    let notes = read.diagnostics.iter().map(|n| &*n.code);
+    assert_eq!(notes.filter(|c| *c == "odb.job.damaged-file").count(), 1);
+    assert!(read_with_damage("demo/steps/pcb/layers/top/features").is_err());
 
     // A damaged size in the directory must not bypass the unpacked-byte
     // limit or let a short inflate silently remove part of a layer.

@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use ecad_model::board::Ipc4761;
 use ecad_model::geometry::{
-    Contour, Coord, NM_PER_MM, PathSegment, Point, Polygon, Shape, signed_area,
+    Contour, Coord, NM_PER_MM, PathSegment, Point, Polygon, Shape, normalize_degrees, signed_area,
 };
 use ecad_model::outline;
 
@@ -35,6 +35,7 @@ use crate::aperture::{
     self, Aperture, Area, Budget, Exposed, Hole, MAX_HELD_VERTICES, Macro, MacroBudget, Piece,
     contours_cost, convex_hull, flat_len_all, stadium,
 };
+use crate::flash::{Flashed, Look};
 use crate::layers;
 use crate::warning::{self, COORD_LIMIT, NM_PER_INCH, Warning, Warnings, finite, to_coord};
 
@@ -182,6 +183,16 @@ struct DrillFunction {
     protection: Option<Ipc4761>,
 }
 
+/// Objects in the order they were plotted.
+#[derive(Default)]
+struct Buffer {
+    /// The number of the aperture block that they make; `None` for the image.
+    block: Option<i32>,
+    items: Vec<Item>,
+    /// The flashes among them that can be lands, in the same order.
+    flashes: Vec<Flashed>,
+}
+
 struct Plotter {
     to_nm: f64,
     /// Integer/fractional digits for X/I and Y/J, respectively.
@@ -219,11 +230,13 @@ struct Plotter {
     nets: HashMap<String, Arc<str>>,
     pin: Option<Arc<Pin>>,
     /// Output buffers: the image, then one per open aperture block.
-    stack: Vec<(Option<i32>, Vec<Item>)>,
+    stack: Vec<Buffer>,
     /// Aperture blocks opened beyond [`MAX_BLOCK_DEPTH`], whose content goes to the enclosing
     /// buffer.
     ignored_blocks: usize,
-    blocks: Vec<Vec<Item>>,
+    blocks: Vec<Buffer>,
+    /// The simple shape of each aperture that was flashed.
+    looks: HashMap<i32, Rc<Look>>,
     step_repeat: Option<StepRepeat>,
     /// Objects produced so far, in all buffers, and the most allowed.
     emitted: usize,
@@ -280,8 +293,8 @@ pub fn read_bytes(bytes: &[u8]) -> Image {
 
 /// [`read_bytes`] for one file of a set, whose files together stay inside `budget`. A file that
 /// reaches what the files before it left is cut like one that reaches its own limit, with the
-/// same warning.
-pub(crate) fn read_bytes_within(bytes: &[u8], budget: &mut SetBudget) -> Image {
+/// same warning. The flashes that can be lands come with the image.
+pub(crate) fn read_bytes_within(bytes: &[u8], budget: &mut SetBudget) -> (Image, Vec<Flashed>) {
     let limits = Limits::default().with(budget.0, usize::min);
     let (image, left) = read_counted(bytes, limits);
     let used = limits.with(left, usize::saturating_sub);
@@ -381,11 +394,17 @@ impl Default for Limits {
 }
 
 fn read_limited(bytes: &[u8], limits: Limits) -> Image {
-    read_counted(bytes, limits).0
+    read_counted(bytes, limits).0.0
+}
+
+/// An image with its flashes.
+#[cfg(test)]
+pub(crate) fn read_flashes(bytes: &[u8]) -> (Image, Vec<Flashed>) {
+    read_counted(bytes, Limits::default()).0
 }
 
 /// Reads an image, and gives what it left of `limits`.
-fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
+fn read_counted(bytes: &[u8], limits: Limits) -> ((Image, Vec<Flashed>), Limits) {
     let mut p = Plotter {
         max_items: limits.items,
         segments_left: limits.segments,
@@ -427,9 +446,10 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
         net: None,
         nets: HashMap::new(),
         pin: None,
-        stack: vec![(None, Vec::new())],
+        stack: vec![Buffer::default()],
         ignored_blocks: 0,
         blocks: Vec::new(),
+        looks: HashMap::new(),
         step_repeat: None,
         emitted: 0,
         image_negative: false,
@@ -463,8 +483,8 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
             "aperture block not closed at the end of the file; its content is dropped",
         );
     }
-    let (_, items) = p.stack.swap_remove(0);
-    p.out.items = items;
+    let image = p.stack.swap_remove(0);
+    p.out.items = image.items;
     p.out.image_negative = p.image_negative;
     p.out.warnings = p.warnings.into_vec_of(bytes);
     let left = Limits {
@@ -477,7 +497,7 @@ fn read_counted(bytes: &[u8], limits: Limits) -> (Image, Limits) {
         sweep_edges: p.sweep_budget,
         convex_sweep_points: p.convex_sweep_left,
     };
-    (p.out, left)
+    ((p.out, image.flashes), left)
 }
 
 impl Plotter {
@@ -731,8 +751,10 @@ impl Plotter {
                     self.finish_step_repeat();
                 }
                 // The content of a block without a readable number is dropped here.
-                if let Some((Some(d), items)) = self.stack.pop() {
-                    self.blocks.push(items);
+                if let Some(buffer) = self.stack.pop()
+                    && let Some(d) = buffer.block
+                {
+                    self.blocks.push(buffer);
                     self.forget_aperture(d);
                     self.apertures
                         .insert(d, Aperture::Block(self.blocks.len() - 1));
@@ -755,7 +777,10 @@ impl Plotter {
                 );
                 return;
             }
-            self.stack.push((d, Vec::new()));
+            self.stack.push(Buffer {
+                block: d,
+                ..Buffer::default()
+            });
         }
     }
 
@@ -893,6 +918,7 @@ impl Plotter {
         self.drill_functions.remove(&d);
         self.functions.remove(&d);
         self.flashes.remove(&d);
+        self.looks.remove(&d);
         self.swept.remove(&d);
         self.bodies.remove(&d);
     }
@@ -934,7 +960,7 @@ impl Plotter {
         let Some(end) = self
             .stack
             .get(sr.depth)
-            .map(|(_, items)| items.len())
+            .map(|buffer| buffer.items.len())
             .filter(|&end| sr.start <= end)
         else {
             self.warnings.warn(
@@ -952,6 +978,8 @@ impl Plotter {
             }
             return;
         }
+        let flashes = &self.stack[sr.depth].flashes;
+        let flashes = flashes.partition_point(|f| f.first < sr.start)..flashes.len();
         'copies: for ix in 0..sr.nx {
             for iy in 0..sr.ny {
                 if ix == 0 && iy == 0 {
@@ -965,19 +993,34 @@ impl Plotter {
                         .saturating_mul(i64::from(iy))
                         .clamp(-COORD_LIMIT, COORD_LIMIT),
                 );
+                let copy = self.stack[sr.depth].items.len();
                 for k in sr.start..end {
-                    let it = &self.stack[sr.depth].1[k];
+                    let it = &self.stack[sr.depth].items[k];
                     let c = it.mapped(|s| s.translated(d));
                     if !self.push_item(c) {
                         break 'copies;
                     }
                 }
+                let buffer = &mut self.stack[sr.depth];
+                for k in flashes.clone() {
+                    let source = &buffer.flashes[k];
+                    let flash = Flashed {
+                        first: copy + (source.first - sr.start),
+                        at: Point::new(clamp(source.at.x + d.x), clamp(source.at.y + d.y)),
+                        ..source.clone()
+                    };
+                    buffer.flashes.push(flash);
+                }
             }
         }
     }
 
+    fn buffer(&mut self) -> &mut Buffer {
+        self.stack.last_mut().expect("image buffer")
+    }
+
     fn current(&mut self) -> &mut Vec<Item> {
-        &mut self.stack.last_mut().expect("image buffer").1
+        &mut self.buffer().items
     }
 
     /// Adds an object to the current buffer, unless the image already holds [`MAX_ITEMS`]
@@ -1184,7 +1227,10 @@ impl Plotter {
             }
             Some(3) => {
                 self.pos = target;
-                self.flash(self.image_point(target));
+                let at = self.image_point(target);
+                let first = self.current().len();
+                self.flash(at);
+                self.mark_flash(at, first);
             }
             _ => {}
         }
@@ -1386,8 +1432,8 @@ impl Plotter {
         }
         let pieces = match self.apertures.get(&d)? {
             Aperture::Block(b) => {
-                let mut pieces = Vec::with_capacity(self.blocks[*b].len());
-                for it in &self.blocks[*b] {
+                let mut pieces = Vec::with_capacity(self.blocks[*b].items.len());
+                for it in &self.blocks[*b].items {
                     append_item_pieces(it, &mut pieces);
                 }
                 pieces
@@ -1768,8 +1814,9 @@ impl Plotter {
             if !self.has_room(0) {
                 return;
             }
-            for k in 0..self.blocks[b].len() {
-                let source = &self.blocks[b][k];
+            let first = self.current().len();
+            for k in 0..self.blocks[b].items.len() {
+                let source = &self.blocks[b].items[k];
                 let mut it = source.mapped(|s| self.place(s, at));
                 if it.width > 0 {
                     it.width = to_coord(it.width as f64 * self.scale.abs());
@@ -1785,6 +1832,7 @@ impl Plotter {
                     break;
                 }
             }
+            self.mark_block(b, at, first);
             return;
         }
         // Same aperture, same pieces: work them out once, then only place them.
@@ -1805,6 +1853,72 @@ impl Plotter {
                 break;
             }
         }
+    }
+
+    /// Notes that the objects from `first` on are one flash, when it can be a land.
+    fn mark_flash(&mut self, at: Point, first: usize) {
+        let count = self.current().len() - first;
+        let Some(d) = self.aperture.filter(|_| count > 0 && !self.clear) else {
+            return;
+        };
+        let function = self.functions.get(&d);
+        if function.is_some_and(|f| layers::land_from_function(f).is_none()) {
+            return;
+        }
+        let look = match (self.looks.get(&d), self.apertures.get(&d)) {
+            (Some(look), _) => Rc::clone(look),
+            // The flashes in a block are marked on their own.
+            (None, None | Some(Aperture::Block(_))) => return,
+            (None, Some(aperture)) => {
+                let shapes = self.flashes.get(&d).map_or(&[][..], |s| s);
+                let look = Rc::new(Look::of(aperture, shapes));
+                self.looks.insert(d, Rc::clone(&look));
+                look
+            }
+        };
+        let flash = Flashed {
+            first,
+            count,
+            at,
+            rotation: self.turned(look.angle),
+            scale: self.scale.abs(),
+            look,
+        };
+        self.buffer().flashes.push(flash);
+    }
+
+    /// Notes the flashes of block `b`, whose copy at `at` starts with the object `first`. Those that no longer fit
+    /// into the image are left out.
+    fn mark_block(&mut self, b: usize, at: Point, first: usize) {
+        if self.clear {
+            return;
+        }
+        let end = self.current().len();
+        for k in 0..self.blocks[b].flashes.len() {
+            let source = &self.blocks[b].flashes[k];
+            let flash = Flashed {
+                first: first + source.first,
+                count: source.count,
+                at: self.place_point(source.at, at),
+                rotation: self.turned(source.rotation),
+                scale: source.scale * self.scale.abs(),
+                look: Rc::clone(&source.look),
+            };
+            if flash.first + flash.count > end {
+                break;
+            }
+            self.buffer().flashes.push(flash);
+        }
+    }
+
+    /// An angle under the aperture transformations.
+    fn turned(&self, angle: f64) -> f64 {
+        let angle = if self.mirror_x == self.mirror_y {
+            angle
+        } else {
+            -angle
+        };
+        normalize_degrees(angle + self.rotation) + 0.0
     }
 
     /// The aperture transformation's factors along X and Y: the `%LS` scale, negated on a
@@ -3324,11 +3438,11 @@ mod round8_tests {
             exposure: Budget::new(100_000),
             ..Limits::default()
         };
-        let (img, left) = read_counted(t.as_bytes(), limits);
+        let ((img, _), left) = read_counted(t.as_bytes(), limits);
         assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
         assert_eq!(left.exposure.vertices, 0);
         // With the real limits it stops at what one operation may hold.
-        let (img, left) = read_counted(t.as_bytes(), Limits::default());
+        let ((img, _), left) = read_counted(t.as_bytes(), Limits::default());
         assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
         let used = Budget::MAX_VERTICES - left.exposure.vertices;
         assert!(used < MAX_HELD_VERTICES + 1_000, "{used}");
@@ -3343,7 +3457,7 @@ mod round8_tests {
         };
         let thermals = "7,0,0,99999,9999,1,0*".repeat(1_000);
         let t = format!("{HEAD}%AMA*{thermals}%%ADD10A*%M02*");
-        let (img, left) = read_counted(t.as_bytes(), limits);
+        let ((img, _), left) = read_counted(t.as_bytes(), limits);
         assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
         assert_eq!(left.macro_segments, 0);
         // It stopped long before the last of the 1 000 statements.
@@ -3353,7 +3467,7 @@ mod round8_tests {
         for d in 10..110 {
             write!(t, "%ADD{d}A*%").unwrap();
         }
-        let (img, left) = read_counted((t + "M02*").as_bytes(), limits);
+        let ((img, _), left) = read_counted((t + "M02*").as_bytes(), limits);
         let hit = limits_hit(&img);
         assert_eq!(hit.len(), 1, "{:?}", img.warnings);
         assert!(hit[0].count > 40, "{hit:?}");
@@ -3410,7 +3524,7 @@ mod round8_tests {
             sweep: Budget::new(100_000),
             ..Limits::default()
         };
-        let (img, left) = read_counted(t.as_bytes(), limits);
+        let ((img, _), left) = read_counted(t.as_bytes(), limits);
         assert_eq!(limits_hit(&img).len(), 2, "{:?}", img.warnings);
         assert_eq!(left.sweep.vertices, 0);
         // One body a draw, not 300, each with its path. A straight draw stays exact while the
@@ -3434,7 +3548,7 @@ mod round8_tests {
             ..Limits::default()
         });
         let read: Vec<(usize, usize)> = (0..4)
-            .map(|_| read_bytes_within(t.as_bytes(), &mut budget))
+            .map(|_| read_bytes_within(t.as_bytes(), &mut budget).0)
             .map(|img| (img.items.len(), limits_hit(&img).len()))
             .collect();
         assert_eq!(read, [(100, 0), (100, 0), (50, 1), (0, 1)]);
@@ -3442,7 +3556,7 @@ mod round8_tests {
         let mut budget = SetBudget::default();
         assert_eq!(budget.0.items, 4 * MAX_ITEMS);
         assert_eq!(
-            read_bytes_within(t.as_bytes(), &mut budget),
+            read_bytes_within(t.as_bytes(), &mut budget).0,
             super::read(&t)
         );
         assert_eq!(budget.0.items, 4 * MAX_ITEMS - 100);

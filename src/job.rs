@@ -10,8 +10,9 @@
 //! # Ok::<(), gerber_tools::JobProblem>(())
 //! ```
 
-use ecad_model::geometry::{Color, Coord, NM_PER_MM};
+use ecad_model::geometry::{Color, Coord, NM_PER_MM, Size};
 use ecad_model::layer::{Layer, Side, StackEntry, StackMaterial};
+use ecad_model::stackup::{BuildOptions, EdgeConnector, MaterialProperties};
 use serde_json::Value;
 
 use crate::error::JobProblem;
@@ -25,6 +26,8 @@ pub struct Job {
     pub files: Vec<JobFile>,
     /// Number of copper layers.
     pub layer_count: Option<u8>,
+    /// Width and height of the board.
+    pub size: Option<Size>,
     /// Thickness of the board.
     pub thickness: Option<Coord>,
     /// Surface finish, such as `ENIG`.
@@ -32,6 +35,8 @@ pub struct Job {
     /// The layers the board is built from, top to bottom. A layer of a kind that the board model
     /// has no material for is left out.
     pub stackup: Vec<StackEntry>,
+    /// Controlled impedance, plated edges and contacts on the edge, as far as the file states them.
+    pub build: BuildOptions,
     /// The program that wrote the file, with its vendor and version (`KiCad Pcbnew 9.0.1`).
     pub generator: Option<String>,
 }
@@ -74,11 +79,26 @@ pub fn read(bytes: &[u8]) -> Result<Job, JobProblem> {
         layer_count: general("LayerNumber")
             .and_then(Value::as_u64)
             .and_then(|n| u8::try_from(n).ok()),
+        size: general("Size").and_then(size),
         thickness: general("BoardThickness")
             .and_then(millimetres)
             .filter(|t| *t > 0),
         finish: general("Finish").and_then(text),
         stackup: stackup.map_or_else(Vec::new, |rows| stack(rows)),
+        build: {
+            let is_set = |key: &str| general(key).and_then(Value::as_bool) == Some(true);
+            BuildOptions {
+                impedance_controlled: is_set("ImpedanceControlled"),
+                edge_connector: if is_set("EdgeConnectorBevelled") {
+                    EdgeConnector::Bevelled
+                } else if is_set("EdgeConnector") {
+                    EdgeConnector::Plain
+                } else {
+                    EdgeConnector::None
+                },
+                edge_plating: is_set("EdgePlating"),
+            }
+        },
         generator: generator(software),
     })
 }
@@ -119,6 +139,18 @@ fn number(value: &Value) -> Option<f64> {
         .as_f64()
         .or_else(|| warning::finite(value.as_str()?))
         .filter(|v| v.is_finite())
+}
+
+/// The size of a board, below 100 m on each side.
+fn size(value: &Value) -> Option<Size> {
+    let side = |key: &str| {
+        let side = number(value.get(key)?)?;
+        (side > 0.0 && side < 100_000.0).then(|| (side * NM_PER_MM).round() as Coord)
+    };
+    Some(Size {
+        width: side("X")?,
+        height: side("Y")?,
+    })
 }
 
 /// A length below one metre.
@@ -177,6 +209,10 @@ fn stack(rows: &[Value]) -> Vec<StackEntry> {
             dielectric_constant: row.get("DielectricConstant").and_then(number),
             loss_tangent: row.get("LossTangent").and_then(number),
             substance: text("Material").unwrap_or_default(),
+            properties: MaterialProperties {
+                description: text("Notes"),
+                ..MaterialProperties::default()
+            },
             ..StackEntry::default()
         });
     }

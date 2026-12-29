@@ -222,18 +222,17 @@ pub struct MatrixLayer {
 
 const MATRIX: &str = "matrix/matrix";
 
+fn packed_stem(path: &str) -> Option<&str> {
+    let (stem, ext) = path.rsplit_once('.')?;
+    (ext.eq_ignore_ascii_case("z") || ext.eq_ignore_ascii_case("gz")).then_some(stem)
+}
+
 /// Lower-cases a path, uses `/`, and drops a compression suffix.
 fn normalize(path: &str) -> (String, bool) {
-    let mut p = path.replace('\\', "/").to_ascii_lowercase();
-    while let Some(rest) = p.strip_prefix("./") {
-        p = rest.to_owned();
-    }
-    for s in [".z", ".gz"] {
-        if let Some(stem) = p.strip_suffix(s) {
-            return (stem.to_owned(), true);
-        }
-    }
-    (p, false)
+    let p = path.replace('\\', "/");
+    let p = p.trim_start_matches("./");
+    let stem = packed_stem(p);
+    (stem.unwrap_or(p).to_ascii_lowercase(), stem.is_some())
 }
 
 /// Whether a list of paths holds an ODB++ job (a `matrix/matrix` file).
@@ -242,8 +241,22 @@ pub fn is_odb_tree<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
 }
 
 fn is_matrix(path: &str) -> bool {
-    let (n, _) = normalize(path);
-    n == MATRIX || n.ends_with("/matrix/matrix")
+    matrix_root(path).is_some()
+}
+
+/// Only the last two names matter. Avoid normalizing every file in an archive.
+fn matrix_root(path: &str) -> Option<&str> {
+    let (dir, file) = path.rsplit_once(['/', '\\'])?;
+    if !packed_stem(file)
+        .unwrap_or(file)
+        .eq_ignore_ascii_case("matrix")
+    {
+        return None;
+    }
+    let start = dir.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    dir[start..]
+        .eq_ignore_ascii_case("matrix")
+        .then_some(&dir[..start])
 }
 
 /// The folders of a job. Others, such as `user` and `input`, say nothing about the board.
@@ -274,23 +287,28 @@ pub struct JobFiles {
 /// assert_eq!(jobs[0].files, paths[..2]);
 /// ```
 pub fn find_jobs(paths: &[impl AsRef<str>]) -> Vec<JobFiles> {
+    fn parent(path: &str) -> &str {
+        path.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
     let paths = || paths.iter().map(AsRef::as_ref);
-    let parent = |path: &str| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
-    let mut jobs: BTreeMap<String, JobFiles> = BTreeMap::new();
+    let mut jobs = BTreeMap::new();
     for matrix in paths().filter(|p| is_matrix(p)) {
-        let root = parent(&parent(matrix));
+        let root = parent(parent(matrix));
         // One written with `\` has no folders here.
-        if !is_job_file(&root, matrix) {
+        if !is_job_file(root, matrix) {
             continue;
         }
-        let job = jobs.entry(root).or_insert_with_key(|root| JobFiles {
-            root: root.clone(),
+        let job = jobs.entry(root).or_insert_with(|| JobFiles {
+            root: root.to_owned(),
             matrix: matrix.to_owned(),
             files: Vec::new(),
         });
-        if normalize(&job.matrix).1 && !normalize(matrix).1 {
+        if packed_stem(&job.matrix).is_some() && packed_stem(matrix).is_none() {
             matrix.clone_into(&mut job.matrix);
         }
+    }
+    if jobs.is_empty() {
+        return Vec::new();
     }
     for path in paths() {
         // Every folder the path lies in may be a job.
@@ -327,12 +345,14 @@ pub fn is_job_file(root: &str, path: &str) -> bool {
 /// `.tar`, `.tar.z`, `.zip`, or `.odb`, `.odb++` and `.odbpp`, which say nothing of the packing.
 /// Ask [`is_job_archive`] or [`is_job_archive_in`] to be sure; a Gerber set can be zipped too.
 pub fn is_archive_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
     [
         ".tgz", ".tar.gz", ".tar", ".zip", ".tar.z", ".odb", ".odb++", ".odbpp",
     ]
     .iter()
-    .any(|s| n.ends_with(s))
+    .any(|s| {
+        name.get(name.len().saturating_sub(s.len())..)
+            .is_some_and(|end| end.eq_ignore_ascii_case(s))
+    })
 }
 
 /// Whether an archive holds an ODB++ job, from the names of its files
@@ -526,16 +546,9 @@ pub(crate) struct Job<'a> {
 /// The folder that the job with this matrix is in, normalized and as written: empty or ending
 /// with `/`.
 fn root_of(path: &str) -> Option<(String, String)> {
-    let (normalized, _) = normalize(path);
-    let root = normalized
-        .strip_suffix(MATRIX)
-        .filter(|r| r.is_empty() || r.ends_with('/'))?;
-    let mut written = path.replace('\\', "/");
-    while let Some(rest) = written.strip_prefix("./") {
-        written = rest.to_owned();
-    }
-    written.truncate(root.len());
-    Some((root.to_owned(), written))
+    let written = matrix_root(path)?.replace('\\', "/");
+    let written = written.trim_start_matches("./");
+    Some((written.to_ascii_lowercase(), written.to_owned()))
 }
 
 /// A folder as [`root_of`] gives it, for a message.

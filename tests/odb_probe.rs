@@ -4,7 +4,7 @@
 use gerber_tools::Error;
 use gerber_tools::odb::archive::unpack;
 use gerber_tools::odb::{
-    Limits, find_jobs, is_archive_name, is_job_archive, is_job_archive_in, is_job_file,
+    Limits, find_jobs, is_archive_name, is_job_archive, is_job_archive_in, is_job_file, is_odb_tree,
 };
 use std::cell::Cell;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
@@ -242,6 +242,33 @@ fn damage_is_no_job_and_a_failing_reader_is_an_error() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }
 
+/// GT-ODB-1.1, GT-ODB-1.2, GT-ODB-1.6
+#[test]
+fn only_a_matrix_in_its_own_folder_identifies_a_job() {
+    let path = r".\Étage\MATRIX\matrix.Gz";
+    assert!(is_odb_tree([path]));
+    assert_eq!(find_jobs(&[path]), []);
+    let other = [
+        "notmatrix/matrix",
+        "matrix//matrix",
+        "matrix/matrix.gz.z",
+        "matrix/matrix.zip",
+        "matrix/matrix/",
+    ];
+    assert!(!is_odb_tree(other));
+    assert_eq!(find_jobs(&other), []);
+    let paths = [
+        "Étage/MATRIX/Matrix.gZ",
+        "Étage/matrix/MATRIX",
+        "Étage/steps/a",
+    ];
+    let jobs = find_jobs(&paths);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].root, "Étage");
+    assert_eq!(jobs[0].matrix, paths[1]);
+    assert_eq!(jobs[0].files, paths);
+}
+
 /// GT-ODB-1.6
 #[test]
 fn every_matrix_is_a_job_with_the_files_of_its_folders() {
@@ -284,11 +311,11 @@ fn every_matrix_is_a_job_with_the_files_of_its_folders() {
 #[test]
 fn archives_are_known_by_name() {
     for name in [
-        "a.TGZ", "a.tar.gz", "a.tar", "a.tar.Z", "a.zip", "a.odb", "a.odb++", "a.odbpp",
+        "a.TGZ", "a.tar.gz", "a.tar", "a.tar.Z", "a.zip", "a.odb", "a.odb++", "a.odbpp", "é.ODB",
     ] {
         assert!(is_archive_name(name), "{name}");
     }
-    for name in ["a.gz", "features.z", "odb", "a.gbr"] {
+    for name in ["a.gz", "features.z", "odb", "a.gbr", "Ωtar", ""] {
         assert!(!is_archive_name(name), "{name}");
     }
 }

@@ -185,6 +185,10 @@ fn a_prepared_board_is_measured_as_the_whole() {
     let all = statistics::details(&design).unwrap();
     assert_eq!(measured.profile(&detail), all.profile);
     assert_eq!(measured.mask(&detail), all.mask);
+    let (owned, active) = prepared.into_owned();
+    assert_eq!(owned.thickness, 0);
+    assert_eq!(active.inverted, [Layer::SolderMask(Side::Top)]);
+    assert_eq!(design.board.as_ref().unwrap().thickness, mm(1.6));
     assert_eq!(statistics::details(&Design::default()), None);
     assert!(statistics::prepare(&Design::default(), &options).is_none());
 }

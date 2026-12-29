@@ -173,10 +173,13 @@ These are in the notes of the statistics, not in `Design::diagnostics`. All are 
 | `gerber.statistics.no-stackup` | note | The files declare no stack-up |
 | `gerber.statistics.no-pins` | note | The netlist of an ODB++ job names no component pins |
 | `gerber.statistics.old-report` | note | A stored netlist report does not hold what was left open |
+| `gerber.statistics.partial-layer` | note | Objects may be missing on a layer, so its area is that of the others |
 | `gerber.statistics.plane-nets` | note | Only some areas of a negative plane have a net |
 | `gerber.statistics.profile-too-large` | note | The profile has too many edges to look for crossings |
 | `gerber.statistics.unchecked-opens` | note | Nets that may be open unnoticed |
 | `gerber.statistics.unchecked-shorts` | note | Nets that may be in a short unnoticed |
+| `gerber.statistics.unbounded-layers` | note | There is no profile, so no layer has a known area inside it |
+| `gerber.statistics.unmeasured-layer` | note | Whether a layer has an area inside the profile is not known |
 
 ## GT-LIMIT-1 Limits
 

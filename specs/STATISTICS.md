@@ -6,7 +6,7 @@ was read. The types and rules are those of
 this file has what is particular to fabrication files. [STATISTICS-LAYERS.md](STATISTICS-LAYERS.md) is about the files themselves
 and [STATISTICS-NETLIST.md](STATISTICS-NETLIST.md) about reference netlists.
 
-Code: `src/statistics.rs`. Tests: `tests/statistics.rs`.
+Code: `src/statistics.rs`. Tests: `tests/statistics.rs`, `tests/statistics_sources.rs`, `tests/statistics_parity.rs`.
 
 ## GT-STAT-1 What the files give
 
@@ -20,7 +20,8 @@ Code: `src/statistics.rs`. Tests: `tests/statistics.rs`.
 - **1.5** A thickness that no file states is not measured as one: the board that is measured has the thickness 0, which the
   shared statistics take as unknown. That is 1.6 mm, which the readers fill in, and for an ODB++ job with a stack-up the
   sum that the reader made of it. The summary then says `ThicknessSource::Assumed`, or `Stackup`. A thickness that
-  a file states is in `FabricationData::thickness`, so a stated 1.6 mm counts as stated.
+  a file states is in `FabricationData::thickness`, so a stated 1.6 mm counts as stated. The
+  board that is measured has a stated thickness in both places, also when only the report on the files has it.
 - **1.6** The build comes from the stack-up of the job file or of the ODB++ job. Without one, `Build::assumed` is set.
 - **1.7** The text of an ODB++ job is drawn by no font here and has no area, with the note `model.statistics.text`.
 - **1.8** `statistics::details(design)`, `SetRead::details()` and `JobRead::details()` give all detailed statistics of the shared model
@@ -30,6 +31,14 @@ Code: `src/statistics.rs`. Tests: `tests/statistics.rs`.
   measure single parts, and work out each area once for all of them.
 - **1.10** The same board gives the same figures from its own file, a Gerber set and an ODB++ job, within what their numbers
   round to, as far as each states what they need. What a source does not state is `None`, with a note.
+  The place of the origin, the order of the files and repeated records change nothing. These stay different:
+  - A drill file does not say that the solder mask covers a via, so nothing is `tented`. A job shows it on its mask layers.
+  - A drill file does not say whether a diameter is the finished one, so finished sizes are unknown.
+  - Nothing in a Gerber set gives the net of a negative plane. Its copper is anonymous, and it has no clearance between nets.
+  - A job has no words for BGA and thermal lands, so these counts are `None`.
+  - The back drills of a job are left out (GT-ODB-8.4), so its holes are those before back drilling.
+  - A stack-up of a job in which a dielectric has no thickness is not kept (GT-ODB-10.3). A Gerber set keeps the known part.
+  - No reader finds flexible parts or other stack-ups in regions of the board. `construction.regions` is empty.
 
 ## Checked with
 

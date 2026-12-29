@@ -55,7 +55,8 @@
 //! solder mask and silkscreen, the drill list, the holes to plug, the finished thickness and the layers of the build.
 //! [`statistics::details`] adds all other figures of the shared model, such as widths, clearances, rings, openings,
 //! nets and mass. [`SetRead::layer_coverage`] and [`odb::JobRead::layer_coverage`] compare the files with what they
-//! declare, and [`SetRead::netlist_coverage`] and [`odb::JobRead::netlist_coverage`] tell how much of a reference
+//! declare. [`SetRead::layer_coverage_with`] and [`odb::JobRead::layer_coverage_with`] do so with the areas of a
+//! [`statistics::Prepared`] board that is measured already. [`SetRead::netlist_coverage`] and [`odb::JobRead::netlist_coverage`] tell how much of a reference
 //! netlist was compared.
 //!
 //! # Conventions
@@ -102,7 +103,7 @@ use std::collections::hash_map::Entry;
 use ecad_model::board::{
     Board, Drill, Graphic, Hole, NetId, NetInterner, TestPoint, ViaProtection,
 };
-use ecad_model::fabrication::{DiameterBasis, Evidence, HoleRecord};
+use ecad_model::fabrication::{DiameterBasis, Evidence, HoleFunction, HoleRecord};
 use ecad_model::geometry::{BBox, Contour, Coord, PathSegment, Point, Shape, Stroke};
 use ecad_model::layer::{Layer, LayerInfo, LayerSpan, Side, StackMaterial};
 use ecad_model::outline;
@@ -1653,11 +1654,12 @@ fn count_holes(drills: &[Drills], count: u8) -> HoleStatistics {
                 protection: first.protection,
                 basis: DiameterBasis::Unspecified,
                 has_finished: false,
+                is_back_drill: facts.function == Some(HoleFunction::BackDrill),
             });
         }
     }
     let files = drills.iter().map(|d| d.path.to_owned()).collect();
-    HoleStatistics::count(files, &holes)
+    HoleStatistics::count(files, &holes, usize::from(count))
 }
 
 /// The box around both ends of a hole.

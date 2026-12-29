@@ -157,7 +157,9 @@ clearances, holes, rings, mask, legend, stack-up, spans, mass, nets, pads and pa
 
 `SetRead::layer_coverage` and `odb::JobRead::layer_coverage` compare the files with what they declare: missing and
 duplicate copper layers, empty files, contours that do not close, and the size of the board. `read_set_with`,
-`open_group_with` and `odb::read_files_with` give these two. Their `netlist_coverage` tells how much of a reference netlist was
+`open_group_with` and `odb::read_files_with` give these two.
+A program that measures the board too calls `layer_coverage_with` with the board of `prepare` and its `Measurements`, so that
+each area is worked out once. Their `netlist_coverage` tells how much of a reference netlist was
 compared: matched points, nets checked for shorts and interruptions, and copper with a known net.
 
 What the files do not tell is `None`, such as the holes to plug of most sets. [The rules](specs/STATISTICS.md).

@@ -1,10 +1,10 @@
 //! How complete the hole data of the files is: what each file has, which holes are there twice, and how much of it the
 //! files state.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ecad_model::board::{Drill, Hole, ViaProtection};
-use ecad_model::fabrication::{DiameterBasis, Evidence, HoleRecord};
+use ecad_model::fabrication::{DiameterBasis, Evidence, HoleFunction, HoleRecord};
 use ecad_model::geometry::Coord;
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::statistics::Share;
@@ -129,6 +129,10 @@ pub struct BasisShares {
 /// How complete the hole data of the files is.
 ///
 /// A routed cut of a drill file is one slot, whatever the number of its pieces.
+///
+/// [`DrillingStatistics`](ecad_model::statistics::drilling::DrillingStatistics) counts the holes of the board. It finds
+/// `unique` with one hole for each of the places of `conflicts`, unless files contradict each other in the layers: there
+/// each pair of layers is a hole of its own. A back drill is a hole of its own in both.
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
@@ -174,6 +178,8 @@ pub(crate) struct SourceHole {
     pub(crate) protection: ViaProtection,
     pub(crate) basis: DiameterBasis,
     pub(crate) has_finished: bool,
+    /// The source calls it a back drill.
+    pub(crate) is_back_drill: bool,
 }
 
 /// The rank of a layer from the top; the bottom is the last one.
@@ -193,21 +199,31 @@ impl SourceHole {
         (self.plating != Evidence::Unknown).then_some(self.plated)
     }
 
-    /// The layers from the top down, where the source gives them.
-    fn known_span(&self) -> Option<LayerSpan> {
+    /// The layers from the top down, or the usual ones where the source gives none.
+    fn usual_span(&self) -> LayerSpan {
         let LayerSpan { from, to } = self.layers.unwrap_or_default();
-        (self.span != Evidence::Unknown).then_some(if depth(from) <= depth(to) {
+        if depth(from) <= depth(to) {
             LayerSpan { from, to }
         } else {
             LayerSpan { from: to, to: from }
-        })
+        }
     }
 
-    /// The first layer and the one after the last gap that it goes through.
-    fn depths(&self) -> (u16, u16) {
-        let LayerSpan { from, to } = self.layers.unwrap_or_default();
-        let (a, b) = (u16::from(depth(from)), u16::from(depth(to)));
-        (a.min(b), a.max(b).max(a.min(b) + 1))
+    /// The layers from the top down, where the source gives them.
+    fn known_span(&self) -> Option<LayerSpan> {
+        (self.span != Evidence::Unknown).then(|| self.usual_span())
+    }
+
+    /// Whether it is unplated and wider than a plated one of this diameter.
+    fn is_wider_than(&self, plated: Option<Coord>) -> bool {
+        self.known_plating() == Some(false)
+            && plated.is_some_and(|p| self.diameter.saturating_sub(p) > SAME_DIAMETER)
+    }
+
+    /// The ranks of the first and the last layer.
+    fn ranks(&self) -> (u8, u8) {
+        let LayerSpan { from, to } = self.usual_span();
+        (depth(from), depth(to))
     }
 
     /// Two coordinates of the centre and the length of a slot. They differ by less than a cell for one place.
@@ -237,11 +253,36 @@ impl SourceHole {
     }
 }
 
-/// The holes that have one shape at one place, as lists of indices.
+/// The holes that have one shape at one place, as lists of indices. Each is with every one near it, so their order does not
+/// matter.
 fn by_place(holes: &[SourceHole]) -> Vec<Vec<usize>> {
-    let mut places: Vec<Vec<usize>> = Vec::new();
-    let mut cells: HashMap<[Coord; 3], Vec<usize>> = HashMap::new();
+    // Equal ones first, so that many at one place are not compared with each other.
+    let mut exact: Vec<Vec<usize>> = Vec::new();
+    let mut known: HashMap<([Point; 2], Option<[Point; 2]>), usize> = HashMap::new();
     for (i, hole) in holes.iter().enumerate() {
+        let mut ends = hole.ends;
+        ends.sort_unstable();
+        let place = *known.entry((ends, hole.cut)).or_insert(exact.len());
+        match exact.get_mut(place) {
+            Some(place) => place.push(i),
+            None => exact.push(vec![i]),
+        }
+    }
+    let first = |place: usize| exact.get(place)?.first().and_then(|&i| holes.get(i));
+    // The place that each one is a part of; its own for the first of them.
+    let mut whole: Vec<usize> = (0..exact.len()).collect();
+    let root = |whole: &mut [usize], mut place: usize| {
+        while whole[place] != place {
+            whole[place] = whole[whole[place]];
+            place = whole[place];
+        }
+        place
+    };
+    let mut cells: HashMap<[Coord; 3], Vec<usize>> = HashMap::new();
+    for place in 0..exact.len() {
+        let Some(hole) = first(place) else {
+            continue;
+        };
         let key = hole.key();
         // A length differs by up to that of the diagonal of both ends.
         let slack = [SAME_PLACE, SAME_PLACE, 3 * SAME_PLACE];
@@ -249,26 +290,100 @@ fn by_place(holes: &[SourceHole]) -> Vec<Vec<usize>> {
             std::array::from_fn(|k| key[k].saturating_sub(slack[k]).div_euclid(CELL));
         let high: [Coord; 3] =
             std::array::from_fn(|k| key[k].saturating_add(slack[k]).div_euclid(CELL));
-        let found = (low[0]..=high[0])
+        let near = (low[0]..=high[0])
             .flat_map(|x| (low[1]..=high[1]).map(move |y| (x, y)))
             .flat_map(|(x, y)| (low[2]..=high[2]).map(move |length| [x, y, length]))
             .filter_map(|cell| cells.get(&cell))
-            .flat_map(|list| list.iter().copied())
-            .find(|&place| {
-                let first = places[place].first();
-                first.is_some_and(|&f| holes[f].is_at(hole))
-            });
-        if let Some(place) = found {
-            places[place].push(i);
-            continue;
+            .flatten();
+        for &other in near {
+            if first(other).is_some_and(|o| o.is_at(hole)) {
+                let (a, b) = (root(&mut whole, other), root(&mut whole, place));
+                whole[a.max(b)] = a.min(b);
+            }
         }
         let cell = cells.entry(key.map(|v| v.div_euclid(CELL))).or_default();
         if cell.len() < MAX_SHAPES {
-            cell.push(places.len());
+            cell.push(place);
         }
-        places.push(vec![i]);
     }
+    let mut places: Vec<Vec<usize>> = vec![Vec::new(); exact.len()];
+    for (place, own) in exact.into_iter().enumerate() {
+        places[root(&mut whole, place)].extend(own);
+    }
+    places.retain(|place| !place.is_empty());
     places
+}
+
+/// The holes of one place that are one hole of the board or contradict each other in the layers. `are_layers_known` is set
+/// for a board of two copper layers, where every hole goes through both.
+fn openings<'a>(
+    place: impl Iterator<Item = &'a SourceHole> + Clone,
+    are_layers_known: bool,
+) -> Vec<Vec<&'a SourceHole>> {
+    let named = place.clone().filter(|h| h.is_back_drill);
+    let named: Vec<_> = named.map(|h| (h.ranks(), h.diameter)).collect();
+    // Another file can have the same back drill without the word.
+    let is_named = |h: &SourceHole| {
+        let is_same = |&(ranks, diameter): &((u8, u8), Coord)| {
+            ranks == h.ranks() && h.diameter.abs_diff(diameter) <= SAME_DIAMETER.unsigned_abs()
+        };
+        h.is_back_drill || h.known_plating() != Some(true) && named.iter().any(is_same)
+    };
+    let is_known = |h: &SourceHole| are_layers_known || h.known_span().is_some();
+    // The holes on the same layers: back drills, holes of known layers, and those that the files give none.
+    let [mut back, mut known, mut silent] = [const { BTreeMap::<_, Vec<_>>::new() }; 3];
+    for hole in place {
+        let part = if is_named(hole) {
+            &mut back
+        } else if is_known(hole) {
+            &mut known
+        } else {
+            &mut silent
+        };
+        part.entry(hole.ranks()).or_default().push(hole);
+    }
+    // One without known layers is the only other hole at its place, if there is one.
+    if known.len() == 1
+        && let Some(only) = known.values_mut().next()
+    {
+        only.extend(std::mem::take(&mut silent).into_values().flatten());
+    }
+    let mut out: Vec<Vec<&SourceHole>> = back.into_values().collect();
+    // An unplated one that is wider than a plated one may be a back drill when the layers of either are not known.
+    for holes in known.values_mut().chain(silent.values_mut()) {
+        let plated = widest_plated(holes.iter());
+        let mut sure = holes.iter().filter(|h| is_known(h));
+        let is_plated_known = sure.any(|h| h.known_plating() == Some(true));
+        let is_drill =
+            |h: &mut &SourceHole| !(is_known(h) && is_plated_known) && h.is_wider_than(plated);
+        out.push(holes.extract_if(.., is_drill).collect());
+    }
+    out.extend(silent.into_values());
+    let plated = widest_plated(known.values().flatten());
+    // Blind vias in one axis are holes of their own when they only meet at a layer.
+    let mut stack = Vec::new();
+    let mut end = 0;
+    for ((from, to), holes) in known {
+        // One that is wider than the plated ones, all on other layers then, takes a part of them away.
+        let is_plated = widest_plated(holes.iter()).is_some();
+        if !is_plated && holes.iter().any(|h| h.is_wider_than(plated)) {
+            out.push(holes);
+            continue;
+        }
+        if from >= end {
+            out.push(std::mem::take(&mut stack));
+        }
+        end = end.max(to.max(from.saturating_add(1)));
+        stack.extend(holes);
+    }
+    out.push(stack);
+    out
+}
+
+/// The largest diameter of the holes that are known to be plated.
+fn widest_plated<'a>(holes: impl Iterator<Item = &'a &'a SourceHole>) -> Option<Coord> {
+    let plated = holes.filter(|h| h.known_plating() == Some(true));
+    plated.map(|h| h.diameter).max()
 }
 
 /// Whether two of `values` differ. The ones that the files do not give differ from none.
@@ -290,8 +405,8 @@ impl SetRead {
 }
 
 impl HoleStatistics {
-    /// Counts the holes of `files`.
-    pub(crate) fn count(files: Vec<String>, holes: &[SourceHole]) -> Self {
+    /// Counts the holes of `files` for a board of so many copper layers.
+    pub(crate) fn count(files: Vec<String>, holes: &[SourceHole], copper_layers: usize) -> Self {
         let mut found = Self {
             files: files
                 .into_iter()
@@ -309,21 +424,10 @@ impl HoleStatistics {
             }
         }
         found.groups = groups(holes);
-        for mut place in by_place(holes) {
-            // Blind vias in one axis are holes of their own when they only meet at a layer.
-            place.sort_by_key(|&i| holes[i].depths());
-            let mut stack: Vec<&SourceHole> = Vec::with_capacity(place.len());
-            let mut end = 0;
-            for hole in place.into_iter().map(|i| &holes[i]) {
-                let (from, to) = hole.depths();
-                if from >= end {
-                    found.add_place(&stack);
-                    stack.clear();
-                }
-                end = end.max(to);
-                stack.push(hole);
+        for place in by_place(holes) {
+            for holes in openings(place.iter().map(|&i| &holes[i]), copper_layers <= 2) {
+                found.add_place(&holes);
             }
-            found.add_place(&stack);
         }
         let share = |test: &dyn Fn(&SourceHole) -> bool| {
             Share::of(holes.iter().filter(|h| test(h)).count(), holes.len())
@@ -432,7 +536,11 @@ fn groups(holes: &[SourceHole]) -> Vec<HoleGroup> {
 /// [`SetRead::hole_statistics`] has the counts of the files.
 pub fn of(design: &Design) -> Option<HoleStatistics> {
     let board = design.board.as_ref()?;
-    let mut found = HoleStatistics::count(board.fabrication.hole_sources.clone(), &holes_of(board));
+    let mut found = HoleStatistics::count(
+        board.fabrication.hole_sources.clone(),
+        &holes_of(board),
+        board.copper_layers().len(),
+    );
     found.note_lost(&design.diagnostics);
     if design.source.format == SourceFormat::Gerber && !board.holes.is_empty() {
         found.notes.push(Diagnostic::info(
@@ -470,6 +578,7 @@ fn holes_of(board: &Board) -> Vec<SourceHole> {
             protection: ViaProtection::default(),
             basis: record.basis,
             has_finished: record.finished.is_some(),
+            is_back_drill: record.function == Some(HoleFunction::BackDrill),
         }
     };
     let pads = board.pads.iter().enumerate().filter_map(|(i, pad)| {

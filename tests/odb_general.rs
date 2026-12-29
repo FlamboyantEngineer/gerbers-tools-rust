@@ -423,7 +423,7 @@ fn notes_carry_their_layer_step_and_names() {
     };
     let symbols: Vec<String> = (0..9).map(|k| format!("odd{k}")).collect();
     let symbols = symbols.iter().map(String::as_str).collect();
-    assert_eq!(of("odb.symbols.unknown"), (None, symbols, Some(9)));
+    assert_eq!(of("odb.symbols.unknown"), (Some("TOP"), symbols, Some(9)));
     assert_eq!(
         of("odb.features.unknown-record"),
         (Some("TOP"), vec![], None)
@@ -435,6 +435,52 @@ fn notes_carry_their_layer_step_and_names() {
         (None, vec!["U1", "U2"], Some(2))
     );
     assert_eq!(of("odb.eda.missing"), (None, vec!["PCB"], None));
+}
+
+/// GT-ODB-7.7: the plane has the gaps of its layer and no other ones.
+#[test]
+fn a_negative_plane_gets_no_other_gaps() {
+    let rows = |polarity| {
+        [
+            ("TOP", "SIGNAL", "POLARITY=POSITIVE"),
+            ("GND", "POWER_GROUND", polarity),
+        ]
+    };
+    let files = [("layers/gnd/features", "UNITS=MM\n$0 r900\nP 5 5 0 P 0 0\n")];
+    let clearance = |polarity| board(&read(&rows(polarity), &files)).plane_clearance;
+    assert_eq!(clearance("POLARITY=NEGATIVE"), Some(0));
+    assert_eq!(clearance("POLARITY=POSITIVE"), None);
+}
+
+/// GT-ODB-7.2: a hole that the job has twice gives its pin one pad. The other record stays.
+#[test]
+fn a_pin_with_two_records_of_its_hole_has_one_pad() {
+    let rows = [
+        ("COMP_+_TOP", "COMPONENT", ""),
+        ("TOP", "SIGNAL", ""),
+        ("BOT", "SIGNAL", ""),
+        ("DRILL", "DRILL", "START_NAME=TOP\nEND_NAME=BOT"),
+    ];
+    let land = "UNITS=MM\n$0 r1500\nP 5 5 0 P 0 0\n";
+    let eda = "HDR test\nUNITS=MM\nLYR TOP BOT DRILL\nNET A\nSNT TOP T 0 0\nFID C 0 0\nFID C 1 0\n\
+        FID H 2 0\nFID H 2 1\n#\nPKG P 1 0 0 1 1\nPIN 1 T 0 0 0 E S\n";
+    let part = "UNITS=MM\nCMP 0 5 5 0 N J1 P\nTOP 0 5 5 0 N 0 0 1\n";
+    let of = |second: &str| {
+        let holes = format!("UNITS=MM\n$0 r800\nP 5 5 0 P 0 0\n{second}\n");
+        let files = [
+            ("layers/top/features", land),
+            ("layers/bot/features", land),
+            ("layers/drill/features", &holes),
+            ("layers/comp_+_top/components", part),
+            ("eda/data", eda),
+        ];
+        let d = read(&rows, &files);
+        let b = board(&d);
+        (b.pads.len(), b.holes.len(), b.fabrication.holes.len())
+    };
+    assert_eq!(of("P 5.002 5 0 P 0 0"), (1, 1, 2));
+    // Another hole of the pin is another pad.
+    assert_eq!(of("P 6 5 0 P 0 0"), (2, 0, 2));
 }
 
 /// GT-ODB-8.5: a layer that the model has no name for says what the matrix calls it.

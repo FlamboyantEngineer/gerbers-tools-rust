@@ -7,7 +7,8 @@ use ecad_model::layer::Side;
 use ecad_model::{Board, Design, Layer, SourceFormat};
 use gerber_tools::odb::{self, OdbFile};
 use gerber_tools::statistics::{
-    self, BoardStatistics, BuildPart, DetailOptions, StatisticsOptions, Surface, ThicknessSource,
+    self, BoardStatistics, BuildPart, DetailOptions, Provenance, StatisticsOptions, Surface,
+    ThicknessSource,
 };
 use gerber_tools::{SetOptions, SetRead, SourceFile, group_files, open_group_with, read_set};
 
@@ -210,6 +211,30 @@ fn only_a_stated_thickness_is_measured() {
     assert_eq!(kept.board().thickness, mm(1.6));
 }
 
+/// GT-STAT-1.5: the stated thickness is in both places of the board that is measured, also when only the report has it, as
+/// one that an older version stored.
+#[test]
+fn a_stated_thickness_is_in_step() {
+    let names = r#""FilesAttributes":[{"Path":"b-F_Cu.gbr"},{"Path":"b-Edge_Cuts.gbr"},{"Path":"b-PTH.drl"}]"#;
+    let mut set = with_job(&format!(
+        r#"{{"GeneralSpecs":{{"BoardThickness":1.6}},{names}}}"#
+    ));
+    let options = StatisticsOptions::default();
+    for is_older in [false, true] {
+        if is_older {
+            let board = set.design.board.as_mut().unwrap();
+            board.fabrication.thickness = None;
+        }
+        let prepared = set.prepare(&options).unwrap();
+        let board = prepared.board();
+        let both = (board.thickness, board.fabrication.thickness);
+        assert_eq!(both, (mm(1.6), Some(mm(1.6))));
+        let thickness = set.statistics().unwrap().thickness;
+        assert_eq!(thickness.provenance, Provenance::Stated, "{is_older}");
+        assert_eq!(thickness.declared, Some(mm(1.6)));
+    }
+}
+
 /// GT-STAT-1.1, 1.7: an ODB++ job is measured, and its text is noted.
 #[test]
 fn an_odb_job_is_measured_and_its_text_noted() {
@@ -247,7 +272,9 @@ fn an_odb_job_is_measured_and_its_text_noted() {
     assert_areas(s.solder_mask[1], board - disc, 0.0);
     // The plane is the board less the clearance around one via and the thermal gaps of the other.
     let gnd = s.copper[1].surface.unwrap();
-    assert!(gnd.covered_mm2 > 190.0 && gnd.uncovered_mm2 > Some(1.0));
+    // GT-ODB-7.7: these are gaps of 0.9 mm, and of 0.15 mm around 0.5 mm with four spokes of 0.1 mm. The first has a hole.
+    let gaps = HOLES / 2.0 * (0.81 + 0.64 - 0.25 - 0.09) - 4.0 * 0.15 * 0.1;
+    assert!(gnd.covered_mm2 > 190.0 && (gnd.uncovered_mm2.unwrap() - gaps).abs() < 2e-3);
     let drills: Vec<_> = s
         .drills
         .iter()
@@ -262,7 +289,9 @@ fn an_odb_job_is_measured_and_its_text_noted() {
             (mm(1.0), None, false, 1)
         ]
     );
-    assert_eq!(s.thickness.source, ThicknessSource::Stackup);
+    // The thicknesses of two foils are assumed, so the 1.6 mm that the tool table states count.
+    assert_eq!(s.thickness.source, ThicknessSource::Board);
+    assert_eq!(s.thickness.value, mm(1.6));
     let notes: Vec<_> = s
         .notes
         .iter()

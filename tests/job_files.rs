@@ -48,6 +48,18 @@ fn absolute_dotted_and_windows_paths_make_groups() {
     assert_eq!(groups[0].documents, ["./amp.gtl"]);
 }
 
+/// GT-GROUP-1.1, GT-GROUP-3.3: artwork and drills in separate roots stay separate.
+#[test]
+fn a_rooted_job_cannot_take_a_relative_drill() {
+    let job = r#"{"FilesAttributes":[{"Path":"amp.gtl"}]}"#;
+    let mut files = files(&[("/amp.gbrjob", job), ("/amp.gtl", FLASH), ("amp.drl", "")]);
+    let paths: Vec<_> = files.keys().cloned().collect();
+    let groups = group_files(&paths, &mut files);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].documents, ["/amp.gbrjob", "/amp.gtl"]);
+    assert_eq!(groups[1].documents, ["amp.drl"]);
+}
+
 /// GT-GROUP-1.1, GT-GROUP-3.2
 #[test]
 fn a_job_finds_its_files_beside_a_rooted_or_windows_path() {
@@ -108,6 +120,13 @@ fn only_the_job_names_the_layer() {
     });
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].documents, [paths[2], paths[0]]);
+    let mut files = files(&[(paths[2], job), (paths[0], FLASH)]);
+    let opened = open_group(&groups[0], &mut files).unwrap();
+    assert_eq!(opened.read.len(), 2);
+    assert_eq!(
+        opened.design.board.unwrap().layers[0].layer,
+        Layer::TOP_COPPER
+    );
 }
 
 /// GT-GROUP-3.2: a job must not lead out of the files it is given with.

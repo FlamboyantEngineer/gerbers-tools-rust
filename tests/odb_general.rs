@@ -342,6 +342,25 @@ fn the_other_jobs_of_an_archive_are_named() {
     assert_eq!(read(Some("revc")).unwrap_err(), Error::NotAJob);
 }
 
+/// GT-ODB-2.1: an invalid step in the matrix must not replace a valid board.
+#[test]
+fn the_matrix_cannot_name_an_empty_step_or_a_nested_folder() {
+    for name in ["", "pcb/layers", r"pcb\layers"] {
+        let mut files = job(&[], &[]);
+        writeln!(files[0].1, "STEP {{\nCOL=0\nNAME={name}\n}}").unwrap();
+        let input = as_files(&files);
+        let mut options = Options::default();
+        let steps = odb::steps(&input, &options).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].name, "PCB");
+        let read = odb::read_files_with("j", &input, &options).unwrap();
+        assert_eq!(read.step, "PCB");
+        options.step = Some(name.to_owned());
+        let wanted = odb::read_files("j", &input, &options);
+        assert!(matches!(wanted, Err(Error::MissingStep { .. })));
+    }
+}
+
 /// GT-ODB-2.3: what a host needs to offer the steps of a job.
 #[test]
 fn the_steps_say_what_they_are() {

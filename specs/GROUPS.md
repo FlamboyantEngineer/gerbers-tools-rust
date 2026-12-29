@@ -8,7 +8,8 @@ Code: `src/groups.rs`, and `src/job.rs` for job files alone. `group_files` finds
 
 - **1.1** Paths are those of the caller: relative or absolute, with `/` or `\` between folders, also with a drive.
   They are compared without empty and `.` parts and come back as they were given. Two spellings of one path are one
-  file, by its first spelling. A `..` stays as it is.
+  file, by its first spelling. The same comparison identifies a job when opening it. The filesystem root
+  and the current folder are separate folders. A `..` stays as it is.
 - **1.2** Files count by extension only: Gerber, drill, netlist and job extensions (`src/layers.rs`). A `txt`
   file counts only beside artwork of the same board name. `group_files` asks its source for job files and
   opens nothing else.

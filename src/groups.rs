@@ -32,7 +32,11 @@ pub struct GerberGroup {
 }
 
 fn folder(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+    match path.rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((dir, _)) => dir,
+        None => "",
+    }
 }
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -683,7 +687,7 @@ pub fn group_files<P: AsRef<str>>(paths: &[P], source: &mut dyn SourceFiles) -> 
         }
         for (mixed, files) in sets {
             let name = match sources.name(files[0]) {
-                _ if mixed && dir.is_empty() => "Gerbers",
+                _ if mixed && matches!(dir, "" | "/") => "Gerbers",
                 _ if mixed => file_name(dir),
                 "" => file_name(files[0])
                     .rsplit_once('.')
@@ -797,8 +801,10 @@ pub fn open_group_with(
     let documents = &group.documents;
     let paths: Vec<String> = documents.iter().map(|p| plain(p)).collect();
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-    let plan = match documents.first() {
-        Some(first) if is_job(first) => with_file(&mut source, first, |job| plan(&paths, job))?,
+    let plan = match paths.first() {
+        Some(first) if is_job(first) => {
+            with_file(&mut source, &documents[0], |job| plan(&paths, job))?
+        }
         _ => plan(&paths, &[]),
     }?;
     let mut set = SetReader::new(plan.name, options);

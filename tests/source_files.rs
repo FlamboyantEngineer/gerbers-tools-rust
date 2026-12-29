@@ -188,6 +188,32 @@ fn an_unpacked_job_from_a_source_is_the_job_from_memory() {
     );
 }
 
+/// GT-ODB-1.6, GT-ODB-1.8: a discovered tree opens with its original paths, even from a source
+/// that can supply each file only once.
+#[test]
+fn an_unpacked_job_reads_its_matrix_once_at_each_root() {
+    for (prefix, root) in [("", ""), ("./", "."), ("/", "/"), ("./fab/", "./fab")] {
+        let matrix = format!("{prefix}matrix/matrix");
+        let layer = format!("{prefix}steps/pcb/layers/top/features");
+        let files = files(&[(&matrix, MATRIX), (&layer, FEATURES)]);
+        let jobs = find_jobs(&paths(&files));
+        assert_eq!(jobs.len(), 1, "{prefix}");
+        assert_eq!(jobs[0].root, root);
+        assert_eq!(jobs[0].files.len(), 2);
+        let mut remaining = files.clone();
+        let mut source = |path: &str| Ok(remaining.remove(path).map(|b| b.to_vec()));
+        let options = Options::default();
+        let steps = odb::job_steps(&jobs[0], &mut source, &options).unwrap();
+        assert_eq!(steps[0].name, "PCB");
+        assert!(remaining.contains_key(&layer));
+        let mut remaining = files;
+        let mut source = |path: &str| Ok(remaining.remove(path).map(|b| b.to_vec()));
+        let opened = open_job("amp", &jobs[0], &mut source, &options).unwrap();
+        assert_eq!(opened.design.board.unwrap().graphics.len(), 1);
+        assert!(remaining.is_empty());
+    }
+}
+
 /// GT-ODB-1.8: a layer out of reach is an error of the design, a matrix out of reach one of
 /// the job.
 #[test]

@@ -287,13 +287,17 @@ pub struct JobFiles {
 /// assert_eq!(jobs[0].files, paths[..2]);
 /// ```
 pub fn find_jobs(paths: &[impl AsRef<str>]) -> Vec<JobFiles> {
-    fn parent(path: &str) -> &str {
-        path.rsplit_once('/').map_or("", |(dir, _)| dir)
-    }
     let paths = || paths.iter().map(AsRef::as_ref);
     let mut jobs = BTreeMap::new();
-    for matrix in paths().filter(|p| is_matrix(p)) {
-        let root = parent(parent(matrix));
+    for matrix in paths() {
+        let Some(prefix) = matrix_root(matrix) else {
+            continue;
+        };
+        // Keep the root of an absolute path separate from the current folder.
+        let root = prefix
+            .strip_suffix('/')
+            .filter(|r| !r.is_empty())
+            .unwrap_or(prefix);
         // One written with `\` has no folders here.
         if !is_job_file(root, matrix) {
             continue;
@@ -312,7 +316,8 @@ pub fn find_jobs(paths: &[impl AsRef<str>]) -> Vec<JobFiles> {
     }
     for path in paths() {
         // Every folder the path lies in may be a job.
-        for root in std::iter::once("").chain(path.match_indices('/').map(|(i, _)| &path[..i])) {
+        let folders = path.match_indices('/').map(|(i, _)| &path[..i.max(1)]);
+        for root in std::iter::once("").chain(folders) {
             if is_job_file(root, path)
                 && let Some(job) = jobs.get_mut(root)
             {
@@ -327,10 +332,10 @@ pub fn find_jobs(paths: &[impl AsRef<str>]) -> Vec<JobFiles> {
 /// lies in `matrix`, `misc`, `steps`, `symbols` or `fonts`, in any case of letters. True also for a file that a job does
 /// not have yet, so a program can tell which new files change it.
 pub fn is_job_file(root: &str, path: &str) -> bool {
-    let inside = if root.is_empty() {
-        Some(path)
-    } else {
-        path.strip_prefix(root).and_then(|p| p.strip_prefix('/'))
+    let inside = match root {
+        "" => Some(path),
+        "/" => path.strip_prefix('/'),
+        _ => path.strip_prefix(root).and_then(|p| p.strip_prefix('/')),
     };
     inside
         .and_then(|p| p.split_once('/'))
@@ -539,7 +544,7 @@ pub(crate) struct Job<'a> {
     shared: RefCell<HashMap<String, Option<Rc<str>>>>,
     /// Files that could not be read or unpacked.
     warnings: RefCell<Warnings>,
-    /// Why the archive cannot give a file that the board needs.
+    /// Why the source could not give the matrix or the archive could not give a required file.
     damage: RefCell<Option<Error>>,
 }
 
@@ -549,6 +554,15 @@ fn root_of(path: &str) -> Option<(String, String)> {
     let written = matrix_root(path)?.replace('\\', "/");
     let written = written.trim_start_matches("./");
     Some((written.to_ascii_lowercase(), written.to_owned()))
+}
+
+/// Compare folder names with or without a final slash. A lone dot selects the current folder.
+fn root_key(path: &str) -> &str {
+    match path {
+        "." => "",
+        "/" => "/",
+        _ => path.trim_end_matches('/'),
+    }
 }
 
 /// A folder as [`root_of`] gives it, for a message.
@@ -588,11 +602,11 @@ impl<'a> Job<'a> {
         let mut warnings = Warnings::default();
         let root = if let Some(wanted) = root {
             let wanted = wanted.replace('\\', "/").to_ascii_lowercase();
-            let wanted = wanted.trim_start_matches("./").trim_end_matches('/');
+            let wanted = root_key(wanted.trim_start_matches("./"));
             roots
                 .into_iter()
                 .map(|(root, _)| root)
-                .find(|root| root.trim_end_matches('/') == wanted)
+                .find(|root| root_key(root) == wanted)
         } else {
             let first = roots.iter().min_by_key(|(root, _)| root.len()).cloned();
             first.map(|(root, written)| {
@@ -651,7 +665,7 @@ impl<'a> Job<'a> {
         })
     }
 
-    /// `result`, or the damage of the archive that was met on the way to it.
+    /// `result`, or the first required file that could not be read.
     fn intact<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
         self.damage.take().map_or(result, Err)
     }
@@ -748,9 +762,13 @@ impl<'a> Job<'a> {
             },
             (Contents::At(path), Some(source)) => {
                 with_file(&mut **source.borrow_mut(), path, decoded).unwrap_or_else(|why| {
-                    self.warnings
-                        .borrow_mut()
-                        .error("odb.job.unreadable-file", why.to_string());
+                    if rel == MATRIX {
+                        damaged(why.into());
+                    } else {
+                        self.warnings
+                            .borrow_mut()
+                            .error("odb.job.unreadable-file", why.to_string());
+                    }
                     None
                 })
             }
@@ -911,8 +929,7 @@ fn in_source<T>(
     options: &Options,
     take: impl FnOnce(&Job<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    // Without its matrix there is no job: the caller learns why it cannot be read.
-    with_file(source, &job.matrix, |_| ())?;
+    // Read the matrix only when parsing it. A source may provide each file just once.
     let files = job.files.iter().map(|p| (p.as_str(), Contents::At(p)));
     let root = Some(job.root.as_str());
     take(&Job::of(files, Some(source), root, options.limits.into())?)

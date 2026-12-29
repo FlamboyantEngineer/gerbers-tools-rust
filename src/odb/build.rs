@@ -77,6 +77,11 @@ fn matrix(job: &Job<'_>) -> Result<Vec<Block>, Error> {
     Ok(parse::structured(&text, &job.quota).1)
 }
 
+// The step is one folder name even when the matrix itself supplies it.
+fn step_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '\\'])
+}
+
 fn block_steps(blocks: &[Block]) -> Vec<String> {
     let mut steps: Vec<(i64, String)> = blocks
         .iter()
@@ -84,7 +89,7 @@ fn block_steps(blocks: &[Block]) -> Vec<String> {
         .filter_map(|b| {
             Some((
                 b.get("COL").and_then(|c| c.parse().ok()).unwrap_or(0),
-                b.get("NAME")?.to_owned(),
+                b.get("NAME").filter(|name| step_name(name))?.to_owned(),
             ))
         })
         .collect();
@@ -269,9 +274,7 @@ fn choose_step(job: &Job<'_>, steps: &[String], options: &super::Options) -> Res
             .cloned()
             .or_else(|| {
                 let w = want.to_ascii_lowercase();
-                // An empty name, or one with a `/`, is some other folder of the job.
-                (!w.is_empty() && !w.contains('/') && job.has_dir(&format!("steps/{w}")))
-                    .then_some(want.clone())
+                (step_name(&w) && job.has_dir(&format!("steps/{w}"))).then_some(want.clone())
             })
             .ok_or_else(|| Error::MissingStep {
                 wanted: want.clone(),

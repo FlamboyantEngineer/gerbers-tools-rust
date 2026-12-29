@@ -47,13 +47,26 @@ fn is_netlist(path: &str) -> bool {
     is_netlist_extension(ext(path))
 }
 
+/// Files that can form a group without a job or any neighbouring artwork.
+fn is_fabrication(path: &str) -> bool {
+    let e = ext(path);
+    !e.eq_ignore_ascii_case("txt")
+        && (is_gerber_extension(e) || is_netlist_extension(e) || is_drill_extension(e))
+}
+
+fn parts(path: &str) -> impl DoubleEndedIterator<Item = &str> {
+    path.split(['/', '\\']).filter(|p| !matches!(*p, "" | "."))
+}
+
 /// A path with `/` between its folders and without empty and `.` parts, so that every spelling of
 /// it is the same.
 fn plain(path: &str) -> String {
-    let path = path.replace('\\', "/");
-    let root = if path.starts_with('/') { "/" } else { "" };
-    let parts = path.split('/').filter(|p| !matches!(*p, "" | "."));
-    format!("{root}{}", parts.collect::<Vec<_>>().join("/"))
+    let root = if path.starts_with(['/', '\\']) {
+        "/"
+    } else {
+        ""
+    };
+    format!("{root}{}", parts(path).collect::<Vec<_>>().join("/"))
 }
 
 fn digits(s: &str) -> bool {
@@ -291,7 +304,7 @@ struct Sources<'a> {
     companion_dirs: BTreeMap<&'a str, &'a str>,
 }
 impl<'a> Sources<'a> {
-    fn new(paths: impl Iterator<Item = &'a str> + Clone) -> Self {
+    fn new(paths: impl Iterator<Item = &'a str> + Clone, with_jobs: bool) -> Self {
         let mut sources = Self::default();
         let artwork = artwork_names(paths.clone());
         let mut gerbers = BTreeMap::new();
@@ -321,25 +334,23 @@ impl<'a> Sources<'a> {
         }
         let is_source = |p: &str| {
             let e = ext(p);
-            is_gerber_extension(e)
-                || is_netlist(p)
-                || is_drill_extension(e)
-                    && (!e.eq_ignore_ascii_case("txt")
-                        || sources.companion_dirs.contains_key(p)
+            is_fabrication(p)
+                || e.eq_ignore_ascii_case("txt")
+                    && (sources.companion_dirs.contains_key(p)
                         || board_names(p)
                             .iter()
                             .any(|n| artwork.contains(&(folder(p), n.to_lowercase()))))
         };
         for path in paths.filter(|p| !is_job(p)) {
-            if sources.all.insert(path) {
+            if with_jobs && sources.all.insert(path) {
                 sources
                     .folded
                     .entry(path.to_lowercase())
                     .and_modify(|p| *p = None)
                     .or_insert(Some(path));
-                if is_source(path) {
-                    sources.paths.insert(path);
-                }
+            }
+            if is_source(path) {
+                sources.paths.insert(path);
             }
         }
         sources.artwork = artwork;
@@ -431,11 +442,7 @@ fn manifest<'a>(path: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manif
             continue;
         }
         // Another document that the job lists, such as a readme, is not looked for.
-        let extension = ext(&entry.path);
-        let artwork = is_gerber_extension(extension)
-            || is_netlist(&entry.path)
-            || is_drill_extension(extension) && !extension.eq_ignore_ascii_case("txt");
-        if !is_job(&entry.path) && (described || artwork) {
+        if !is_job(&entry.path) && (described || is_fabrication(&entry.path)) {
             let key = place.clone().unwrap_or_else(|| entry.path.clone());
             if named.insert(key) {
                 missing.push(Missing {
@@ -553,12 +560,28 @@ impl<'a> Companions<'a> {
 /// assert_eq!(groups[1].name, "psu");
 /// ```
 pub fn group_files<P: AsRef<str>>(paths: &[P], source: &mut dyn SourceFiles) -> Vec<GerberGroup> {
+    // A manifest may name any file. Without one, leave unrelated paths out of the indexes.
+    let names = || {
+        paths
+            .iter()
+            .map(AsRef::as_ref)
+            .map(|p| (p, parts(p).next_back().unwrap_or_default()))
+    };
+    let with_jobs = names().any(|(_, name)| is_job(name));
     let mut spelled: BTreeMap<String, &str> = BTreeMap::new();
-    for path in paths {
-        let path = path.as_ref();
+    for (path, _) in names().filter(|(_, name)| with_jobs || is_fabrication(name)) {
         spelled.entry(plain(path)).or_insert(path);
     }
-    let sources = Sources::new(spelled.keys().map(String::as_str));
+    if spelled.is_empty() {
+        return Vec::new();
+    }
+    // Only artwork can make a loose .txt file a drill file.
+    if !with_jobs && spelled.keys().any(|p| is_gerber_extension(ext(p))) {
+        for (path, _) in names().filter(|(_, name)| ext(name).eq_ignore_ascii_case("txt")) {
+            spelled.entry(plain(path)).or_insert(path);
+        }
+    }
+    let sources = Sources::new(spelled.keys().map(String::as_str), with_jobs);
     let mut groups = Vec::new();
     let mut claimed = BTreeSet::new();
     let mut jobs = Vec::new();
@@ -883,7 +906,7 @@ fn plan<'a>(paths: &[&'a str], first: &[u8]) -> Result<Plan<'a>, Error> {
             job: Job::default(),
         });
     }
-    let sources = Sources::new(paths.iter().copied());
+    let sources = Sources::new(paths.iter().copied(), true);
     let mut listed = manifest(head, first, &sources)?;
     let unlisted = sources
         .paths

@@ -71,6 +71,45 @@ fn a_job_finds_its_files_beside_a_rooted_or_windows_path() {
     }
 }
 
+/// GT-GROUP-1.1, GT-GROUP-1.2, GT-GROUP-2.3
+#[test]
+fn loose_drills_and_netlists_count_but_text_needs_artwork() {
+    let paths = [
+        "notes.gbr/readme.md",
+        "fab/amp.TXT",
+        r"fab\amp.DRL\.\",
+        "fab/amp.DRL",
+        "fab/amp.ipc",
+        "fab/amp.gtl",
+    ];
+    let mut reads = Vec::new();
+    let mut source = |p: &str| {
+        reads.push(p.to_owned());
+        Ok(None)
+    };
+    assert_eq!(group_files(&paths[..2], &mut source), []);
+    let loose = group_files(&paths[..5], &mut source);
+    assert_eq!(loose.len(), 1);
+    assert_eq!(loose[0].documents, [paths[2], paths[4]]);
+    let board = group_files(&paths, &mut source);
+    assert_eq!(board.len(), 1);
+    assert_eq!(board[0].documents, [paths[2], paths[1], paths[5], paths[4]]);
+    assert_eq!(reads, Vec::<String>::new());
+}
+
+/// GT-GROUP-3.2: even a job without a known layer extension can describe its own artwork.
+#[test]
+fn only_the_job_names_the_layer() {
+    let job = r#"{"FilesAttributes":[{"Path":"BOARD.raw","FileFunction":"Copper,L1,Top"}]}"#;
+    let paths = [r"fab\board.raw", "notes.txt", "fab/board.GbrJob/."];
+    let groups = group_files(&paths, &mut |path: &str| {
+        assert_eq!(path, paths[2]);
+        Ok(Some(job.as_bytes().to_vec()))
+    });
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].documents, [paths[2], paths[0]]);
+}
+
 /// GT-GROUP-3.2: a job must not lead out of the files it is given with.
 #[test]
 fn a_job_does_not_follow_unsafe_paths() {

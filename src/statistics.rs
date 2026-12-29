@@ -162,6 +162,12 @@ impl<'a> Prepared<'a> {
         &self.options
     }
 
+    /// Keeps the board and its options beyond the lifetime of the design.
+    /// Reuses the owned board when preparing it already required a copy.
+    pub fn into_owned(self) -> (Board, StatisticsOptions) {
+        (self.board.into_owned(), self.options)
+    }
+
     /// The board being measured. Ask one for all that is wanted, since it keeps the areas.
     pub fn measurements(&self) -> Measurements<'_> {
         Measurements::new(&self.board, &self.options)

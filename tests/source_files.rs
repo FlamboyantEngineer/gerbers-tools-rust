@@ -192,7 +192,15 @@ fn an_unpacked_job_from_a_source_is_the_job_from_memory() {
 /// that can supply each file only once.
 #[test]
 fn an_unpacked_job_reads_its_matrix_once_at_each_root() {
-    for (prefix, root) in [("", ""), ("./", "."), ("/", "/"), ("./fab/", "./fab")] {
+    for (prefix, root) in [
+        ("", ""),
+        ("./", "."),
+        ("/", "/"),
+        ("./fab/", "./fab"),
+        ("fab//", "fab/"),
+        (".//", "./"),
+        ("//", "/"),
+    ] {
         let matrix = format!("{prefix}matrix/matrix");
         let layer = format!("{prefix}steps/pcb/layers/top/features");
         let files = files(&[(&matrix, MATRIX), (&layer, FEATURES)]);

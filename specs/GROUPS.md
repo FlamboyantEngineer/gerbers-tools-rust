@@ -56,7 +56,8 @@ Code: `src/groups.rs`, and `src/job.rs` for job files alone. `group_files` finds
   read as a set.
 - **4.2** Errors: no documents (`Error::NoFiles`); a job file that is not first (`MisplacedJob`); a job that is
   not JSON, has no `FilesAttributes` list, or none of whose files is given (`Manifest`, with the path and a `JobProblem`). `open_group` also has those of 4.5.
-- **4.3** Two documents of one name given to `read_group` are two files.
+- **4.3** Two loose documents of one name given to `read_group` are two files.
+  A job file selects a path once, using its first spelling (1.1), even when given the documents directly.
 - **4.4** `open_group` reads the documents from an `ecad_model::files::SourceFiles`, one after another, and keeps none of
   them, except a drill file that does not declare its format. The design is that of `read_group`. With it come the
   documents that were read and those that were missing or unreadable.

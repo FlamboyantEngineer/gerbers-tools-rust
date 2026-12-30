@@ -342,6 +342,85 @@ fn the_other_jobs_of_an_archive_are_named() {
     assert_eq!(read(Some("revc")).unwrap_err(), Error::NotAJob);
 }
 
+/// GT-ODB-1.1, 1.6, 1.9: discovering an unpacked archive and selecting a root in the ZIP
+/// must give the same board even when the writer varied the folder spelling.
+#[test]
+fn a_job_keeps_its_layers_across_root_spellings() {
+    let mut files = small(2);
+    files[0].0 = "./J/MATRIX/matrix".to_owned();
+    files[2].0 = "././j/steps/pcb/layers/top/features".to_owned();
+    files.insert(0, ("j/matrix/matrix.Z".to_owned(), String::new()));
+    files.push(("J/matrix/matrix".to_owned(), String::new()));
+    let duplicate = "J/STEPS/PCB/LAYERS/TOP/FEATURES";
+    files.push((duplicate.to_owned(), String::new()));
+    files.extend(
+        small(3)
+            .into_iter()
+            .map(|(p, d)| (format!("j2{}", &p[1..]), d)),
+    );
+
+    let bytes = zip(&files, duplicate);
+    let mut options = Options::default();
+    let names = archive::entry_names("fab.zip", &bytes, &options.limits).unwrap();
+    let jobs = odb::find_jobs(&names);
+    assert_eq!(jobs.len(), 2);
+    let job = &jobs[0];
+    assert_eq!(job.root, "./J");
+    assert_eq!(job.matrix, names[1]);
+    assert_eq!(job.files, names[..6]);
+    assert!(odb::is_job_file(
+        &job.root,
+        "j/STEPS/pcb/layers/new/features"
+    ));
+    assert!(!odb::is_job_file(&job.root, "j2/steps/pcb/profile"));
+
+    options.root = Some(job.root.clone());
+    let packed = odb::read_archive("fab.zip", &bytes, &options).unwrap();
+    assert_eq!(board(&packed).graphics.len(), 3);
+    assert_eq!(
+        odb::read_files("fab.zip", &as_files(&files), &options).unwrap(),
+        packed
+    );
+    let mut source: BTreeMap<_, _> = files
+        .into_iter()
+        .map(|(p, d)| (p, d.into_bytes()))
+        .collect();
+    let opened = odb::open_job("fab.zip", job, &mut source, &options).unwrap();
+    assert_eq!(opened.design, packed);
+    assert_eq!(opened.read, [names[3].as_str(), &names[1], &names[2]]);
+}
+
+/// GT-ODB-1.6, 1.9: an absolute root must never select the current folder or vice versa.
+#[test]
+fn an_archive_can_hold_both_absolute_and_relative_jobs() {
+    let mut files = Vec::new();
+    for (prefix, pads) in [("/", 1), ("./", 2)] {
+        files.extend(
+            small(pads)
+                .into_iter()
+                .map(|(p, d)| (format!("{prefix}{}", &p[2..]), d)),
+        );
+    }
+    let bytes = zip(&files, "");
+    let mut options = Options::default();
+    let names = archive::entry_names("fab.zip", &bytes, &options.limits).unwrap();
+    let jobs = odb::find_jobs(&names);
+    assert_eq!(jobs.len(), 2);
+    let first = odb::read_archive("fab.zip", &bytes, &options).unwrap();
+    let note = first
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "odb.job.several")
+        .unwrap();
+    assert_eq!(note.items, ["/"]);
+    for (job, graphics) in jobs.iter().zip([3, 2]) {
+        assert_eq!(job.files.len(), 3);
+        options.root = Some(job.root.clone());
+        let design = odb::read_archive("fab.zip", &bytes, &options).unwrap();
+        assert_eq!(board(&design).graphics.len(), graphics);
+    }
+}
+
 /// GT-ODB-2.1: an invalid step in the matrix must not replace a valid board.
 #[test]
 fn the_matrix_cannot_name_an_empty_step_or_a_nested_folder() {

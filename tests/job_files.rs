@@ -48,6 +48,35 @@ fn absolute_dotted_and_windows_paths_make_groups() {
     assert_eq!(groups[0].documents, ["./amp.gtl"]);
 }
 
+/// GT-GROUP-1.1, 3.2, 4.3: a manifest resolves one path to its first spelling,
+/// while two loose documents with the same name are both read.
+#[test]
+fn a_manifest_uses_the_first_spelling_in_memory_and_from_a_source() {
+    let entries = [
+        (
+            "fab/amp.gbrjob",
+            r#"{"FilesAttributes":[{"Path":"TOP.GTL"}]}"#,
+        ),
+        (r"fab\.\top.gtl", FLASH),
+        ("fab/top.gtl", "M02*"),
+    ];
+    let mut source = files(&entries);
+    let group = GerberGroup {
+        path: entries[0].0.to_owned(),
+        name: "amp".to_owned(),
+        documents: entries.iter().map(|(name, _)| (*name).to_owned()).collect(),
+    };
+    let opened = open_group(&group, &mut source).unwrap();
+    assert_eq!(opened.read, [entries[0].0, entries[1].0]);
+    let stored = entries.map(|(name, text)| SourceFile { name, text });
+    let design = read_group(&stored).unwrap();
+    assert_eq!(design, opened.design);
+    assert_eq!(design.board.unwrap().graphics.len(), 1);
+
+    let loose = read_group(&[stored[1], stored[1]]).unwrap();
+    assert_eq!(loose.board.unwrap().graphics.len(), 2);
+}
+
 /// GT-GROUP-1.1, GT-GROUP-3.3: artwork and drills in separate roots stay separate.
 #[test]
 fn a_rooted_job_cannot_take_a_relative_drill() {

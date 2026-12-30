@@ -29,6 +29,21 @@ fn names(files: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn loose_netlists_keep_their_first_spelling_and_stay_in_their_folder() {
+    let paths = [
+        r".\fab\board.ipc",
+        "fab/board.ipc",
+        "fab//./board.d356",
+        "/fab/board.ipc",
+        "//fab/./board.ipc",
+    ];
+    let groups = group_files(&paths, &mut |_: &str| Ok(None));
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].documents, [paths[3]]);
+    assert_eq!(groups[1].documents, [paths[2], paths[0]]);
+}
+
+#[test]
 fn manifest_keeps_matching_altium_sibling_drills_and_test_points() {
     let job = r#"{"FilesAttributes":[{"Path":"Board_A_Copper_Signal_Top.gbr","FileFunction":"Copper,L1,Top"}]}"#;
     let files = [

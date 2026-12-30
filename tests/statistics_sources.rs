@@ -9,9 +9,12 @@ use ecad_model::fabrication::{DiameterBasis, HoleFunction, HoleRecord, LandFunct
 use ecad_model::geometry::{Contour, Shape, Size, Stroke};
 use ecad_model::layer::{Layer, LayerSpan, Side, StackEntry, StackMaterial};
 use ecad_model::{Board, Design, Owner, Point};
-use gerber_tools::odb::{self, OdbFile, Options};
+use gerber_tools::odb::{self, Options};
 use gerber_tools::statistics::{self, BoardStatistics, DetailedStatistics, Distribution, Located};
 use gerber_tools::{SetOptions, group_files, open_group_with};
+
+#[path = "support/odb_files.rs"]
+mod odb_files;
 
 const TOP: Layer = Layer::TOP_COPPER;
 const BOTTOM: Layer = Layer::BOTTOM_COPPER;
@@ -367,13 +370,7 @@ fn job() -> Design {
     ];
     let mut all = vec![("matrix/matrix".to_owned(), &*matrix)];
     all.extend(step.map(|(path, text)| (format!("steps/pcb/{path}"), text)));
-    let list: Vec<_> = all
-        .iter()
-        .map(|(path, text)| OdbFile {
-            path,
-            data: text.as_bytes(),
-        })
-        .collect();
+    let list = odb_files::as_files(&all);
     odb::read_files("b", &list, &Options::default()).unwrap()
 }
 

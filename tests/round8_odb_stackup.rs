@@ -1,76 +1,14 @@
 //! Round 8: the stack-up of ODB++ jobs.
 
-use std::fmt::Write as _;
-
 use ecad_model::layer::DEFAULT_BOARD_THICKNESS;
-use ecad_model::{Board, Design, Severity};
-use gerber_tools::odb::{self, OdbFile, Options};
+use ecad_model::{Design, Severity};
 
-type Rows<'a> = &'a [(&'a str, &'a str, &'a str)];
-
-/// Component layer, four coppers with dielectrics between them, and a through drill.
-const FOUR: Rows<'static> = &[
-    ("COMP_+_TOP", "COMPONENT", ""),
-    ("TOP", "SIGNAL", ""),
-    ("D1", "DIELECTRIC", ""),
-    ("L2", "SIGNAL", ""),
-    ("D2", "DIELECTRIC", ""),
-    ("L3", "SIGNAL", ""),
-    ("D3", "DIELECTRIC", ""),
-    ("BOT", "SIGNAL", ""),
-    ("DRILL", "DRILL", "START_NAME=TOP\nEND_NAME=BOT"),
-];
-fn read(rows: Rows<'_>, extra: &[(&str, &str)]) -> Design {
-    read_from("", rows, extra)
-}
-
-/// Reads a job whose `misc/info` is `info`.
-fn read_from(info: &str, rows: Rows<'_>, extra: &[(&str, &str)]) -> Design {
-    let mut matrix = "STEP {\nCOL=1\nNAME=PCB\n}\n".to_owned();
-    for (i, (name, kind, more)) in rows.iter().enumerate() {
-        write!(
-            matrix,
-            "LAYER {{\nROW={}\nCONTEXT=BOARD\nTYPE={kind}\nNAME={name}\n{more}\n}}\n",
-            i + 1
-        )
-        .unwrap();
-    }
-    let mut files = vec![
-        ("j/matrix/matrix".to_owned(), matrix),
-        (
-            "j/steps/pcb/profile".to_owned(),
-            "UNITS=MM\nS P 0\nOB 0 0 I\nOS 0 10\nOS 10 10\nOS 10 0\nOS 0 0\nOE\nSE\n".to_owned(),
-        ),
-    ];
-    if !info.is_empty() {
-        files.push(("j/misc/info".to_owned(), info.to_owned()));
-    }
-    for (path, text) in extra {
-        let path = format!("j/steps/pcb/{path}");
-        files.push((path, (*text).to_owned()));
-    }
-    let list: Vec<OdbFile<'_>> = files
-        .iter()
-        .map(|(path, data)| OdbFile {
-            path,
-            data: data.as_bytes(),
-        })
-        .collect();
-    odb::read_files("j", &list, &Options::default()).unwrap()
-}
-
-fn board(d: &Design) -> &Board {
-    d.board.as_ref().unwrap()
-}
-
-/// The severity and messages of the diagnostics with `code`.
-fn found<'d>(d: &'d Design, code: &str) -> Vec<(Severity, &'d str)> {
-    d.diagnostics
-        .iter()
-        .filter(|x| x.code == code)
-        .map(|x| (x.severity, x.message.as_str()))
-        .collect()
-}
+#[path = "support/four_layer.rs"]
+mod four_layer;
+#[path = "support/odb_job.rs"]
+mod odb_job;
+use four_layer::{FOUR, found};
+use odb_job::{Rows, board, read};
 
 fn stack(copper: &str) -> Design {
     stack_from("", copper)
@@ -78,7 +16,7 @@ fn stack(copper: &str) -> Design {
 
 fn stack_from(info: &str, copper: &str) -> Design {
     let dielectric = "UNITS=MM\n.layer_dielectric=0.4\n";
-    let extra: Vec<(&str, &str)> = [
+    let mut extra = vec![
         ("layers/top/attrlist", copper),
         ("layers/l2/attrlist", copper),
         ("layers/l3/attrlist", copper),
@@ -86,9 +24,11 @@ fn stack_from(info: &str, copper: &str) -> Design {
         ("layers/d1/attrlist", dielectric),
         ("layers/d2/attrlist", dielectric),
         ("layers/d3/attrlist", dielectric),
-    ]
-    .to_vec();
-    read_from(info, FOUR, &extra)
+    ];
+    if !info.is_empty() {
+        extra.insert(0, ("/misc/info", info));
+    }
+    read(FOUR, &extra)
 }
 
 /// GO8-1: a metric copper weight is a thickness in micrometres; a small one is in ounces.

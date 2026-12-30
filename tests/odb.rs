@@ -4,12 +4,15 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use ecad_model::board::{PadKind, PadShape};
+use ecad_model::board::{Pad, PadKind, PadShape};
 use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use ecad_model::{Board, Design, SourceFormat};
 use gerber_tools::Error;
 use gerber_tools::odb::{self, Limits, OdbFile, Options};
+
+#[path = "support/odb_files.rs"]
+mod odb_files;
 
 fn demo_files() -> Vec<(String, Vec<u8>)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/odb/demo");
@@ -35,15 +38,21 @@ fn demo_files() -> Vec<(String, Vec<u8>)> {
 }
 
 fn read_tree(files: &[(String, Vec<u8>)]) -> Design {
-    let list: Vec<OdbFile<'_>> = files
-        .iter()
-        .map(|(p, d)| OdbFile { path: p, data: d })
-        .collect();
+    let list = odb_files::as_files(files);
     odb::read_files("demo", &list, &Options::default()).unwrap()
 }
 
 fn mm(x: f64, y: f64) -> Point {
     Point::from_mm(x, y)
+}
+
+#[track_caller]
+fn demo_pad(board: &Board) -> &Pad {
+    board
+        .pads
+        .iter()
+        .find(|p| p.position == mm(2.0, 5.0))
+        .unwrap()
 }
 
 fn check_demo(d: &Design) {
@@ -352,7 +361,7 @@ fn off_center_drills_stay_in_the_rotated_pad_frame() {
             *data = text.into_bytes();
         }
         let b = read_tree(&files).board.unwrap();
-        let pad = b.pads.iter().find(|p| p.position == mm(2.0, 5.0)).unwrap();
+        let pad = demo_pad(&b);
         assert!((pad.rotation - 270.0).abs() < 1e-9);
         let drill = pad.drill.unwrap();
         assert_eq!(drill.center(pad.position, pad.rotation), center);
@@ -379,11 +388,7 @@ fn mirrored_chamfers_and_per_layer_pad_angles_survive_import() {
             .into_bytes();
     }
     let board = read_tree(&files).board.unwrap();
-    let pad = board
-        .pads
-        .iter()
-        .find(|p| p.position == mm(2.0, 5.0))
-        .unwrap();
+    let pad = demo_pad(&board);
     assert!(matches!(
         pad.shape,
         PadShape::Chamfered {
@@ -417,11 +422,7 @@ fn coincident_features_of_one_pin_keep_both_copper_outlines() {
         .into_bytes();
     }
     let board = read_tree(&files).board.unwrap();
-    let pad = board
-        .pads
-        .iter()
-        .find(|p| p.position == mm(2.0, 5.0))
-        .unwrap();
+    let pad = demo_pad(&board);
     let top = pad.copper_on(Layer::TOP_COPPER).unwrap();
     assert_eq!(pad.placed_polygons(&top, 0).len(), 2);
     assert_eq!(top.size.width, 1_000_000);
@@ -641,10 +642,7 @@ fn rejects_what_is_not_a_job() {
     assert!(d.diagnostics.iter().any(|x| x.code == "odb.eda.missing"));
     let b = d.board.unwrap();
     assert!(b.pads.is_empty() && b.nets.is_empty());
-    let list: Vec<OdbFile<'_>> = files
-        .iter()
-        .map(|(p, d)| OdbFile { path: p, data: d })
-        .collect();
+    let list = odb_files::as_files(&files);
     let mut options = Options::default();
     let steps = odb::steps(&list, &options).unwrap();
     assert_eq!((steps.len(), steps[0].name.as_str()), (1, "PCB"));

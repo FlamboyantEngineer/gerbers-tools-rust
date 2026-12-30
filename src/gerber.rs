@@ -2382,6 +2382,15 @@ mod guard_tests {
 }
 
 #[cfg(test)]
+/// The messages of the limit warnings.
+fn limits_hit(img: &Image) -> Vec<&Warning> {
+    img.warnings
+        .iter()
+        .filter(|w| w.code == "gerber.gerber.limit")
+        .collect()
+}
+
+#[cfg(test)]
 mod robustness_tests {
     //! Malformed or hostile inputs (GB3, GB8, GB9, GB25, GB28): no panic, bounded output, one
     //! warning per kind.
@@ -2549,11 +2558,7 @@ mod robustness_tests {
         let start = std::time::Instant::now();
         let img = read(&text);
         assert!(start.elapsed() < std::time::Duration::from_mins(1));
-        let limit: Vec<_> = img
-            .warnings
-            .iter()
-            .filter(|w| w.code == "gerber.gerber.limit")
-            .collect();
+        let limit = limits_hit(&img);
         assert_eq!(limit.len(), 1, "{:?}", img.warnings);
         // D10 is defined and flashed; D4009 is past the budget.
         assert!(!img.items.is_empty(), "{:?}", img.warnings);
@@ -2582,11 +2587,7 @@ mod robustness_tests {
         };
         let img = read_limited(text.as_bytes(), limits);
         assert_eq!(img.items.len(), 1, "{:?}", img.items);
-        let limit: Vec<_> = img
-            .warnings
-            .iter()
-            .filter(|w| w.code == "gerber.gerber.limit")
-            .collect();
+        let limit = limits_hit(&img);
         assert_eq!(limit.len(), 1, "{:?}", img.warnings);
         assert!(limit[0].message.contains("D10"), "{limit:?}");
     }
@@ -3326,11 +3327,7 @@ mod behaviour_tests {
         let start = std::time::Instant::now();
         let img = read(&star);
         let elapsed = start.elapsed();
-        let limit: Vec<_> = img
-            .warnings
-            .iter()
-            .filter(|w| w.code == "gerber.gerber.limit")
-            .collect();
+        let limit = limits_hit(&img);
         assert_eq!(limit.len(), 1, "{:?}", img.warnings);
         assert_eq!(limit[0].count, 10);
         assert!(!img.items.is_empty(), "{:?}", img.warnings);
@@ -3355,14 +3352,6 @@ mod round8_tests {
     use std::fmt::Write as _;
 
     const HEAD: &str = "%FSLAX24Y24*%%MOMM*%";
-
-    /// The messages of the limit warnings.
-    fn limits_hit(img: &Image) -> Vec<&Warning> {
-        img.warnings
-            .iter()
-            .filter(|w| w.code == "gerber.gerber.limit")
-            .collect()
-    }
 
     /// Defaults with `crossings` for the pads and for the draws.
     fn crossings(crossings: usize) -> Limits {

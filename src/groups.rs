@@ -64,13 +64,24 @@ fn parts(path: &str) -> impl DoubleEndedIterator<Item = &str> {
 
 /// A path with `/` between its folders and without empty and `.` parts, so that every spelling of
 /// it is the same.
-fn plain(path: &str) -> String {
-    let root = if path.starts_with(['/', '\\']) {
-        "/"
-    } else {
-        ""
-    };
-    format!("{root}{}", parts(path).collect::<Vec<_>>().join("/"))
+fn plain(path: &str) -> Cow<'_, str> {
+    let relative = path.strip_prefix('/').unwrap_or(path);
+    if !path.contains('\\') && relative.split('/').all(|p| !matches!(p, "" | ".")) {
+        return Cow::Borrowed(path);
+    }
+    let mut name = String::with_capacity(path.len());
+    if path.starts_with(['/', '\\']) {
+        name.push('/');
+    }
+    let mut parts = parts(path);
+    if let Some(first) = parts.next() {
+        name.push_str(first);
+        for part in parts {
+            name.push('/');
+            name.push_str(part);
+        }
+    }
+    Cow::Owned(name)
 }
 
 fn digits(s: &str) -> bool {
@@ -573,7 +584,7 @@ pub fn group_files<P: AsRef<str>>(paths: &[P], source: &mut dyn SourceFiles) -> 
             .map(|p| (p, parts(p).next_back().unwrap_or_default()))
     };
     let with_jobs = names().any(|(_, name)| is_job(name));
-    let mut spelled: BTreeMap<String, &str> = BTreeMap::new();
+    let mut spelled: BTreeMap<Cow<'_, str>, &str> = BTreeMap::new();
     for (path, _) in names().filter(|(_, name)| with_jobs || is_fabrication(name)) {
         spelled.entry(plain(path)).or_insert(path);
     }
@@ -586,13 +597,13 @@ pub fn group_files<P: AsRef<str>>(paths: &[P], source: &mut dyn SourceFiles) -> 
             spelled.entry(plain(path)).or_insert(path);
         }
     }
-    let sources = Sources::new(spelled.keys().map(String::as_str), with_jobs);
+    let sources = Sources::new(spelled.keys().map(AsRef::as_ref), with_jobs);
     let mut groups = Vec::new();
     let mut claimed = BTreeSet::new();
     let mut jobs = Vec::new();
     let mut jobs_per_folder = BTreeMap::new();
     for (path, original) in spelled.iter().filter(|(p, _)| is_job(p)) {
-        let path = path.as_str();
+        let path = path.as_ref();
         // Why a job cannot be read is told when it is opened.
         let layers = with_file(source, original, |bytes| manifest(path, bytes, &sources))
             .map_or_else(
@@ -639,17 +650,12 @@ pub fn group_files<P: AsRef<str>>(paths: &[P], source: &mut dyn SourceFiles) -> 
             continue;
         }
         // Netlists join the set of the same name, or the only set in the folder.
-        let (netlists, files): (Vec<&str>, Vec<&str>) =
+        let (mut netlists, mut loose): (Vec<&str>, Vec<&str>) =
             loose.into_iter().partition(|p| is_netlist(p));
-        let mut loose = files;
         if loose.is_empty() {
-            loose = netlists.clone();
+            // With no artwork the netlists form groups of their own.
+            std::mem::swap(&mut loose, &mut netlists);
         }
-        let netlists = if loose == netlists {
-            Vec::new()
-        } else {
-            netlists
-        };
         let mut stems: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for &path in &loose {
             stems.entry(sources.key(path)).or_default().push(path);
@@ -704,7 +710,7 @@ pub fn group_files<P: AsRef<str>>(paths: &[P], source: &mut dyn SourceFiles) -> 
     }
     for group in &mut groups {
         for path in std::iter::once(&mut group.path).chain(&mut group.documents) {
-            if let Some(original) = spelled.get(path) {
+            if let Some(original) = spelled.get(path.as_str()) {
                 (*original).clone_into(path);
             }
         }
@@ -803,8 +809,8 @@ pub fn open_group_with(
 ) -> Result<SetRead, Error> {
     let mut source = Tracked::new(source);
     let documents = &group.documents;
-    let paths: Vec<String> = documents.iter().map(|p| plain(p)).collect();
-    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let paths: Vec<_> = documents.iter().map(|p| plain(p)).collect();
+    let paths: Vec<&str> = paths.iter().map(AsRef::as_ref).collect();
     let plan = match paths.first() {
         Some(first) if is_job(first) => {
             with_file(&mut source, &documents[0], |job| plan(&paths, job))?

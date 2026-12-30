@@ -928,14 +928,7 @@ impl Plotter {
         if rest.is_empty() {
             return;
         }
-        let num = |key: char| -> Option<f64> {
-            let i = rest.find(key)?;
-            let s: String = rest[i + 1..]
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
-                .collect();
-            finite(&s)
-        };
+        let num = |key| parameter(rest, key);
         let x = num('X').unwrap_or(1.0) as u32;
         let y = num('Y').unwrap_or(1.0) as u32;
         let di = to_coord(num('I').unwrap_or(0.0) * self.to_nm * self.image_scale.0);
@@ -2121,17 +2114,16 @@ fn append_item_pieces(it: &Item, pieces: &mut Vec<Exposed>) {
     }
 }
 
+/// The signed decimal field after `key`, up to the next letter or delimiter.
+fn parameter(rest: &str, key: char) -> Option<f64> {
+    let (_, value) = rest.split_once(key)?;
+    let end = value.find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+'));
+    finite(&value[..end.unwrap_or(value.len())])
+}
+
 /// The `A` and `B` values of a deprecated image command such as `SFA1.5B0.5`.
 fn ab(rest: &str) -> (Option<f64>, Option<f64>) {
-    let value = |key: char| {
-        let i = rest.find(key)?;
-        let s: String = rest[i + 1..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
-            .collect();
-        finite(&s)
-    };
-    (value('A'), value('B'))
+    (parameter(rest, 'A'), parameter(rest, 'B'))
 }
 
 /// Standard templates require a diameter, two dimensions or a diameter

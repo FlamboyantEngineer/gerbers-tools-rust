@@ -3,26 +3,21 @@
 use gerber_tools::Error;
 use gerber_tools::odb::{self, Limits, Options, archive};
 
+#[path = "support/tar_member.rs"]
+mod tar_member;
+
 const MATRIX: &str = "STEP {\nCOL=1\nNAME=PCB\n}\nLAYER {\nROW=1\nCONTEXT=BOARD\nTYPE=SIGNAL\n\
     NAME=TOP\n}\n";
 const TOP: &str = "UNITS=MM\n$0 r1000\nP 1 1 0 P 0 0\n";
 
 /// One tar member, its header changed by `edit` before the checksum is written.
 fn member(name: &str, data: &str, edit: impl Fn(&mut [u8])) -> Vec<u8> {
-    let mut h = vec![0u8; 512];
-    h[..name.len()].copy_from_slice(name.as_bytes());
-    h[100..107].copy_from_slice(b"0000644");
-    h[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
-    h[156] = b'0';
-    h[257..263].copy_from_slice(b"ustar\0");
-    h[263..265].copy_from_slice(b"00");
-    edit(&mut h);
-    h[148..156].copy_from_slice(b"        ");
-    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
-    h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
-    h.extend(data.as_bytes());
-    h.resize(h.len().div_ceil(512) * 512, 0);
-    h
+    let mut out = Vec::new();
+    tar_member::append(&mut out, name, data.as_bytes(), |h| {
+        h[263..265].copy_from_slice(b"00");
+        edit(h);
+    });
+    out
 }
 
 /// GO8-12: an incremental GNU archive keeps the access and change times where a POSIX header

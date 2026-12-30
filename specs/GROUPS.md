@@ -11,14 +11,17 @@ Code: `src/groups.rs`, and `src/job.rs` for job files alone. `group_files` finds
   file, by its first spelling. The same comparison identifies a job when opening it. The filesystem root
   and the current folder are separate folders. A `..` stays as it is.
 - **1.2** Files count by extension only: Gerber, drill, netlist and job extensions (`src/layers.rs`). A `txt`
-  file counts only beside artwork of the same board name. `group_files` asks its source for job files and
+  file counts only beside artwork of the same board name. `group_files_with` lets a caller exclude known
+  non-drills from this inference while keeping explicit file functions. `group_files` asks its source for job files and
   opens nothing else.
 - **1.3** The board name of a file is its name without the part that names a layer (also in words, as
   `copper_top` or `solder_mask_bottom`, GT-LAYER-3.5), plating, a drill layer
   pair, KiCad's name of a layer of closed vias (`-filling-front-back`, `-plugging-front`),
   `-job`, or Altium's `Fabrication Testpoint Report for`. Case does not matter. A drill file whose whole name is that of some artwork keeps its digits (`amp_1_2.drl`).
   The parts of a drill name come off one by one (`amp-RoundHoles-Plated`, `amp-PTH-1-2`) until artwork in the
-  folder has the name. A file named after its layer only (`copper_top.gbr`, `profile.gbr`, `drill_1_16.xln`) has no
+  folder has the name. This includes the first plating word. For example, `amp-PTH.drl` and
+  `amp-PTH-drl.gbr` join `amp-PTH-F_Cu.gbr` when present, otherwise `amp-F_Cu.gbr` when present. An image extension also identifies the layer, so
+  `amp-PTH.gtl` keeps the plating word as part of the board name. A file named after its layer only (`copper_top.gbr`, `profile.gbr`, `drill_1_16.xln`) has no
   board name.
 
 ## GT-GROUP-2 Loose files

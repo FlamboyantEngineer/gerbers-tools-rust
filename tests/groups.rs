@@ -1,9 +1,10 @@
 //! Fabrication group discovery and loading using synthetic workspace files.
-use ecad_model::Design;
 use ecad_model::layer::{Layer, Side};
+use ecad_model::{Board, Design};
 use gerber_tools::ipc356::TestPoint;
 use gerber_tools::{
-    Error, GerberGroup, SetOptions, SourceFile, group_files, open_group_with, read_group,
+    Error, GerberGroup, SetOptions, SourceFile, group_files, group_files_with, open_group_with,
+    read_group,
 };
 
 /// The design of a group in memory, and the records of its netlists.
@@ -20,6 +21,18 @@ fn read_with_points(files: &[SourceFile<'_>]) -> Result<(Design, Vec<TestPoint>)
     let netlists = set.netlist.into_iter().flat_map(|n| n.netlists);
     let points = netlists.flat_map(|n| n.netlist.points).collect();
     Ok((set.design, points))
+}
+
+fn job_board<'a>(group: &'a GerberGroup, text: impl Fn(&str) -> &'a str) -> Board {
+    let sources: Vec<_> = group
+        .documents
+        .iter()
+        .map(|path| SourceFile {
+            name: path,
+            text: text(path),
+        })
+        .collect();
+    read_group(&sources).unwrap().board.unwrap()
 }
 
 fn names(files: &[&str]) -> Vec<String> {
@@ -76,6 +89,63 @@ fn manifest_keeps_matching_altium_sibling_drills_and_test_points() {
     assert_eq!(board.nets[board.graphics[0].net.unwrap()].name, "SIG");
 }
 
+fn jobs_for_top_copper(paths: &[String], suffix: &str) -> Vec<GerberGroup> {
+    group_files(paths, &mut |path: &str| {
+        let stem = path.strip_suffix("-job.gbrjob").unwrap();
+        let job = format!(r#"{{"FilesAttributes":[{{"Path":"{stem}{suffix}"}}]}}"#);
+        Ok(Some(job.into_bytes()))
+    })
+}
+
+/// GT-GROUP-1.3, 3.3: keep a plating word when it is part of the artwork stem.
+#[test]
+fn exact_board_stem_can_end_in_a_drill_word() {
+    let drills = ["amp-PTH-drl.gbr", "amp-PTH.TXT", "amp-PTH.drl"];
+    for suffix in ["-F_Cu.gbr", ".gtl"] {
+        let top = format!("amp{suffix}");
+        let other = format!("amp-PTH{suffix}");
+        let mut paths = names(&["amp-job.gbrjob", &top]);
+        paths.extend(drills.map(str::to_owned));
+        let short = jobs_for_top_copper(&paths, suffix);
+        assert_eq!(short.len(), 1);
+        assert_eq!(&short[0].documents[2..], drills);
+        paths.extend(names(&["amp-PTH-job.gbrjob", &other]));
+        let groups = jobs_for_top_copper(&paths, suffix);
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        let short = groups.iter().find(|g| g.name == "amp").unwrap();
+        assert_eq!(short.documents, ["amp-job.gbrjob", &top]);
+        let exact = groups.iter().find(|g| g.name == "amp-PTH").unwrap();
+        assert_eq!(&exact.documents[2..], drills);
+    }
+}
+
+#[test]
+fn a_known_non_drill_needs_an_explicit_job_function() {
+    let paths = [
+        r"fab\amp-job.gbrjob",
+        r"fab\amp.gtl",
+        r"fab\amp.txt",
+        r"fab\amp-PTH.txt",
+    ];
+    for explicit in [false, true] {
+        let extra = if explicit {
+            r#",{"Path":"amp.txt","FileFunction":"Copper,L2,Bot"}"#
+        } else {
+            ""
+        };
+        let job = format!(r#"{{"FilesAttributes":[{{"Path":"amp.gtl"}}{extra}]}}"#);
+        let groups = group_files_with(
+            &paths,
+            &mut |_: &str| Ok(Some(job.clone().into_bytes())),
+            |path| path != paths[2],
+        );
+        assert_eq!(groups.len(), 1);
+        let documents = &groups[0].documents;
+        assert_eq!(documents.iter().any(|path| path == paths[2]), explicit);
+        assert_eq!(documents.last().map(String::as_str), Some(paths[3]));
+    }
+}
+
 #[test]
 fn exact_board_stem_keeps_drills_out_of_a_shorter_job() {
     let paths = names(&[
@@ -86,11 +156,7 @@ fn exact_board_stem_keeps_drills_out_of_a_shorter_job() {
         "amp_1_2-PTH.drl",
         "amp-front-in1.drl",
     ]);
-    let groups = group_files(&paths, &mut |path: &str| {
-        let stem = path.strip_suffix("-job.gbrjob").unwrap();
-        let job = format!(r#"{{"FilesAttributes":[{{"Path":"{stem}-F_Cu.gbr"}}]}}"#);
-        Ok(Some(job.into_bytes()))
-    });
+    let groups = jobs_for_top_copper(&paths, "-F_Cu.gbr");
     assert_eq!(groups.len(), 2);
     for (stem, drill) in [("amp", "amp-front-in1.drl"), ("amp_1_2", "amp_1_2-PTH.drl")] {
         let group = groups.iter().find(|g| g.name == stem).unwrap();
@@ -141,22 +207,14 @@ fn job_preserves_layer_order_and_only_attaches_matching_drills() {
     );
     let plot = "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X200000Y100000D03*M02*";
     let bottom = format!("%TF.FileFunction,Copper,L2,Bot*%{plot}");
-    let sources: Vec<_> = group
-        .documents
-        .iter()
-        .map(|path| SourceFile {
-            name: path,
-            text: match path.as_str() {
-                "fab/control-job.gbrjob" => &job,
-                "fab/board.gbr" => &bottom,
-                "fab/CONTROL-NPTH.drl" | "fab/board-PTH.xln" => {
-                    "M48\nMETRIC\nT01C1.6\n%\nT01\nX20.0Y10.0\nM30\n"
-                }
-                _ => plot,
-            },
-        })
-        .collect();
-    let board = read_group(&sources).unwrap().board.unwrap();
+    let board = job_board(group, |path| match path {
+        "fab/control-job.gbrjob" => &job,
+        "fab/board.gbr" => &bottom,
+        "fab/CONTROL-NPTH.drl" | "fab/board-PTH.xln" => {
+            "M48\nMETRIC\nT01C1.6\n%\nT01\nX20.0Y10.0\nM30\n"
+        }
+        _ => plot,
+    });
     assert_eq!(
         board.layers.iter().map(|l| l.layer).collect::<Vec<_>>(),
         [
@@ -526,20 +584,12 @@ fn job_attaches_gerber_drill_files() {
         X1000000Y1000000D03*M02*";
     let npth = "%TF.FileFunction,NonPlated,1,2,NPTH,Drill*%%FSLAX46Y46*%%MOMM*%%ADD10C,3*%D10*\
         X5000000Y1000000D03*M02*";
-    let sources: Vec<_> = group
-        .documents
-        .iter()
-        .map(|path| SourceFile {
-            name: path,
-            text: match path.as_str() {
-                "out/board-job.gbrjob" => job,
-                "out/board-PTH-drl.gbr" => pth,
-                "out/board-NPTH-drl.gbr" => npth,
-                _ => plot,
-            },
-        })
-        .collect();
-    let board = read_group(&sources).unwrap().board.unwrap();
+    let board = job_board(group, |path| match path {
+        "out/board-job.gbrjob" => job,
+        "out/board-PTH-drl.gbr" => pth,
+        "out/board-NPTH-drl.gbr" => npth,
+        _ => plot,
+    });
     assert_eq!(board.holes.len(), 2);
 }
 

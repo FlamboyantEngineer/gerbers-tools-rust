@@ -13,6 +13,8 @@ use gerber_tools::odb::{self, Limits, OdbFile, Options};
 
 #[path = "support/odb_files.rs"]
 mod odb_files;
+#[path = "support/tar_member.rs"]
+mod tar_member;
 
 fn demo_files() -> Vec<(String, Vec<u8>)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/odb/demo");
@@ -461,18 +463,7 @@ fn reads_compressed_feature_files() {
 fn tar(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, data) in files {
-        let mut h = vec![0u8; 512];
-        h[..name.len()].copy_from_slice(name.as_bytes());
-        h[100..107].copy_from_slice(b"0000644");
-        h[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
-        h[156] = b'0';
-        h[257..263].copy_from_slice(b"ustar\0");
-        h[148..156].copy_from_slice(b"        ");
-        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
-        h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
-        out.extend(h);
-        out.extend(data);
-        out.resize(out.len().div_ceil(512) * 512, 0);
+        tar_member::append(&mut out, name, data, |_| {});
     }
     out.extend([0u8; 1024]);
     out

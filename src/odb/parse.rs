@@ -90,20 +90,21 @@ pub fn get<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// A record costs one line before the extra charges for fields or geometry.
+fn records<'a>(text: &'a str, quota: &Quota) -> impl Iterator<Item = &'a str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .take_while(|_| quota.records(1))
+}
+
 /// Reads structured text: top-level `KEY=VALUE` (or `key = value`) lines and `NAME { ... }`
 /// blocks. Comments (`#`) and blank lines are skipped.
 pub fn structured(text: &str, quota: &Quota) -> (Vec<(String, String)>, Vec<Block>) {
     let mut top = Vec::new();
     let mut blocks: Vec<Block> = Vec::new();
     let mut open = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if !quota.records(1) {
-            break;
-        }
+    for line in records(text, quota) {
         if let Some(name) = line.strip_suffix('{') {
             blocks.push(Block {
                 name: name.trim().to_ascii_uppercase(),
@@ -745,14 +746,7 @@ pub fn features(
     };
     let units = out.units;
     let mut surface: Option<(Feature, ContourBuilder)> = None;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if !quota.records(1) {
-            break;
-        }
+    for line in records(text, quota) {
         if let Some((_, b)) = &mut surface {
             let w = words(line);
             if w.first() == Some(&"SE") {
@@ -1110,14 +1104,7 @@ pub fn eda(text: &str, default_units: Units, quota: &Quota, warnings: &mut Warni
     // starts another section (`NET`, `PKG`, a feature group `FGR`, ...) ends it, so that the
     // features of a group that belongs to no net do not join the last net.
     let mut in_subnet = false;
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if !quota.records(1) {
-            break;
-        }
+    for line in records(text, quota) {
         let head = split_tail(line).map_or(line, |(head, _)| head);
         let w = words(head);
         let Some(&tag) = w.first() else {
@@ -1265,14 +1252,7 @@ pub fn components(text: &str, default_units: Units, quota: &Quota) -> (Vec<Comp>
     let mut names: BTreeMap<usize, String> = BTreeMap::new();
     let mut strings: BTreeMap<usize, String> = BTreeMap::new();
     let mut out: Vec<Comp> = Vec::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if !quota.records(1) {
-            break;
-        }
+    for line in records(text, quota) {
         if let Some(rest) = line.strip_prefix('@') {
             let w = words(rest);
             if w.len() >= 2 {

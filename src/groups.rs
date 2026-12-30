@@ -14,7 +14,7 @@ use ecad_model::{Design, Diagnostic};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use std::io;
 
 /// One board's ordered fabrication sources, with their paths as the caller spells them.
@@ -301,8 +301,8 @@ fn board_name_of_layer(path: &str) -> &str {
 struct Sources<'a> {
     artwork: BTreeSet<(&'a str, String)>,
     paths: BTreeSet<&'a str>,
-    /// Every file that is not a job file, whatever its extension: a job may say what it is.
-    all: BTreeSet<&'a str>,
+    /// A job can name any extension. Remember the first spelling's position for opening it.
+    all: BTreeMap<&'a str, usize>,
     folded: BTreeMap<String, Option<&'a str>>,
     // Altium puts the drill and test report beside the Gerber directory.
     companion_dirs: BTreeMap<&'a str, &'a str>,
@@ -345,8 +345,9 @@ impl<'a> Sources<'a> {
                             .iter()
                             .any(|n| artwork.contains(&(folder(p), n.to_lowercase()))))
         };
-        for path in paths.filter(|p| !is_job(p)) {
-            if with_jobs && sources.all.insert(path) {
+        for (at, path) in paths.enumerate().filter(|(_, p)| !is_job(p)) {
+            if with_jobs && let Entry::Vacant(place) = sources.all.entry(path) {
+                place.insert(at);
                 sources
                     .folded
                     .entry(path.to_lowercase())
@@ -381,8 +382,8 @@ impl<'a> Sources<'a> {
     /// any extension; else it must be one of a fabrication file.
     fn find(&self, path: &str, described: bool) -> Option<&'a str> {
         self.all
-            .get(path)
-            .copied()
+            .get_key_value(path)
+            .map(|(&p, _)| p)
             .or_else(|| self.folded.get(&path.to_lowercase()).copied().flatten())
             .filter(|p| described || self.paths.contains(p))
     }
@@ -746,13 +747,16 @@ where
     open_group_with(&group, &mut held, &SetOptions::default()).map(|set| set.design)
 }
 
-/// Files in memory. Each is given once, so that two of one name are two files.
-struct Held<'a>(Vec<SourceBytes<'a>>);
+/// Each file is given once. In document order the next read takes the front
+/// without shifting all the remaining files.
+struct Held<'a>(VecDeque<SourceBytes<'a>>);
 
 impl SourceFiles for Held<'_> {
     fn read(&mut self, path: &str) -> io::Result<Option<Cow<'_, [u8]>>> {
         let at = self.0.iter().position(|f| f.name == path);
-        Ok(at.map(|at| Cow::Borrowed(self.0.remove(at).data)))
+        Ok(at
+            .and_then(|at| self.0.remove(at))
+            .map(|f| Cow::Borrowed(f.data)))
     }
 }
 
@@ -921,11 +925,10 @@ fn plan<'a>(paths: &[&'a str], first: &[u8]) -> Result<Plan<'a>, Error> {
         .filter(|p| !listed.entries.contains_key(p) && sources.directory(p) == folder(head));
     let found = Companions::new(unlisted).of_job(&sources, head, &listed.paths, true);
     listed.paths.extend(found);
-    let places: BTreeMap<_, _> = paths.iter().enumerate().map(|(at, &p)| (p, at)).collect();
     let base = head.strip_suffix(name).unwrap_or("");
     let files = listed.paths.iter().map(|&path| Planned {
         name: path.strip_prefix(base).unwrap_or(path),
-        at: places[path],
+        at: sources.all[path],
         job: listed.entries.remove(path),
     });
     Ok(Plan {

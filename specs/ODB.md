@@ -21,9 +21,10 @@ board). Entry points: `odb::read_archive`, `odb::read_files`, `odb::steps`, `odb
 - **1.6** `find_jobs` lists the unpacked jobs among paths with `/`: one for each folder that holds a `matrix/matrix`,
   plain or packed, with the files in its folders `matrix`, `misc`, `steps`, `symbols` and `fonts`, in any case of
   letters. Other files beside them are not part of the job. `is_job_file` asks the same of one path.
-  A matrix at the top of the tree can start with `./` or `/`. The latter is the filesystem root.
-  If several matrix names differ only in case, discovery and opening use the first plain one,
-  or the first packed one if all are packed.
+  Discovery, `is_job_file` and opening ignore letter case and leading `./` in the job folder.
+  The filesystem root `/` stays separate from the current folder.
+  When several paths name the same file, the first plain one wins, or the first packed one
+  if all are packed. The job keeps the spelling of its selected matrix and its folder.
 - **1.7** `is_archive_name` goes by the extension: `tgz`, `tar.gz`, `tar`, `tar.z`, `zip`, `odb`, `odb++` or `odbpp`.
   The contents decide.
 - **1.8** `open_job` reads an unpacked job from an `ecad_model::files::SourceFiles`: only the files the board needs, one

@@ -227,12 +227,13 @@ fn packed_stem(path: &str) -> Option<&str> {
     (ext.eq_ignore_ascii_case("z") || ext.eq_ignore_ascii_case("gz")).then_some(stem)
 }
 
-/// Lower-cases a path, uses `/`, and drops a compression suffix.
-fn normalize(path: &str) -> (String, bool) {
-    let p = path.replace('\\', "/");
-    let p = p.trim_start_matches("./");
-    let stem = packed_stem(p);
-    (stem.unwrap_or(p).to_ascii_lowercase(), stem.is_some())
+/// Avoid a copy for the usual archive and source paths.
+fn slashes(path: &str) -> Cow<'_, str> {
+    if path.contains('\\') {
+        Cow::Owned(path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 /// Whether a list of paths holds an ODB++ job (a `matrix/matrix` file).
@@ -288,7 +289,7 @@ pub struct JobFiles {
 /// ```
 pub fn find_jobs(paths: &[impl AsRef<str>]) -> Vec<JobFiles> {
     let paths = || paths.iter().map(AsRef::as_ref);
-    let mut jobs = BTreeMap::new();
+    let mut jobs = HashMap::new();
     for matrix in paths() {
         let Some(prefix) = matrix_root(matrix) else {
             continue;
@@ -302,48 +303,69 @@ pub fn find_jobs(paths: &[impl AsRef<str>]) -> Vec<JobFiles> {
         if !is_job_file(root, matrix) {
             continue;
         }
-        let job = jobs.entry(root).or_insert_with(|| JobFiles {
+        let key = prefix.trim_start_matches("./").to_ascii_lowercase();
+        let job = jobs.entry(key).or_insert_with(|| JobFiles {
             root: root.to_owned(),
             matrix: matrix.to_owned(),
             files: Vec::new(),
         });
         if packed_stem(&job.matrix).is_some() && packed_stem(matrix).is_none() {
+            root.clone_into(&mut job.root);
             matrix.clone_into(&mut job.matrix);
         }
     }
-    if jobs.is_empty() {
+    let Some(longest) = jobs.keys().map(String::len).max() else {
         return Vec::new();
-    }
+    };
+    let mut prefix = String::new();
     for path in paths() {
-        // Every folder the path lies in may be a job.
-        let folders = path.match_indices('/').map(|(i, _)| &path[..i.max(1)]);
-        for root in std::iter::once("").chain(folders) {
-            if is_job_file(root, path)
-                && let Some(job) = jobs.get_mut(root)
-            {
-                job.files.push(path.to_owned());
+        // Only look up the prefix when a job folder follows it.
+        let name = path.trim_start_matches("./");
+        let mut start = 0;
+        for (end, _) in name.match_indices('/') {
+            if start > longest {
+                break;
             }
+            if job_folder(&name[start..end]) {
+                name[..start].clone_into(&mut prefix);
+                prefix.make_ascii_lowercase();
+                if let Some(job) = jobs.get_mut(&prefix) {
+                    job.files.push(path.to_owned());
+                }
+            }
+            start = end + 1;
         }
     }
-    jobs.into_values().collect()
+    let mut jobs: Vec<_> = jobs.into_values().collect();
+    jobs.sort_unstable_by(|a, b| a.root.cmp(&b.root));
+    jobs
 }
 
 /// Whether a file belongs to the job in the folder `root` ([`JobFiles::root`]), by its path: it
 /// lies in `matrix`, `misc`, `steps`, `symbols` or `fonts`, in any case of letters. True also for a file that a job does
 /// not have yet, so a program can tell which new files change it.
 pub fn is_job_file(root: &str, path: &str) -> bool {
-    let inside = match root {
-        "" => Some(path),
-        "/" => path.strip_prefix('/'),
-        _ => path.strip_prefix(root).and_then(|p| p.strip_prefix('/')),
+    job_path(root, path).is_some()
+}
+
+fn job_folder(name: &str) -> bool {
+    JOB_FOLDERS.iter().any(|dir| name.eq_ignore_ascii_case(dir))
+}
+
+/// The path inside a job, with the same prefix rules for discovery, reloads and reads.
+fn job_path<'a>(root: &str, path: &'a str) -> Option<&'a str> {
+    let root = root_key(root);
+    let path = path.trim_start_matches("./");
+    let (prefix, rest) = path.split_at_checked(root.len())?;
+    if !prefix.eq_ignore_ascii_case(root) {
+        return None;
+    }
+    let relative = match root {
+        "" | "/" => rest,
+        _ => rest.strip_prefix('/')?,
     };
-    inside
-        .and_then(|p| p.split_once('/'))
-        .is_some_and(|(dir, _)| {
-            JOB_FOLDERS
-                .iter()
-                .any(|folder| dir.eq_ignore_ascii_case(folder))
-        })
+    let (dir, _) = relative.split_once('/')?;
+    job_folder(dir).then_some(relative)
 }
 
 /// Whether a file name looks like an ODB++ archive by its extension: `.tgz`, `.tar.gz`,
@@ -551,23 +573,23 @@ pub(crate) struct Job<'a> {
 /// The folder that the job with this matrix is in, normalized and as written: empty or ending
 /// with `/`.
 fn root_of(path: &str) -> Option<(String, String)> {
-    let written = matrix_root(path)?.replace('\\', "/");
+    let written = slashes(matrix_root(path)?);
     let written = written.trim_start_matches("./");
     Some((written.to_ascii_lowercase(), written.to_owned()))
 }
 
 /// Compare folder names with or without a final slash. A lone dot selects the current folder.
 fn root_key(path: &str) -> &str {
-    match path {
+    match path.trim_start_matches("./") {
         "." => "",
         "/" => "/",
-        _ => path.trim_end_matches('/'),
+        root => root.trim_end_matches('/'),
     }
 }
 
 /// A folder as [`root_of`] gives it, for a message.
 fn folder(root: &str) -> &str {
-    match root.trim_end_matches('/') {
+    match root_key(root) {
         "" => "the top folder",
         name => name,
     }
@@ -593,21 +615,19 @@ impl<'a> Job<'a> {
         root: Option<&str>,
         costs: Costs,
     ) -> Result<Self, Error> {
-        let mut seen = HashSet::new();
-        let roots: Vec<(String, String)> = files
-            .clone()
-            .filter_map(|(path, _)| root_of(path))
-            .filter(|(root, _)| seen.insert(root.clone()))
-            .collect();
+        let roots = files.clone().filter_map(|(path, _)| root_of(path));
         let mut warnings = Warnings::default();
         let root = if let Some(wanted) = root {
-            let wanted = wanted.replace('\\', "/").to_ascii_lowercase();
-            let wanted = root_key(wanted.trim_start_matches("./"));
+            let wanted = slashes(wanted);
+            let wanted = root_key(&wanted);
             roots
-                .into_iter()
                 .map(|(root, _)| root)
-                .find(|root| root_key(root) == wanted)
+                .find(|root| root_key(root).eq_ignore_ascii_case(wanted))
         } else {
+            let mut seen = HashSet::new();
+            let roots: Vec<_> = roots
+                .filter(|(root, _)| seen.insert(root.clone()))
+                .collect();
             let first = roots.iter().min_by_key(|(root, _)| root.len()).cloned();
             first.map(|(root, written)| {
                 let others: Vec<&str> = roots
@@ -634,19 +654,21 @@ impl<'a> Job<'a> {
         .ok_or(Error::NotAJob)?;
         let mut map: BTreeMap<String, (Contents<'a>, bool)> = BTreeMap::new();
         for (path, contents) in files {
-            let (p, packed) = normalize(path);
-            let Some(rel) = p.strip_prefix(&root).filter(|rel| is_job_file("", rel)) else {
+            let path = slashes(path);
+            let Some(rel) = job_path(&root, &path) else {
                 continue;
             };
-            // A plain file wins over a compressed one of the same name. For
-            // equally ranked matrix aliases keep the first, as find_jobs does.
-            match map.get(rel) {
-                Some((_, false)) if packed => {}
-                Some((_, was_packed)) if rel == "matrix/matrix" && *was_packed == packed => {}
-                _ => {
-                    map.insert(rel.to_owned(), (contents, packed));
-                }
-            }
+            let stem = packed_stem(rel);
+            let key = stem.unwrap_or(rel).to_ascii_lowercase();
+            // Resolve aliases like the matrix in find_jobs, so a later layer
+            // cannot replace the one that accompanied the selected matrix.
+            map.entry(key)
+                .and_modify(|entry| {
+                    if entry.1 && stem.is_none() {
+                        *entry = (contents, false);
+                    }
+                })
+                .or_insert((contents, stem.is_some()));
         }
         let sizes = map.values().map(|(contents, _)| match contents {
             Contents::Zipped(file) => file.size,

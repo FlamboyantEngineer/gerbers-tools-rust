@@ -303,7 +303,7 @@ pub fn find_jobs(paths: &[impl AsRef<str>]) -> Vec<JobFiles> {
         if !is_job_file(root, matrix) {
             continue;
         }
-        let key = prefix.trim_start_matches("./").to_ascii_lowercase();
+        let key = root_key(root).to_ascii_lowercase();
         let job = jobs.entry(key).or_insert_with(|| JobFiles {
             root: root.to_owned(),
             matrix: matrix.to_owned(),
@@ -320,18 +320,19 @@ pub fn find_jobs(paths: &[impl AsRef<str>]) -> Vec<JobFiles> {
     let mut prefix = String::new();
     for path in paths() {
         // Only look up the prefix when a job folder follows it.
-        let name = path.trim_start_matches("./");
+        let name = undotted(path);
         let mut start = 0;
         for (end, _) in name.match_indices('/') {
-            if start > longest {
-                break;
-            }
             if job_folder(&name[start..end]) {
-                name[..start].clone_into(&mut prefix);
+                root_key(&name[..start]).clone_into(&mut prefix);
                 prefix.make_ascii_lowercase();
                 if let Some(job) = jobs.get_mut(&prefix) {
                     job.files.push(path.to_owned());
                 }
+            }
+            // Empty segments can still belong to the separator after the longest root.
+            if end > longest && end != start {
+                break;
             }
             start = end + 1;
         }
@@ -352,18 +353,42 @@ fn job_folder(name: &str) -> bool {
     JOB_FOLDERS.iter().any(|dir| name.eq_ignore_ascii_case(dir))
 }
 
-/// The path inside a job, with the same prefix rules for discovery, reloads and reads.
-fn job_path<'a>(root: &str, path: &'a str) -> Option<&'a str> {
+/// A repeated separator after a leading dot still names a relative path.
+fn undotted(mut path: &str) -> &str {
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest.trim_start_matches('/');
+    }
+    path
+}
+
+/// Keep the filesystem root distinct from the current folder, even with extra slashes.
+fn root_key(path: &str) -> &str {
+    let root = undotted(path);
+    match root.trim_end_matches('/') {
+        "" if root.starts_with('/') => "/",
+        "." => "",
+        name => name,
+    }
+}
+
+/// Accept extra separators only at the job boundary. Names inside the job
+/// still have to match the layout of the format.
+fn inside_root<'a>(root: &str, path: &'a str) -> Option<&'a str> {
     let root = root_key(root);
-    let path = path.trim_start_matches("./");
+    let path = undotted(path);
     let (prefix, rest) = path.split_at_checked(root.len())?;
     if !prefix.eq_ignore_ascii_case(root) {
         return None;
     }
-    let relative = match root {
-        "" | "/" => rest,
-        _ => rest.strip_prefix('/')?,
-    };
+    Some(match root {
+        "" => rest,
+        "/" => rest.trim_start_matches('/'),
+        _ => rest.strip_prefix('/')?.trim_start_matches('/'),
+    })
+}
+
+fn job_path<'a>(root: &str, path: &'a str) -> Option<&'a str> {
+    let relative = inside_root(root, path)?;
     let (dir, _) = relative.split_once('/')?;
     job_folder(dir).then_some(relative)
 }
@@ -570,21 +595,16 @@ pub(crate) struct Job<'a> {
     damage: RefCell<Option<Error>>,
 }
 
-/// The folder that the job with this matrix is in, normalized and as written: empty or ending
-/// with `/`.
+/// The normalized prefix ends with a single slash for nonempty roots so that
+/// `keeps` compares whole folders. Retain the original case for diagnostics.
 fn root_of(path: &str) -> Option<(String, String)> {
     let written = slashes(matrix_root(path)?);
-    let written = written.trim_start_matches("./");
-    Some((written.to_ascii_lowercase(), written.to_owned()))
-}
-
-/// Compare folder names with or without a final slash. A lone dot selects the current folder.
-fn root_key(path: &str) -> &str {
-    match path.trim_start_matches("./") {
-        "." => "",
-        "/" => "/",
-        root => root.trim_end_matches('/'),
+    let name = root_key(&written);
+    let mut prefix = name.to_ascii_lowercase();
+    if !matches!(name, "" | "/") {
+        prefix.push('/');
     }
+    Some((prefix, name.to_owned()))
 }
 
 /// A folder as [`root_of`] gives it, for a message.
@@ -598,7 +618,7 @@ fn folder(root: &str) -> &str {
 /// Whether the job in the folder `root` keeps the folder `other` in one of its own, such as an
 /// older job in `user`.
 fn keeps(root: &str, other: &str) -> bool {
-    let folder = other.strip_prefix(root).and_then(|p| p.split_once('/'));
+    let folder = inside_root(root, other).and_then(|p| p.split_once('/'));
     folder.is_some_and(|(dir, _)| JOB_FOLDERS.contains(&dir) || matches!(dir, "user" | "input"))
 }
 

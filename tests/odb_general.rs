@@ -390,6 +390,42 @@ fn a_job_keeps_its_layers_across_root_spellings() {
     assert_eq!(opened.read, [names[3].as_str(), &names[1], &names[2]]);
 }
 
+/// GT-ODB-1.1, 1.6, 1.9. Extra separators at the job boundary leave the
+/// matrix and layers together, with their original names for a source.
+#[test]
+fn repeated_separators_after_the_job_folder_keep_one_board() {
+    let mut files = small(2);
+    files[0].0 = "j//matrix/matrix".to_owned();
+    files[2].0 = "j///steps/pcb/layers/top/features".to_owned();
+    files.push(("J/matrix/matrix.Z".to_owned(), String::new()));
+    let bytes = zip(&files, "");
+    let mut options = Options::default();
+    let names = archive::entry_names("fab.zip", &bytes, &options.limits).unwrap();
+    let jobs = odb::find_jobs(&names);
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    assert_eq!(job.matrix, names[0]);
+    assert_eq!(job.files, names);
+    assert!(job.files.iter().all(|p| odb::is_job_file(&job.root, p)));
+    assert!(!odb::is_job_file(&job.root, "j2//steps/pcb/profile"));
+
+    let packed = odb::read_archive("fab.zip", &bytes, &options).unwrap();
+    assert_eq!(board(&packed).graphics.len(), 3);
+    assert_eq!(count(&packed, "odb.job.several"), 0);
+    options.root = Some("J/".to_owned());
+    assert_eq!(
+        odb::read_files("fab.zip", &as_files(&files), &options).unwrap(),
+        packed
+    );
+    let mut source: BTreeMap<_, _> = files
+        .into_iter()
+        .map(|(p, d)| (p, d.into_bytes()))
+        .collect();
+    let opened = odb::open_job("fab.zip", job, &mut source, &options).unwrap();
+    assert_eq!(opened.design, packed);
+    assert_eq!(opened.read.len(), 3);
+}
+
 /// GT-ODB-1.6, 1.9: an absolute root must never select the current folder or vice versa.
 #[test]
 fn an_archive_can_hold_both_absolute_and_relative_jobs() {

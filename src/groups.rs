@@ -14,8 +14,7 @@ use ecad_model::{Design, Diagnostic};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
-use std::io;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 /// One board's ordered fabrication sources, with their paths as the caller spells them.
 /// [`group_files`] makes them; give one to [`open_group`], or load [`GerberGroup::documents`] in
@@ -157,26 +156,28 @@ fn is_drill_file(path: &str) -> bool {
 /// can end in several words that are no part of the name (`amp-PTH-1-2`,
 /// `amp-RoundHoles-Plated`), or in digits that are (`amp_1_2`): the artwork beside it decides.
 /// The name is empty when nothing but a layer is named (`copper_top`, `drill_1_16`).
-fn board_names(path: &str) -> Vec<&str> {
+fn board_names(path: &str) -> impl Iterator<Item = &str> {
     let first = board_name_of_layer(path);
-    let mut names = vec![first];
-    if is_drill_like(path) {
-        let mut name = first;
-        loop {
-            let pair = strip_layer_pair(name);
-            let shorter = if pair == name {
-                strip_drill_word(name)
-            } else {
-                pair
-            };
-            if shorter == name {
-                break;
-            }
-            names.push(shorter);
-            name = shorter;
+    // A suffix such as -PTH may be part of the board name itself. Consider
+    // that spelling before taking off the first drill word.
+    let exact = file_name(path)
+        .rsplit_once('.')
+        .filter(|(stem, ext)| *stem != first && is_drill_extension(ext))
+        .map(|(stem, _)| stem);
+    let drill = is_drill_like(path);
+    let shorter = std::iter::successors(Some(first), move |&name| {
+        if !drill {
+            return None;
         }
-    }
-    names
+        let pair = strip_layer_pair(name);
+        let next = if pair == name {
+            strip_drill_word(name)
+        } else {
+            pair
+        };
+        (next != name).then_some(next)
+    });
+    exact.into_iter().chain(shorter)
 }
 
 /// `name` without a last word that says what a drill file holds.
@@ -198,7 +199,7 @@ fn strip_drill_word(name: &str) -> &str {
 
 /// The board name of a file that is not matched against artwork.
 fn board_name(path: &str) -> &str {
-    board_names(path).pop().unwrap_or_default()
+    board_names(path).last().unwrap_or_default()
 }
 
 /// The board names of artwork (not drill files or maps) by folder, lowercase.
@@ -212,13 +213,15 @@ fn artwork_names<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<(&'a str,
 /// The first of a file's [`board_names`] that `known` accepts, given in lower case, else the
 /// shortest.
 fn matched_name(path: &str, known: impl Fn(&str) -> bool) -> &str {
-    let names = board_names(path);
-    names
-        .iter()
-        .copied()
-        .find(|n| known(&n.to_lowercase()))
-        .or(names.last().copied())
-        .unwrap_or_default()
+    let mut names = board_names(path);
+    let mut name = names.next().unwrap_or_default();
+    for shorter in names {
+        if known(&name.to_lowercase()) {
+            break;
+        }
+        name = shorter;
+    }
+    name
 }
 
 /// The file name without the last part that names a layer; empty when the whole name does.
@@ -264,12 +267,7 @@ fn board_name_of_layer(path: &str) -> &str {
     }
     if last == "drl" {
         // KiCad's Gerber drill files: `<board>-PTH-drl`, `<board>-NPTH-drl`, or a layer pair.
-        return head
-            .rsplit_once(SEP)
-            .filter(|(s, k)| {
-                !s.is_empty() && (k.eq_ignore_ascii_case("pth") || k.eq_ignore_ascii_case("npth"))
-            })
-            .map_or(head, |(s, _)| s);
+        return head;
     }
     if matches!(
         last.as_str(),
@@ -279,7 +277,12 @@ fn board_name_of_layer(path: &str) -> &str {
     }
     let shorter = strip_drill_word(stem);
     if shorter != stem {
-        return shorter;
+        // A copper or mask extension already tells us what layer this is.
+        return if is_board_image_extension(ext(path)) {
+            stem
+        } else {
+            shorter
+        };
     }
     let Some((base, prev)) = head.rsplit_once(SEP).filter(|(s, _)| !s.is_empty()) else {
         return stem;
@@ -293,15 +296,10 @@ fn board_name_of_layer(path: &str) -> &str {
             | "courtyard" | "adhes" | "adhesive",
         ) if layer => base,
         ("edge", "cuts")
+        | ("drl", "map")
         | ("user", "drawings" | "comments" | "eco1" | "eco2")
         | ("dwgs" | "cmts" | "eco1" | "eco2", "user") => base,
         ("user", n) if digits(n) => base,
-        ("drl", "map") => base
-            .rsplit_once(SEP)
-            .filter(|(s, k)| {
-                !s.is_empty() && (k.eq_ignore_ascii_case("pth") || k.eq_ignore_ascii_case("npth"))
-            })
-            .map_or(base, |(s, _)| s),
         _ => stem,
     }
 }
@@ -319,7 +317,11 @@ struct Sources<'a> {
     companion_dirs: BTreeMap<&'a str, &'a str>,
 }
 impl<'a> Sources<'a> {
-    fn new(paths: impl Iterator<Item = &'a str> + Clone, with_jobs: bool) -> Self {
+    fn new(
+        paths: impl Iterator<Item = &'a str> + Clone,
+        with_jobs: bool,
+        allow_text_drill: impl Fn(&str) -> bool,
+    ) -> Self {
         let mut sources = Self::default();
         let artwork = artwork_names(paths.clone());
         let mut gerbers = BTreeMap::new();
@@ -352,9 +354,8 @@ impl<'a> Sources<'a> {
             is_fabrication(p)
                 || e.eq_ignore_ascii_case("txt")
                     && (sources.companion_dirs.contains_key(p)
-                        || board_names(p)
-                            .iter()
-                            .any(|n| artwork.contains(&(folder(p), n.to_lowercase()))))
+                        || board_names(p).any(|n| artwork.contains(&(folder(p), n.to_lowercase()))))
+                    && allow_text_drill(p)
         };
         for (at, path) in paths.enumerate().filter(|(_, p)| !is_job(p)) {
             if with_jobs && let Entry::Vacant(place) = sources.all.entry(path) {
@@ -576,6 +577,17 @@ impl<'a> Companions<'a> {
 /// assert_eq!(groups[1].name, "psu");
 /// ```
 pub fn group_files<P: AsRef<str>>(paths: &[P], source: &mut dyn SourceFiles) -> Vec<GerberGroup> {
+    group_files_with(paths, source, |_| true)
+}
+
+/// Like [`group_files`], letting the caller rule out a known non-drill file
+/// when a `.txt` name matches artwork. The predicate sees the original path.
+/// An explicit file function in a job still takes precedence.
+pub fn group_files_with<P: AsRef<str>>(
+    paths: &[P],
+    source: &mut dyn SourceFiles,
+    allow_text_drill: impl Fn(&str) -> bool,
+) -> Vec<GerberGroup> {
     // A manifest may name any file. Without one, leave unrelated paths out of the indexes.
     let names = || {
         paths
@@ -597,7 +609,9 @@ pub fn group_files<P: AsRef<str>>(paths: &[P], source: &mut dyn SourceFiles) -> 
             spelled.entry(plain(path)).or_insert(path);
         }
     }
-    let sources = Sources::new(spelled.keys().map(AsRef::as_ref), with_jobs);
+    let sources = Sources::new(spelled.keys().map(AsRef::as_ref), with_jobs, |p| {
+        allow_text_drill(spelled[p])
+    });
     let mut groups = Vec::new();
     let mut claimed = BTreeSet::new();
     let mut jobs = Vec::new();
@@ -743,27 +757,19 @@ pub fn read_group<'a, F>(files: &[F]) -> Result<Design, Error>
 where
     F: Copy + Into<SourceBytes<'a>>,
 {
-    let mut held = Held(files.iter().map(|&f| f.into()).collect());
-    let documents: Vec<String> = held.0.iter().map(|f| f.name.to_owned()).collect();
-    let group = GerberGroup {
-        path: String::new(),
-        name: String::new(),
-        documents,
-    };
-    open_group_with(&group, &mut held, &SetOptions::default()).map(|set| set.design)
-}
-
-/// Each file is given once. In document order the next read takes the front
-/// without shifting all the remaining files.
-struct Held<'a>(VecDeque<SourceBytes<'a>>);
-
-impl SourceFiles for Held<'_> {
-    fn read(&mut self, path: &str) -> io::Result<Option<Cow<'_, [u8]>>> {
-        let at = self.0.iter().position(|f| f.name == path);
-        Ok(at
-            .and_then(|at| self.0.remove(at))
-            .map(|f| Cow::Borrowed(f.data)))
+    // A job can list its layers in any order. The plan already has their
+    // original indices, including the first spelling of an aliased file.
+    let files: Vec<SourceBytes<'_>> = files.iter().copied().map(Into::into).collect();
+    let paths: Vec<_> = files.iter().map(|f| plain(f.name)).collect();
+    let first = files.first().map(|f| f.data).unwrap_or_default();
+    let plan = plan(&paths, first)?;
+    let options = SetOptions::default();
+    let mut set = SetReader::new(plan.name, &options);
+    for file in &plan.files {
+        let source = files[file.at];
+        file.add(&mut set, source.name, source.data);
     }
+    Ok(plan.finish(set).design)
 }
 
 /// Reads one [`GerberGroup`] from a source of files. Its documents are read one after another,
@@ -810,7 +816,6 @@ pub fn open_group_with(
     let mut source = Tracked::new(source);
     let documents = &group.documents;
     let paths: Vec<_> = documents.iter().map(|p| plain(p)).collect();
-    let paths: Vec<&str> = paths.iter().map(AsRef::as_ref).collect();
     let plan = match paths.first() {
         Some(first) if is_job(first) => {
             with_file(&mut source, &documents[0], |job| plan(&paths, job))?
@@ -821,26 +826,19 @@ pub fn open_group_with(
     let mut failed = Vec::new();
     for file in &plan.files {
         let path = documents[file.at].as_str();
-        let input = InputFile {
-            name: file.name,
-            path,
-            job: file.job.as_ref(),
-        };
-        let read = with_file(&mut source, path, |data| {
-            set.budget.allow(data.len());
-            set.add(input, data);
-        });
+        let read = with_file(&mut source, path, |data| file.add(&mut set, path, data));
         failed.extend(read.err());
     }
     if failed.len() == plan.files.len() {
         return Err(Error::Unreadable(failed));
     }
-    let mut set = set.finish(&plan.job);
-    let problems = &mut set.design.diagnostics;
-    report_missing(problems, plan.name, &plan.missing);
-    problems.extend(failed.into_iter().map(|fault| {
-        Diagnostic::error("gerber.layers.unreadable-file", fault.to_string()).in_file(fault.path)
-    }));
+    let mut set = plan.finish(set);
+    set.design
+        .diagnostics
+        .extend(failed.into_iter().map(|fault| {
+            Diagnostic::error("gerber.layers.unreadable-file", fault.to_string())
+                .in_file(fault.path)
+        }));
     let Loaded {
         design,
         read,
@@ -891,6 +889,18 @@ struct Planned<'a> {
     job: Option<JobFile>,
 }
 
+impl Planned<'_> {
+    fn add<'a>(&'a self, set: &mut SetReader<'a>, path: &'a str, data: &[u8]) {
+        let input = InputFile {
+            name: self.name,
+            path,
+            job: self.job.as_ref(),
+        };
+        set.budget.allow(data.len());
+        set.add(input, data);
+    }
+}
+
 /// What of a group is read, in order.
 struct Plan<'a> {
     name: &'a str,
@@ -899,10 +909,18 @@ struct Plan<'a> {
     job: Job,
 }
 
+impl Plan<'_> {
+    fn finish(&self, set: SetReader<'_>) -> SetRead {
+        let mut result = set.finish(&self.job);
+        report_missing(&mut result.design.diagnostics, self.name, &self.missing);
+        result
+    }
+}
+
 /// Plans the reading of the documents `paths`. `first` is what the first one holds; only a job
 /// file is looked into.
-fn plan<'a>(paths: &[&'a str], first: &[u8]) -> Result<Plan<'a>, Error> {
-    let Some(&head) = paths.first() else {
+fn plan<'a>(paths: &'a [Cow<'_, str>], first: &[u8]) -> Result<Plan<'a>, Error> {
+    let Some(head) = paths.first() else {
         return Err(Error::NoFiles);
     };
     if paths[1..].iter().any(|p| is_job(p)) {
@@ -922,7 +940,7 @@ fn plan<'a>(paths: &[&'a str], first: &[u8]) -> Result<Plan<'a>, Error> {
             job: Job::default(),
         });
     }
-    let sources = Sources::new(paths.iter().copied(), true);
+    let sources = Sources::new(paths.iter().map(AsRef::as_ref), true, |_| true);
     let mut listed = manifest(head, first, &sources)?;
     let unlisted = sources
         .paths

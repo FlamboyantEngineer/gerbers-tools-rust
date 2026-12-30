@@ -121,7 +121,9 @@ pub use netlist::{
 };
 pub use warning::Warning;
 
-pub use groups::{GerberGroup, group_files, open_group, open_group_with, read_group};
+pub use groups::{
+    GerberGroup, group_files, group_files_with, open_group, open_group_with, read_group,
+};
 pub use layers::{FileKind, FileRole, identify, identify_bytes, role_of_name};
 pub use set::{
     DeclaredBoard, FileHint, FileReport, Limits, ProfileReport, ProfileSource, SetOptions, SetRead,

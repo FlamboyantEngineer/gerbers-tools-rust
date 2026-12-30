@@ -2201,26 +2201,30 @@ fn emit(
     let clear = item.negative;
     let job = symbols.job;
     let id = || feature_id(item, &job.quota);
+    let stroked = |shape, width| Graphic {
+        layer,
+        shape,
+        stroke: Stroke {
+            width,
+            ..Stroke::default()
+        },
+        filled: false,
+        component: None,
+        net,
+        clear,
+        keepout: None,
+        id: id(),
+    };
     match &item.kind {
         Kind::Line { start, end, symbol } => {
             match Symbols::std(f, *symbol).and_then(Std::line_width) {
-                Some((w, false)) => board.graphics.push(Graphic {
-                    layer,
-                    shape: Shape::Line {
+                Some((w, false)) => board.graphics.push(stroked(
+                    Shape::Line {
                         start: *start,
                         end: *end,
                     },
-                    stroke: Stroke {
-                        width: w,
-                        ..Stroke::default()
-                    },
-                    filled: false,
-                    component: None,
-                    net,
-                    clear,
-                    keepout: None,
-                    id: id(),
-                }),
+                    w,
+                )),
                 Some((w, true)) => {
                     let p = stroke_outline(*start, *end, w, true);
                     board.graphics.push(Graphic {
@@ -2242,20 +2246,9 @@ fn emit(
                 warn_line_symbol(f, *symbol, warnings);
                 return;
             };
-            board.graphics.push(Graphic {
-                layer,
-                shape: arc_shape(*start, *end, *center, *cw),
-                stroke: Stroke {
-                    width: w,
-                    ..Stroke::default()
-                },
-                filled: false,
-                component: None,
-                net,
-                clear,
-                keepout: None,
-                id: id(),
-            });
+            board
+                .graphics
+                .push(stroked(arc_shape(*start, *end, *center, *cw), w));
         }
         Kind::Pad {
             at, symbol, orient, ..

@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
+use ecad_model::files::Loaded;
 use ecad_model::layer::{Layer, Side, StackMaterial};
 use gerber_tools::{Error, GerberGroup, JobProblem, SourceFile, group_files, job};
 use gerber_tools::{open_group, read_group};
@@ -48,6 +49,21 @@ fn absolute_dotted_and_windows_paths_make_groups() {
     assert_eq!(groups[0].documents, ["./amp.gtl"]);
 }
 
+fn open_both(entries: &[(&str, &str)]) -> Loaded {
+    let group = GerberGroup {
+        path: entries[0].0.to_owned(),
+        name: "amp".to_owned(),
+        documents: entries.iter().map(|(name, _)| (*name).to_owned()).collect(),
+    };
+    let opened = open_group(&group, &mut files(entries)).unwrap();
+    let stored: Vec<_> = entries
+        .iter()
+        .map(|&(name, text)| SourceFile { name, text })
+        .collect();
+    assert_eq!(read_group(&stored).unwrap(), opened.design);
+    opened
+}
+
 /// GT-GROUP-1.1, 3.2, 4.3: a manifest resolves one path to its first spelling,
 /// while two loose documents with the same name are both read.
 #[test]
@@ -60,21 +76,32 @@ fn a_manifest_uses_the_first_spelling_in_memory_and_from_a_source() {
         (r"fab\.\top.gtl", FLASH),
         ("fab/top.gtl", "M02*"),
     ];
-    let mut source = files(&entries);
-    let group = GerberGroup {
-        path: entries[0].0.to_owned(),
-        name: "amp".to_owned(),
-        documents: entries.iter().map(|(name, _)| (*name).to_owned()).collect(),
-    };
-    let opened = open_group(&group, &mut source).unwrap();
+    let opened = open_both(&entries);
     assert_eq!(opened.read, [entries[0].0, entries[1].0]);
-    let stored = entries.map(|(name, text)| SourceFile { name, text });
-    let design = read_group(&stored).unwrap();
-    assert_eq!(design, opened.design);
-    assert_eq!(design.board.unwrap().graphics.len(), 1);
+    assert_eq!(opened.design.board.unwrap().graphics.len(), 1);
 
-    let loose = read_group(&[stored[1], stored[1]]).unwrap();
+    let (name, text) = entries[1];
+    let loose = read_group(&[SourceFile { name, text }; 2]).unwrap();
     assert_eq!(loose.board.unwrap().graphics.len(), 2);
+}
+
+/// GT-GROUP-4.1, 4.3: the manifest orders its layers, with the first copy of each path.
+#[test]
+fn in_memory_files_follow_the_job_even_when_given_in_reverse() {
+    let job =
+        r#"{"FilesAttributes":[{"Path":"amp.gtl"},{"Path":"amp.gbl"},{"Path":"missing.gto"}]}"#;
+    let entries = [
+        ("amp.gbrjob", job),
+        ("amp.gbl", "M02*"),
+        ("./amp.gtl", FLASH),
+        ("amp.gtl", "M02*"),
+    ];
+    let opened = open_both(&entries);
+    assert_eq!(opened.missing, ["missing.gto"]);
+    let board = opened.design.board.unwrap();
+    assert_eq!(board.layers[0].layer, Layer::TOP_COPPER);
+    assert_eq!(board.graphics.len(), 1);
+    assert_eq!(board.graphics[0].layer, Layer::TOP_COPPER);
 }
 
 /// GT-GROUP-1.1, GT-GROUP-3.3: artwork and drills in separate roots stay separate.

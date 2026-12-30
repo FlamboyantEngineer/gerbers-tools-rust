@@ -6,51 +6,13 @@ use std::fmt::Write as _;
 use ecad_model::board::{Ipc4761, ViaMask};
 use ecad_model::layer::{Layer, Side};
 use ecad_model::ratsnest::Ratsnest;
-use ecad_model::{Board, Design, Point};
+use ecad_model::{Design, Point};
 use gerber_tools::Error;
-use gerber_tools::odb::{self, OdbFile, Options, Step, archive};
+use gerber_tools::odb::{self, Options, Step, archive};
 
-const PROFILE: &str = "UNITS=MM\nS P 0\nOB 0 0 I\nOS 0 10\nOS 10 10\nOS 10 0\nOS 0 0\nOE\nSE\n";
-
-/// The files of a job in the folder `j`: the matrix `rows` (name, type, more fields), the files
-/// `extra` of its step, and an outline of 10 by 10 mm.
-fn job(rows: &[(&str, &str, &str)], extra: &[(&str, &str)]) -> Vec<(String, String)> {
-    let mut matrix = "STEP {\nCOL=1\nNAME=PCB\n}\n".to_owned();
-    for (i, (name, kind, more)) in rows.iter().enumerate() {
-        let row = i + 1;
-        write!(
-            matrix,
-            "LAYER {{\nROW={row}\nCONTEXT=BOARD\nTYPE={kind}\nNAME={name}\n{more}\n}}\n"
-        )
-        .unwrap();
-    }
-    let mut files = vec![
-        ("j/matrix/matrix".to_owned(), matrix),
-        ("j/steps/pcb/profile".to_owned(), PROFILE.to_owned()),
-    ];
-    let step = extra.iter();
-    files.extend(step.map(|(p, d)| (format!("j/steps/pcb/{p}"), (*d).to_owned())));
-    files
-}
-
-fn as_files(files: &[(String, String)]) -> Vec<OdbFile<'_>> {
-    files
-        .iter()
-        .map(|(path, data)| OdbFile {
-            path,
-            data: data.as_bytes(),
-        })
-        .collect()
-}
-
-fn read(rows: &[(&str, &str, &str)], extra: &[(&str, &str)]) -> Design {
-    let files = job(rows, extra);
-    odb::read_files("j", &as_files(&files), &Options::default()).unwrap()
-}
-
-fn board(d: &Design) -> &Board {
-    d.board.as_ref().unwrap()
-}
+#[path = "support/odb_job.rs"]
+mod odb_job;
+use odb_job::{PROFILE, as_files, board, job, read};
 
 fn count(d: &Design, code: &str) -> usize {
     d.diagnostics.iter().filter(|x| x.code == code).count()
@@ -342,6 +304,27 @@ fn the_other_jobs_of_an_archive_are_named() {
     assert_eq!(read(Some("revc")).unwrap_err(), Error::NotAJob);
 }
 
+/// Check that the unpacked job and the files opened on demand agree with the archive.
+#[track_caller]
+fn check_sources(
+    files: Vec<(String, String)>,
+    job: &odb::JobFiles,
+    options: &Options,
+    packed: &Design,
+) -> Vec<String> {
+    assert_eq!(
+        odb::read_files("fab.zip", &as_files(&files), options).unwrap(),
+        *packed
+    );
+    let mut source: BTreeMap<_, _> = files
+        .into_iter()
+        .map(|(p, d)| (p, d.into_bytes()))
+        .collect();
+    let opened = odb::open_job("fab.zip", job, &mut source, options).unwrap();
+    assert_eq!(opened.design, *packed);
+    opened.read
+}
+
 /// GT-ODB-1.1, 1.6, 1.9: discovering an unpacked archive and selecting a root in the ZIP
 /// must give the same board even when the writer varied the folder spelling.
 #[test]
@@ -377,17 +360,8 @@ fn a_job_keeps_its_layers_across_root_spellings() {
     options.root = Some(job.root.clone());
     let packed = odb::read_archive("fab.zip", &bytes, &options).unwrap();
     assert_eq!(board(&packed).graphics.len(), 3);
-    assert_eq!(
-        odb::read_files("fab.zip", &as_files(&files), &options).unwrap(),
-        packed
-    );
-    let mut source: BTreeMap<_, _> = files
-        .into_iter()
-        .map(|(p, d)| (p, d.into_bytes()))
-        .collect();
-    let opened = odb::open_job("fab.zip", job, &mut source, &options).unwrap();
-    assert_eq!(opened.design, packed);
-    assert_eq!(opened.read, [names[3].as_str(), &names[1], &names[2]]);
+    let read = check_sources(files, job, &options, &packed);
+    assert_eq!(read, [names[3].as_str(), &names[1], &names[2]]);
 }
 
 /// GT-ODB-1.1, 1.6, 1.9. Extra separators at the job boundary leave the
@@ -413,17 +387,8 @@ fn repeated_separators_after_the_job_folder_keep_one_board() {
     assert_eq!(board(&packed).graphics.len(), 3);
     assert_eq!(count(&packed, "odb.job.several"), 0);
     options.root = Some("J/".to_owned());
-    assert_eq!(
-        odb::read_files("fab.zip", &as_files(&files), &options).unwrap(),
-        packed
-    );
-    let mut source: BTreeMap<_, _> = files
-        .into_iter()
-        .map(|(p, d)| (p, d.into_bytes()))
-        .collect();
-    let opened = odb::open_job("fab.zip", job, &mut source, &options).unwrap();
-    assert_eq!(opened.design, packed);
-    assert_eq!(opened.read.len(), 3);
+    let read = check_sources(files, job, &options, &packed);
+    assert_eq!(read.len(), 3);
 }
 
 /// GT-ODB-1.6, 1.9: an absolute root must never select the current folder or vice versa.

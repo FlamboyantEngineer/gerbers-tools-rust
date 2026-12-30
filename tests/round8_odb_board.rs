@@ -6,24 +6,17 @@ use std::time::{Duration, Instant};
 use ecad_model::board::{PadKind, PadShape};
 use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, LayerSpan, Side};
-use ecad_model::{Board, Design, Severity};
+use ecad_model::{Design, Severity};
 use gerber_tools::Error;
 use gerber_tools::odb::{self, OdbFile, Options};
 
-type Rows<'a> = &'a [(&'a str, &'a str, &'a str)];
+#[path = "support/four_layer.rs"]
+mod four_layer;
+#[path = "support/odb_job.rs"]
+mod odb_job;
+use four_layer::{FOUR, found};
+use odb_job::{Rows, board, read};
 
-/// Component layer, four coppers with dielectrics between them, and a through drill.
-const FOUR: Rows<'static> = &[
-    ("COMP_+_TOP", "COMPONENT", ""),
-    ("TOP", "SIGNAL", ""),
-    ("D1", "DIELECTRIC", ""),
-    ("L2", "SIGNAL", ""),
-    ("D2", "DIELECTRIC", ""),
-    ("L3", "SIGNAL", ""),
-    ("D3", "DIELECTRIC", ""),
-    ("BOT", "SIGNAL", ""),
-    ("DRILL", "DRILL", "START_NAME=TOP\nEND_NAME=BOT"),
-];
 const J1: (&str, &str) = (
     "layers/comp_+_top/components",
     "UNITS=MM\nCMP 0 5 5 0 N J1 X ;\nTOP 0 5 5 0 N 0 0 1\n",
@@ -34,62 +27,9 @@ const J1_ON_TOP: (&str, &str) = (
 );
 const LAYERS: [&str; 5] = ["top", "l2", "l3", "bot", "drill"];
 
-fn read_step(rows: Rows<'_>, extra: &[(&str, &str)], step: Option<&str>) -> Result<Design, Error> {
-    let mut matrix = "STEP {\nCOL=1\nNAME=PCB\n}\n".to_owned();
-    for (i, (name, kind, more)) in rows.iter().enumerate() {
-        write!(
-            matrix,
-            "LAYER {{\nROW={}\nCONTEXT=BOARD\nTYPE={kind}\nNAME={name}\n{more}\n}}\n",
-            i + 1
-        )
-        .unwrap();
-    }
-    let mut files = vec![
-        ("j/matrix/matrix".to_owned(), matrix),
-        (
-            "j/steps/pcb/profile".to_owned(),
-            "UNITS=MM\nS P 0\nOB 0 0 I\nOS 0 10\nOS 10 10\nOS 10 0\nOS 0 0\nOE\nSE\n".to_owned(),
-        ),
-    ];
-    for (path, text) in extra {
-        let path = match path.strip_prefix('/') {
-            Some(root) => format!("j/{root}"),
-            None => format!("j/steps/pcb/{path}"),
-        };
-        files.push((path, (*text).to_owned()));
-    }
-    let list: Vec<OdbFile<'_>> = files
-        .iter()
-        .map(|(path, data)| OdbFile {
-            path,
-            data: data.as_bytes(),
-        })
-        .collect();
-    let mut options = Options::default();
-    options.step = step.map(str::to_owned);
-    odb::read_files("j", &list, &options)
-}
-
-fn read(rows: Rows<'_>, extra: &[(&str, &str)]) -> Design {
-    read_step(rows, extra, None).unwrap()
-}
-
 /// A job whose top layer holds `features`.
 fn top(features: &str) -> Design {
     read(FOUR, &[("layers/top/features", features)])
-}
-
-fn board(d: &Design) -> &Board {
-    d.board.as_ref().unwrap()
-}
-
-/// The severity and messages of the diagnostics with `code`.
-fn found<'d>(d: &'d Design, code: &str) -> Vec<(Severity, &'d str)> {
-    d.diagnostics
-        .iter()
-        .filter(|x| x.code == code)
-        .map(|x| (x.severity, x.message.as_str()))
-        .collect()
 }
 
 fn on_top(d: &Design) -> Vec<&Shape> {
@@ -742,9 +682,16 @@ fn symbols_are_counted_by_feature() {
 /// GO8-19 (d)
 #[test]
 fn an_empty_step_name_is_an_error() {
+    let files = odb_job::job(FOUR, &[]);
+    let list = odb_job::as_files(&files);
+    let read_step = |step: &str| {
+        let mut options = Options::default();
+        options.step = Some(step.to_owned());
+        odb::read_files("j", &list, &options)
+    };
     for step in ["", "/", "pcb/layers", "nope"] {
-        let r = read_step(FOUR, &[], Some(step));
+        let r = read_step(step);
         assert!(matches!(r, Err(Error::MissingStep { .. })), "{step:?}");
     }
-    assert!(read_step(FOUR, &[], Some("pcb")).is_ok());
+    assert!(read_step("pcb").is_ok());
 }

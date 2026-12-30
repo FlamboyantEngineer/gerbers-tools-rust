@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use ecad_model::{Layer, Side};
-use gerber_tools::odb::{self, JobRead, OdbFile};
+use gerber_tools::odb::{self, JobRead};
 use gerber_tools::statistics::layers::{
     ArtworkCount, CountSource, DuplicatePosition, Extent, LayerCoverage, ResolvedCount,
     ResolvedCoverage,
@@ -17,6 +17,13 @@ use gerber_tools::{
     read_set_with,
 };
 
+#[path = "support/odb_files.rs"]
+mod odb_files;
+
+#[path = "support/gerber_set.rs"]
+mod gerber_set;
+use gerber_set::read;
+
 const HEAD: &str = "%FSLAX46Y46*%%MOMM*%%ADD10C,1*%D10*";
 const EMPTY: &str = "M02*";
 const PAD: &str = "X5000000Y5000000D03*M02*";
@@ -24,17 +31,6 @@ const PAD: &str = "X5000000Y5000000D03*M02*";
 /// A file with this function that draws `body`.
 fn art(function: &str, body: &str) -> String {
     format!("%TF.FileFunction,{function}*%{HEAD}{body}")
-}
-
-fn read(files: &[(&str, String)]) -> SetRead {
-    let files: Vec<_> = files
-        .iter()
-        .map(|(name, text)| SourceBytes {
-            name,
-            data: text.as_bytes(),
-        })
-        .collect();
-    read_set_with(&files, &SetOptions::default())
 }
 
 fn coverage(files: &[(&str, String)]) -> LayerCoverage {
@@ -280,13 +276,7 @@ fn job(rows: &[(&str, &str, &str)], files: &[(&str, &str)]) -> JobRead {
                 }),
         )
         .collect();
-    let files: Vec<OdbFile<'_>> = files
-        .iter()
-        .map(|(path, text)| OdbFile {
-            path,
-            data: text.as_bytes(),
-        })
-        .collect();
+    let files = odb_files::as_files(&files);
     odb::read_files_with("job", &files, &odb::Options::default()).unwrap()
 }
 

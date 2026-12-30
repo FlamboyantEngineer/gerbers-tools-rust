@@ -31,29 +31,34 @@ fn file(name: &str) -> String {
     std::fs::read_to_string(format!("{DIR}/{name}")).unwrap()
 }
 
-/// The board's three files plus `netlist` as `board.ipc`.
-fn board_with(netlist: &str) -> (Board, Vec<String>) {
-    let top = file("board-F_Cu.gbr");
+fn read_board(top: &str, netlist: &str) -> ecad_model::Design {
     let bottom = file("board-B_Cu.gbr");
     let drill = file("board-PTH.drl");
-    let d = read_set(&[
+    let files = [
+        ("board-F_Cu.gbr", top),
+        ("board-B_Cu.gbr", bottom.as_str()),
+        ("board-PTH.drl", drill.as_str()),
+        ("board.ipc", netlist),
+    ];
+    read_set(&files.map(|(name, text)| SourceFile { name, text }))
+}
+
+fn read_top(top: &str, ipc: &str) -> ecad_model::Design {
+    read_set(&[
         SourceFile {
-            name: "board-F_Cu.gbr",
-            text: &top,
+            name: "b.gtl",
+            text: top,
         },
         SourceFile {
-            name: "board-B_Cu.gbr",
-            text: &bottom,
+            name: "b.ipc",
+            text: ipc,
         },
-        SourceFile {
-            name: "board-PTH.drl",
-            text: &drill,
-        },
-        SourceFile {
-            name: "board.ipc",
-            text: netlist,
-        },
-    ]);
+    ])
+}
+
+/// The board's three files plus `netlist` as `board.ipc`.
+fn board_with(netlist: &str) -> (Board, Vec<String>) {
+    let d = read_board(&file("board-F_Cu.gbr"), netlist);
     let codes = d
         .diagnostics
         .iter()
@@ -254,18 +259,7 @@ fn a_clearance_separates_the_two_ends_of_a_single_trace() {
     let drawing = "%FSLAX33Y33*%%MOMM*%%ADD10C,0.6*%%ADD11C,0.2*%\
         D10*X1000Y1000D03*X5000Y1000D03*D11*X1000Y1000D02*X5000D01*\
         %LPC*%D10*X3000Y1000D03*%LPD*%";
-    let read = |body: &str| {
-        read_set(&[
-            SourceFile {
-                name: "b.gtl",
-                text: body,
-            },
-            SourceFile {
-                name: "b.ipc",
-                text: ipc,
-            },
-        ])
-    };
+    let read = |body: &str| read_top(body, ipc);
     let d = read(&format!("{drawing}M02*"));
     // Its net cannot be told, which is said once.
     let codes: Vec<&str> = d.diagnostics.iter().map(|d| d.code.as_ref()).collect();
@@ -292,20 +286,7 @@ fn a_subpixel_diagonal_trace_is_continuous_but_unrelated_corners_do_not_join() {
         327SIG              R1    -1          A01X+001000Y+001000X0200Y0200R000 S0\n999\n";
     let top = "%FSLAX33Y33*%%MOMM*%%ADD10C,0.2*%%ADD11C,0.005*%\
         D10*X1000Y1000D03*X2000Y2000D03*D11*X1000Y1000D02*X2000Y2000D01*M02*";
-    let read = |text: &str| {
-        read_set(&[
-            SourceFile {
-                name: "b.gtl",
-                text,
-            },
-            SourceFile {
-                name: "b.ipc",
-                text: ipc,
-            },
-        ])
-        .board
-        .unwrap()
-    };
+    let read = |text: &str| read_top(text, ipc).board.unwrap();
     let b = read(top);
     let sig = b.net_by_name("SIG").unwrap();
     assert!(b.graphics.iter().all(|g| g.net == Some(sig)));
@@ -323,16 +304,7 @@ fn erased_x2_copper_does_not_seed_later_artwork() {
         327NEW              R1    -1          A01X+001000Y+001000X0600Y0600R000 S0\n999\n";
     let top = "%FSLAX33Y33*%%MOMM*%%ADD10C,0.6*%D10*\
         %TO.N,OLD*%X1000Y1000D03*%TD*%%LPC*%D03*%LPD*%D03*M02*";
-    let d = read_set(&[
-        SourceFile {
-            name: "b.gtl",
-            text: top,
-        },
-        SourceFile {
-            name: "b.ipc",
-            text: ipc,
-        },
-    ]);
+    let d = read_top(top, ipc);
     assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
     let b = d.board.unwrap();
     assert_eq!(b.graphics[2].net, b.net_by_name("NEW"));
@@ -345,17 +317,9 @@ fn shifted_board_edges_use_the_measured_translation() {
         327SIG              R1    -2          A01X+012018Y+011026X0600Y0600R000 S0\n\
         327SIG              R2    -1          A01X+011018Y+012526X0600Y0600R000 S0\n\
         389BOARD_EDGE        X0100 X10018Y10026 X13018 Y13026 X10018 Y10026\n999\n";
-    let d = read_set(&[
-        SourceFile {
-            name: "b.gtl",
-            text: "%FSLAX33Y33*%%MOMM*%%ADD10C,0.6*%D10*X1000Y1000D03*X2000Y1000D03*\
-                X1000Y2500D03*M02*",
-        },
-        SourceFile {
-            name: "b.ipc",
-            text: ipc,
-        },
-    ]);
+    let top = "%FSLAX33Y33*%%MOMM*%%ADD10C,0.6*%D10*X1000Y1000D03*X2000Y1000D03*\
+                X1000Y2500D03*M02*";
+    let d = read_top(top, ipc);
     let b = d.board.unwrap();
     let bounds = b.outlines[0].bbox();
     assert_eq!(bounds.min, ecad_model::Point::ZERO);
@@ -617,27 +581,7 @@ fn x2_nets_are_kept_and_agree() {
         "D10*\nX10000000Y10000000D03*",
         "D10*\n%TO.N,SIG_A*%\nX10000000Y10000000D03*\n%TD*%",
     );
-    let bottom = file("board-B_Cu.gbr");
-    let drill = file("board-PTH.drl");
-    let ipc = file("board.ipc");
-    let d = read_set(&[
-        SourceFile {
-            name: "board-F_Cu.gbr",
-            text: &top,
-        },
-        SourceFile {
-            name: "board-B_Cu.gbr",
-            text: &bottom,
-        },
-        SourceFile {
-            name: "board-PTH.drl",
-            text: &drill,
-        },
-        SourceFile {
-            name: "board.ipc",
-            text: &ipc,
-        },
-    ]);
+    let d = read_board(&top, &file("board.ipc"));
     assert!(
         !d.diagnostics
             .iter()

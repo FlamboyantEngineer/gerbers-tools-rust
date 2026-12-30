@@ -10,8 +10,11 @@ use ecad_model::geometry::Size;
 use ecad_model::layer::Layer;
 use ecad_model::stackup::{BuildOptions, EdgeConnector};
 use ecad_model::{Board, Design, Owner, Point};
-use gerber_tools::odb::{self, OdbFile, Options};
+use gerber_tools::odb::{self, Options};
 use gerber_tools::{SourceFile, read_group, read_set};
+
+#[path = "support/odb_files.rs"]
+mod odb_files;
 
 fn set(files: &[(&str, &str)]) -> Design {
     let files: Vec<_> = files
@@ -348,13 +351,7 @@ fn job(files: &[(&str, &str)]) -> Board {
     for (path, text) in files {
         all.push((format!("j/steps/pcb/{path}"), (*text).to_owned()));
     }
-    let list: Vec<_> = all
-        .iter()
-        .map(|(path, text)| OdbFile {
-            path,
-            data: text.as_bytes(),
-        })
-        .collect();
+    let list = odb_files::as_files(&all);
     let design = odb::read_files("j", &list, &Options::default()).unwrap();
     design.board.unwrap()
 }

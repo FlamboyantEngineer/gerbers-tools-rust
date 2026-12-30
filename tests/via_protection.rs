@@ -9,6 +9,9 @@ use ecad_model::layer::Layer;
 use gerber_tools::odb::{OdbFile, Options, read_files};
 use gerber_tools::{SourceFile, group_files, read_set};
 
+#[path = "support/odb_matrix.rs"]
+mod odb_matrix;
+
 const OPEN: ViaProtection = ViaProtection {
     filled: false,
     capped: false,
@@ -196,15 +199,7 @@ fn odb_layers_of_closed_vias_set_the_protection_of_the_vias() {
         ("PLUGGING_BACK", "DOCUMENT", ""),
         ("COVERING_FRONT", "DOCUMENT", ""),
     ];
-    let mut matrix = "STEP {\nCOL=1\nNAME=PCB\n}\n".to_owned();
-    for (i, (name, kind, more)) in rows.iter().enumerate() {
-        let row = i + 1;
-        write!(
-            matrix,
-            "LAYER {{\nROW={row}\nCONTEXT=BOARD\nTYPE={kind}\nNAME={name}\n{more}\n}}\n"
-        )
-        .unwrap();
-    }
+    let matrix = odb_matrix::matrix(&rows);
     let pads = |xs: &[i32]| {
         let mut out = "UNITS=MM\n$0 r300\n".to_owned();
         for x in xs {

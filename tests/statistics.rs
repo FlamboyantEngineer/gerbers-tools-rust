@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 use ecad_model::geometry::mm;
 use ecad_model::layer::Side;
 use ecad_model::{Board, Design, Layer, SourceFormat};
-use gerber_tools::odb::{self, OdbFile};
+use gerber_tools::odb;
 use gerber_tools::statistics::{
     self, BoardStatistics, BuildPart, DetailOptions, Provenance, StatisticsOptions, Surface,
     ThicknessSource,
 };
 use gerber_tools::{SetOptions, SetRead, SourceFile, group_files, open_group_with, read_set};
+
+#[path = "support/odb_demo.rs"]
+mod odb_demo;
 
 /// A board of 20 mm by 10 mm.
 const OUTLINE: (&str, &str) = (
@@ -243,29 +246,8 @@ fn a_stated_thickness_is_in_step() {
 #[test]
 fn an_odb_job_is_measured_and_its_text_noted() {
     let file = |path: &str| std::fs::read(format!("tests/odb/demo/{path}")).unwrap();
-    let paths = [
-        "matrix/matrix",
-        "misc/info",
-        "symbols/pad_custom/features",
-        "steps/pcb/stephdr",
-        "steps/pcb/profile",
-        "steps/pcb/eda/data",
-        "steps/pcb/layers/core/attrlist",
-        "steps/pcb/layers/gnd/features",
-        "steps/pcb/layers/top/features",
-        "steps/pcb/layers/top/attrlist",
-        "steps/pcb/layers/drill/features",
-        "steps/pcb/layers/drill/tools",
-        "steps/pcb/layers/bot/features",
-        "steps/pcb/layers/smb/features",
-        "steps/pcb/layers/smt/features",
-        "steps/pcb/layers/sst/features",
-    ];
-    let files = paths.map(|p| (format!("demo/{p}"), file(p)));
-    let list: Vec<_> = files
-        .iter()
-        .map(|(path, data)| OdbFile { path, data })
-        .collect();
+    let files = odb_demo::PATHS.map(|p| (format!("demo/{p}"), file(p)));
+    let list = odb_demo::as_files(&files);
     let design = odb::read_files("demo", &list, &odb::Options::default()).unwrap();
     let s = statistics::of(&design).unwrap();
     // 20 mm by 10 mm less a round cut-out of 1 mm; an unplated hole of 1 mm takes the mask away too.

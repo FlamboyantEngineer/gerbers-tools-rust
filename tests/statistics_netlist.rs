@@ -3,9 +3,16 @@
 use std::fmt::Write as _;
 
 use ecad_model::Layer;
-use gerber_tools::odb::{self, JobRead, OdbFile};
+use gerber_tools::odb::{self, JobRead};
 use gerber_tools::statistics::netlist::{NetCheck, NetlistCoverage, PointMatch};
-use gerber_tools::{NetlistFormat, SetOptions, SetRead, SourceBytes, read_set_with};
+use gerber_tools::{NetlistFormat, SetRead};
+
+#[path = "support/gerber_set.rs"]
+mod gerber_set;
+use gerber_set::read;
+
+#[path = "support/odb_demo.rs"]
+mod odb_demo;
 
 const HEAD: &str = "%FSLAX46Y46*%%MOMM*%%ADD10C,1*%%ADD11R,2X1*%D11*";
 
@@ -39,17 +46,6 @@ fn drill(places: &[(i32, i32)]) -> String {
         writeln!(holes, "X{x}.0Y{y}.0").unwrap();
     }
     format!("M48\nMETRIC\nT1C0.5\n%\nT1\n{holes}M30\n")
-}
-
-fn read(files: &[(&str, String)]) -> SetRead {
-    let files: Vec<_> = files
-        .iter()
-        .map(|(name, text)| SourceBytes {
-            name,
-            data: text.as_bytes(),
-        })
-        .collect();
-    read_set_with(&files, &SetOptions::default())
 }
 
 fn coverage(files: &[(&str, String)]) -> NetlistCoverage {
@@ -269,45 +265,24 @@ fn copper_that_is_not_followed_leaves_nets_unchecked() {
     assert_eq!(nets(missing.open_check), [2, 1, 0, 1]);
 }
 
-const DEMO: [&str; 17] = [
-    "matrix/matrix",
-    "misc/info",
-    "symbols/pad_custom/features",
-    "steps/pcb/stephdr",
-    "steps/pcb/profile",
-    "steps/pcb/eda/data",
-    "steps/pcb/layers/core/attrlist",
-    "steps/pcb/layers/gnd/features",
-    "steps/pcb/layers/top/features",
-    "steps/pcb/layers/top/attrlist",
-    "steps/pcb/layers/drill/features",
-    "steps/pcb/layers/drill/tools",
-    "steps/pcb/layers/bot/features",
-    "steps/pcb/layers/smb/features",
-    "steps/pcb/layers/smt/features",
-    "steps/pcb/layers/sst/features",
-    "steps/pcb/layers/comp_+_top/components",
-];
-
 fn demo(netlist: Option<&str>) -> JobRead {
     demo_with(netlist, |_, data| data)
 }
 
 /// The job after `change` had each of its files, by path.
 fn demo_with(netlist: Option<&str>, change: impl Fn(&str, String) -> String) -> JobRead {
-    let mut files: Vec<(String, Vec<u8>)> = DEMO
+    let mut files: Vec<(String, Vec<u8>)> = odb_demo::PATHS
+        .into_iter()
+        .chain(["steps/pcb/layers/comp_+_top/components"])
         .map(|p| {
             let text = std::fs::read_to_string(format!("tests/odb/demo/{p}")).unwrap();
             (p.to_owned(), change(p, text).into_bytes())
         })
-        .into();
+        .collect();
     if let Some(text) = netlist {
         files.push(("steps/pcb/netlists/cadnet/netlist".to_owned(), text.into()));
     }
-    let files: Vec<_> = files
-        .iter()
-        .map(|(path, data)| OdbFile { path, data })
-        .collect();
+    let files = odb_demo::as_files(&files);
     odb::read_files_with("demo", &files, &odb::Options::default()).unwrap()
 }
 

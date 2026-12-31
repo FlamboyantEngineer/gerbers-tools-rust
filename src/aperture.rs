@@ -3,6 +3,7 @@
 //! Geometry here is in nanometres, relative to the flash point, before the aperture
 //! transformations (`LM`, `LR`, `LS`) are applied.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use ecad_model::geometry::{Contour, Coord, PathSegment, Point, arc_steps, signed_area};
@@ -305,55 +306,14 @@ pub fn obround(w: Coord, h: Coord) -> Contour {
     if w == h {
         return Contour::circle(Point::ZERO, w / 2);
     }
-    if w > h {
-        let r = h / 2;
-        let x = w / 2 - r;
-        Contour {
-            start: Point::new(-x, -r),
-            segments: vec![
-                PathSegment::Line {
-                    to: Point::new(x, -r),
-                },
-                PathSegment::Arc {
-                    center: Point::new(x, 0),
-                    to: Point::new(x, r),
-                    sweep: 180.0,
-                },
-                PathSegment::Line {
-                    to: Point::new(-x, r),
-                },
-                PathSegment::Arc {
-                    center: Point::new(-x, 0),
-                    to: Point::new(-x, -r),
-                    sweep: 180.0,
-                },
-            ],
-        }
+    let r = w.min(h) / 2;
+    let end = Point::new(w / 2 - r, h / 2 - r);
+    let normal = if w > h {
+        Point::new(0, r)
     } else {
-        let r = w / 2;
-        let y = h / 2 - r;
-        Contour {
-            start: Point::new(r, -y),
-            segments: vec![
-                PathSegment::Line {
-                    to: Point::new(r, y),
-                },
-                PathSegment::Arc {
-                    center: Point::new(0, y),
-                    to: Point::new(-r, y),
-                    sweep: 180.0,
-                },
-                PathSegment::Line {
-                    to: Point::new(-r, -y),
-                },
-                PathSegment::Arc {
-                    center: Point::new(0, -y),
-                    to: Point::new(r, -y),
-                    sweep: 180.0,
-                },
-            ],
-        }
-    }
+        Point::new(-r, 0)
+    };
+    stadium_outline(-end, end, normal)
 }
 
 /// The area a disc of diameter `width` covers along a line: a stadium, or a disc when the ends
@@ -372,24 +332,29 @@ pub fn stadium(a: Point, b: Point, width: Coord) -> Piece {
         (b.x - a.x) as f64 / len * r as f64,
     );
     Piece::Outline {
-        outline: Contour {
-            start: a - n,
-            segments: vec![
-                PathSegment::Line { to: b - n },
-                PathSegment::Arc {
-                    center: b,
-                    to: b + n,
-                    sweep: 180.0,
-                },
-                PathSegment::Line { to: a + n },
-                PathSegment::Arc {
-                    center: a,
-                    to: a - n,
-                    sweep: 180.0,
-                },
-            ],
-        },
+        outline: stadium_outline(a, b, n),
         holes: Vec::new(),
+    }
+}
+
+/// The end centres and the left normal of the axis, one radius long.
+fn stadium_outline(a: Point, b: Point, n: Point) -> Contour {
+    Contour {
+        start: a - n,
+        segments: vec![
+            PathSegment::Line { to: b - n },
+            PathSegment::Arc {
+                center: b,
+                to: b + n,
+                sweep: 180.0,
+            },
+            PathSegment::Line { to: a + n },
+            PathSegment::Arc {
+                center: a,
+                to: a - n,
+                sweep: 180.0,
+            },
+        ],
     }
 }
 
@@ -1147,7 +1112,15 @@ fn thermal(center: Point, ro: f64, ri: f64, gap: f64, rotation: f64) -> Vec<Piec
 /// Evaluates a macro arithmetic expression: numbers, `$n`, `+ - x X /`, unary minus and
 /// parentheses. `None` when it is nested deeper than [`MAX_EXPRESSION_DEPTH`].
 fn eval(expr: &str, vars: &HashMap<u32, f64>) -> Option<f64> {
-    let tokens: Vec<u8> = expr.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    let tokens = if expr.as_bytes().iter().any(u8::is_ascii_whitespace) {
+        Cow::Owned(
+            expr.bytes()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        Cow::Borrowed(expr.as_bytes())
+    };
     let mut e = Eval {
         t: &tokens,
         pos: 0,
@@ -1209,7 +1182,7 @@ impl Eval<'_> {
     }
 
     fn unary(&mut self) -> f64 {
-        if self.depth >= MAX_EXPRESSION_DEPTH {
+        if self.depth > MAX_EXPRESSION_DEPTH {
             // Give up: skip the rest so the callers unwind at once.
             self.too_deep = true;
             self.pos = self.t.len();
@@ -1274,6 +1247,9 @@ mod tests {
         assert!((eval("$1x$2+1", &vars).unwrap() - 7.0).abs() < 1e-12);
         assert!((eval("-($1+$2)/2", &vars).unwrap() + 2.5).abs() < 1e-12);
         assert!((eval("1.5", &vars).unwrap() - 1.5).abs() < 1e-12);
+        let limit = format!("{}( $1 x $2 )", "+".repeat(MAX_EXPRESSION_DEPTH - 1));
+        assert_eq!(eval(&limit, &vars), Some(6.0));
+        assert_eq!(eval(&format!("-{limit}"), &vars), None);
     }
 
     fn evaluated(m: &Macro, params: &[f64]) -> Vec<Exposed> {

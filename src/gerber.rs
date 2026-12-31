@@ -21,6 +21,7 @@
 //!
 //! [`crate::read_set`] turns images into board layers.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -500,6 +501,18 @@ fn read_counted(bytes: &[u8], limits: Limits) -> ((Image, Vec<Flashed>), Limits)
     ((p.out, image.flashes), left)
 }
 
+/// A line break can split the command name itself, including the AM that
+/// changes how the rest of the block is parsed.
+pub(crate) fn commands(block: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    block.split('*').map(str::trim).map(|text| {
+        if text.contains(['\r', '\n']) {
+            Cow::Owned(text.replace(['\r', '\n'], ""))
+        } else {
+            Cow::Borrowed(text)
+        }
+    })
+}
+
 impl Plotter {
     /// Reads the commands up to the end of the program: false when there is none.
     fn run(&mut self, bytes: &[u8]) -> bool {
@@ -536,20 +549,19 @@ impl Plotter {
     /// One `%…%` block, which may hold several `*`-terminated commands. A macro definition
     /// keeps all of them.
     fn extended(&mut self, body: &str) {
-        let body = body.trim();
-        if let Some(rest) = body.strip_prefix("AM") {
-            let mut parts = rest.split('*').map(|s| s.trim().replace(['\r', '\n'], ""));
-            let name = parts.next().unwrap_or_default();
-            let statements: Vec<String> = parts.filter(|s| !s.is_empty()).collect();
-            self.macros.insert(name, Macro { statements });
+        let mut parts = commands(body).filter(|s| !s.is_empty());
+        let Some(first) = parts.next() else {
+            return;
+        };
+        if let Some(name) = first.strip_prefix("AM") {
+            let statements = parts.map(Cow::into_owned).collect();
+            self.macros
+                .insert(name.trim().to_owned(), Macro { statements });
             return;
         }
-        for cmd in body.split('*').map(str::trim).filter(|c| !c.is_empty()) {
-            if cmd.contains(['\r', '\n']) {
-                self.command(&cmd.replace(['\r', '\n'], ""));
-            } else {
-                self.command(cmd);
-            }
+        self.command(&first);
+        for cmd in parts {
+            self.command(&cmd);
         }
     }
 
@@ -689,11 +701,12 @@ impl Plotter {
             }
             "TA" => {
                 if let Some(function) = rest.strip_prefix(".AperFunction,") {
-                    self.function = Some(x2_unescape(function).into());
+                    let function = x2_unescape(function);
                     self.drill_function = DrillFunction {
-                        plated: layers::plating_from_function(function),
-                        protection: layers::via_type_from_function(function),
+                        plated: layers::plating_from_function(&function),
+                        protection: layers::via_type_from_function(&function),
                     };
+                    self.function = Some(function.into());
                 }
             }
             "IP" => self.image_negative = rest.starts_with("NEG"),
@@ -2201,14 +2214,14 @@ fn x2_unescape(text: &str) -> String {
         // A malformed escape: its backslash is an ordinary character.
         let (code, used) = escape(rest).unwrap_or((u32::from('\\'), 1));
         match char::from_u32(code) {
-            Some(c) if c >= ' ' => out.push(c),
-            Some(_) => {}
+            Some(c) => out.push(c),
             // A lone surrogate is not a character: keep the escape.
             None => out.push_str(&rest[..used]),
         }
         rest = &rest[used..];
     }
     out.push_str(rest);
+    out.retain(|c| !c.is_control());
     out
 }
 
@@ -2619,6 +2632,7 @@ mod behaviour_tests {
         assert_eq!(x2_unescape("/\\u03A9_sense\\u005C"), "/\u{3a9}_sense\\");
         assert_eq!(x2_unescape("\\uD83D\\uDE00"), "\u{1f600}");
         assert_eq!(x2_unescape("x\\u0009y"), "xy");
+        assert_eq!(x2_unescape("x\t\\u007Fy\\u0085z"), "xyz");
         for bad in ["\\u12", "\\uZZZZ", "a\\", "\\uD83Dz", "\\x0041"] {
             assert_eq!(x2_unescape(bad), bad);
         }
@@ -2705,14 +2719,10 @@ mod behaviour_tests {
     /// G4-13: a flash of a multi-primitive macro (KiCad's `RoundRect`) is one graphic.
     #[test]
     fn a_round_rect_flash_is_one_graphic() {
-        let img = read(
-            "%FSLAX46Y46*%%MOMM*%%AMRoundRect*4,1,4,$2,$3,$4,$5,$6,$7,$8,$9,$2,$3,0*\
-             1,1,$1+$1,$2,$3*1,1,$1+$1,$4,$5*1,1,$1+$1,$6,$7*1,1,$1+$1,$8,$9*\
-             20,1,$1+$1,$2,$3,$4,$5,0*20,1,$1+$1,$4,$5,$6,$7,0*20,1,$1+$1,$6,$7,$8,$9,0*\
-             20,1,$1+$1,$8,$9,$2,$3,0*%\
-             %ADD10RoundRect,0.25X-0.45X0.2625X-0.45X-0.2625X0.45X-0.2625X0.45X0.2625X0*%\
-             D10*X0Y0D03*X5000000Y0D03*M02*",
-        );
+        let aperture = crate::gerber_macro::round_rect(0.45, 0.2625);
+        let img = read(&format!(
+            "%FSLAX46Y46*%%MOMM*%{aperture}D10*X0Y0D03*X5000000Y0D03*M02*",
+        ));
         assert_eq!(img.items.len(), 2, "{:?}", img.items);
         let Shape::Polygon(p) = &img.items[0].shape else {
             panic!("{:?}", img.items[0])

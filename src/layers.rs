@@ -228,17 +228,18 @@ pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) 
 /// Whether a `%…%` block of several commands (`%INTOP*FSLAX24Y24*MOMM*%`) holds a format or a
 /// unit command that does not come first.
 fn has_joined_format(text: &str) -> bool {
-    text.split('%').skip(1).step_by(2).any(|block| {
-        let mut commands = block.split('*').map(str::trim);
+    text.split('%')
+        .skip(1)
+        .step_by(2)
         // What follows the last `*` is no command.
-        commands.next_back();
-        commands.any(|c| {
-            matches!(c, "MOMM" | "MOIN")
+        .filter_map(|block| block.rsplit_once('*'))
+        .flat_map(|(body, _)| crate::gerber::commands(body))
+        .any(|c| {
+            matches!(c.as_ref(), "MOMM" | "MOIN")
                 || ["FSLA", "FSLI", "FSTA", "FSTI"]
                     .iter()
                     .any(|f| c.starts_with(f))
         })
-    })
 }
 
 /// The value of the first `TF.FileFunction` attribute written in `text` (as `%TF…*%` or as a

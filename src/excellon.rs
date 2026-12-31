@@ -595,8 +595,7 @@ impl Reader {
             // Tool up ends the routed path, so later bare coordinates are drill hits again. A
             // tool that went down and up without a cut left a round hole.
             "M16" | "M17" => {
-                self.motion = Motion::Drill;
-                self.routing = false;
+                self.set_motion(Motion::Drill);
                 if std::mem::take(&mut self.plunged) {
                     self.push(self.pos, self.pos, None);
                 }
@@ -863,6 +862,7 @@ impl Reader {
     /// Decodes one coordinate value.
     fn number(&mut self, text: &[u8]) -> Coord {
         if !text.contains(&b'.') {
+            self.guessed |= !self.zeros_declared || !self.digits_declared;
             if !self.zeros_declared {
                 self.assume_format();
             } else if !self.digits_declared && text.iter().any(|c| matches!(c, b'1'..=b'9')) {
@@ -888,7 +888,6 @@ impl Reader {
         // Only a file that declares neither its digits nor its zeros has a format to guess
         // as a whole (and to retry with another one).
         let undeclared = !self.digits_declared;
-        self.guessed = true;
         if let Some(f) = self.forced.filter(|_| undeclared) {
             (self.int_digits, self.dec_digits) = (f.int_digits, f.dec_digits);
             self.leading_kept = f.leading_kept;
@@ -940,7 +939,6 @@ impl Reader {
     /// That is common and usually right, so it is not reported; a set checks it against the
     /// artwork.
     fn assume_digits(&mut self) {
-        self.guessed = true;
         if let Some(f) = self.forced {
             (self.int_digits, self.dec_digits) = (f.int_digits, f.dec_digits);
             self.digits_declared = true;
@@ -1170,6 +1168,14 @@ impl Reader {
         }
     }
 
+    fn set_motion(&mut self, motion: Motion) {
+        // A standalone mode can end a cut without moving the tool.
+        if matches!(motion, Motion::Rapid | Motion::Drill) {
+            self.routing = false;
+        }
+        self.motion = motion;
+    }
+
     fn coordinates(&mut self, upper: &str) {
         // Distance and motion modes may share a block (G91G01X...).
         // Parse complete numeric codes so G1 is a line but G10 is not.
@@ -1178,10 +1184,10 @@ impl Reader {
         while let Some(rest) = cmd.strip_prefix('G') {
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
             match rest[..digits].parse::<u8>() {
-                Ok(0) => self.motion = Motion::Rapid,
-                Ok(1) => self.motion = Motion::Linear,
-                Ok(n @ (2 | 3)) => self.motion = Motion::Arc { ccw: n == 3 },
-                Ok(5) => self.motion = Motion::Drill,
+                Ok(0) => self.set_motion(Motion::Rapid),
+                Ok(1) => self.set_motion(Motion::Linear),
+                Ok(n @ (2 | 3)) => self.set_motion(Motion::Arc { ccw: n == 3 }),
+                Ok(5) => self.set_motion(Motion::Drill),
                 // Without cutter compensation the tool runs on the path as written.
                 Ok(40) => {}
                 Ok(n @ (90 | 91)) => self.incremental = n == 91,
@@ -1200,7 +1206,7 @@ impl Reader {
         // A mode may also follow the coordinates.
         while let Some((head, mode)) = cmd.rsplit_once('G').filter(|(h, _)| !h.is_empty()) {
             match mode {
-                "5" | "05" => self.motion = Motion::Drill,
+                "5" | "05" => self.set_motion(Motion::Drill),
                 "90" | "91" => self.incremental = mode == "91",
                 _ => break,
             }
@@ -1274,11 +1280,8 @@ impl Reader {
         self.pos = to;
         self.plunged = false;
         match self.motion {
-            Motion::Drill => {
-                self.routing = false;
-                self.push(to, to, None);
-            }
-            Motion::Rapid => self.routing = false,
+            Motion::Drill => self.push(to, to, None),
+            Motion::Rapid => {}
             Motion::Linear => self.cut(from, to),
             Motion::Arc { ccw } => self.arc(cmd, from, to, ccw),
         }
@@ -1655,6 +1658,19 @@ mod review_tests {
                 (p(3.0, 2.0), p(3.0, 4.0)),
             ]
         );
+    }
+
+    #[test]
+    fn a_standalone_mode_ends_a_cut_without_drilling() {
+        for mode in ["G00", "G05", "G90G5"] {
+            let d = read(&format!(
+                "METRIC\nT1C0.5\nG01X1.0\nY2.0\n{mode}\nG01Y3.0\nX4.0\nM30\n"
+            ));
+            let routes: Vec<_> = d.holes.iter().map(|h| h.route).collect();
+            assert_eq!(routes, [1, 1, 2, 2].map(Some), "{mode}");
+            assert_eq!(d.holes[2].start, d.holes[1].end);
+            assert_eq!(d.warnings, []);
+        }
     }
 
     #[test]

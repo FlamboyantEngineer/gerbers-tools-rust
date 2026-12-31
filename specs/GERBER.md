@@ -8,7 +8,7 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
 
 - **1.1** The file is read as bytes. Text between `%` signs is one block of extended commands, split
   at `*`; everything else is words ended by `*`. Line breaks may stand between words, and
-  anywhere in an extended command.
+  anywhere in an extended command, including between the letters of `AM`.
 - **1.2** Word letters may be lower case, except in `G04`, `M00` and `M02`. Other bytes outside ASCII in a word are ignored with
   `gerber.gerber.syntax`. Attribute values are read as GT-CORE-1.9 says.
 - **1.3** `M02` and `M00`, also written `M2` and `M0`, end the image; what follows is not read. `M01` does
@@ -102,8 +102,9 @@ image becomes a board layer is in [LAYERS.md](LAYERS.md).
   a later value replaces an earlier one. All names are kept, standard or not.
 - **9.2** `%TO.N,<net>*%` sets the net of the objects after it, until `%TO.N` again, `%TD.N*%` or
   `%TD*%`. An empty name and `N/C` mean no net. Only the first name of a list is used.
-- **9.3** `\uXXXX` and `\UXXXXXXXX` escapes are decoded, UTF-16 pairs included; control characters are dropped and a
-  malformed escape stays as written.
+- **9.3** `\uXXXX` and `\UXXXXXXXX` escapes are decoded, UTF-16 pairs included. Literal and escaped control
+  characters are dropped and a malformed escape stays as written. Drill plating and via protection use
+  the decoded aperture function.
 - **9.4** `%TO.P,<designator>,<pin>[,<name>]*%` sets `Item::pin` of the objects after it, until `%TO.P` again, `%TD.P*%`
   or `%TD*%`. `Item::function` is the `TA.AperFunction` in force where the aperture was defined, or at the end of a
   region, as written. An object of an aperture block keeps its own pin and else takes that of the flash. Other

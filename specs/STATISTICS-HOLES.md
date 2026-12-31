@@ -17,6 +17,7 @@ Code: `src/statistics/holes.rs`. Tests: `tests/statistics_holes.rs`, `tests/stat
   file, diameter, plating, layers and the evidence of both. Plating and layers that nothing states are `None`; the usual value that the model holds is
   not shown.
 - **4.4** A slot counts apart from round holes. The pieces of one routed cut (GT-DRILL-4.9) are one slot.
+  The straight segments of one Gerber drill arc likewise count as a single slot.
 - **4.5** Holes are at one place when both are round or both slots, their ends are within 3 µm in either direction, and the layers
   they go through overlap. Routed cuts of several pieces compare their ends and the box around those of all pieces.
   Holes that are each near the next are at one place, in whatever order the files have them. Blind vias that only meet at a layer are different holes.

@@ -482,6 +482,7 @@ fn manifest<'a>(path: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manif
 #[derive(Default)]
 struct Companions<'a> {
     jobs: usize,
+    listed_netlist: bool,
     owners: BTreeMap<String, BTreeSet<&'a str>>,
     drills: BTreeMap<&'a str, Vec<&'a str>>,
     netlists: BTreeMap<&'a str, Vec<&'a str>>,
@@ -492,13 +493,15 @@ struct Companions<'a> {
 impl<'a> Companions<'a> {
     /// A job can name its board even when the layers live in another folder.
     /// Collect every job's names before matching a drill or netlist.
-    fn register(&mut self, sources: &Sources<'a>, job: &'a str, layers: &[&'a str]) {
+    fn register(&mut self, sources: &Sources<'a>, job: &'a str, listed: Option<&Manifest<'a>>) {
         self.jobs += 1;
-        if layers.is_empty() {
+        let Some(listed) = listed else {
             return;
-        }
+        };
+        self.listed_netlist |= listed.paths.iter().any(|p| is_netlist(p))
+            || listed.missing.iter().any(|m| is_netlist(&m.reference));
         let name = board_name(job).to_lowercase();
-        for name in std::iter::once(name).chain(layers.iter().map(|p| sources.key(p))) {
+        for name in std::iter::once(name).chain(listed.paths.iter().map(|p| sources.key(p))) {
             self.owners.entry(name).or_default().insert(job);
         }
     }
@@ -506,9 +509,10 @@ impl<'a> Companions<'a> {
     /// Assign each unlisted file to the jobs matching its longest known
     /// name. The input is in path order within each folder.
     fn index(&mut self, sources: &Sources<'a>, files: impl Iterator<Item = &'a str>) {
-        let mut sole = self.jobs == 1;
+        let mut sole = self.jobs == 1 && !self.listed_netlist;
         for path in files {
-            let list = if is_netlist(path) {
+            let netlist = is_netlist(path);
+            let list = if netlist {
                 sole &= self.fallback.is_none();
                 self.fallback = Some(path);
                 &mut self.netlists
@@ -528,6 +532,9 @@ impl<'a> Companions<'a> {
                 for &job in jobs {
                     list.entry(job).or_default().push(path);
                 }
+            } else if !netlist {
+                // A loose drill set could own the stray netlist too.
+                sole = false;
             }
         }
         if !sole {
@@ -603,16 +610,15 @@ pub fn group_files_with<P: AsRef<str>>(
     for (path, original) in spelled.iter().filter(|(p, _)| is_job(p)) {
         let path = path.as_ref();
         // Why a job cannot be read is told when it is opened.
-        let layers = with_file(source, original, |bytes| manifest(path, bytes, &sources))
-            .map_or_else(
-                |_| Vec::new(),
-                |m| m.map_or_else(|_| Vec::new(), |m| m.paths),
-            );
-        claimed.extend(layers.iter().copied());
+        let listed = with_file(source, original, |bytes| manifest(path, bytes, &sources))
+            .ok()
+            .and_then(Result::ok);
         companions
             .entry(folder(path))
             .or_default()
-            .register(&sources, path, &layers);
+            .register(&sources, path, listed.as_ref());
+        let layers = listed.map_or_else(Vec::new, |m| m.paths);
+        claimed.extend(layers.iter().copied());
         jobs.push((path, layers));
     }
     let mut folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -932,7 +938,7 @@ fn plan<'a>(paths: &'a [Cow<'_, str>], first: &[u8]) -> Result<Plan<'a>, Error> 
         .copied()
         .filter(|p| !listed.entries.contains_key(p) && sources.directory(p) == folder(head));
     let mut companions = Companions::default();
-    companions.register(&sources, head, &listed.paths);
+    companions.register(&sources, head, Some(&listed));
     companions.index(&sources, unlisted);
     listed.paths.extend(companions.take(head));
     let base = head.strip_suffix(name).unwrap_or("");

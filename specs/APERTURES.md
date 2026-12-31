@@ -28,7 +28,8 @@ Code: `src/aperture.rs` (shapes, macros, exposure) and `src/gerber.rs` (definiti
 - **3.1** `%AM<name>*…%` stores the statements. They are evaluated at each `%AD` that uses the macro,
   with `$1`, `$2`, … set to the modifiers. Variables without a value are 0.
 - **3.2** Expressions have numbers, `$n`, `+`, `-`, `x` or `X`, `/`, signs and parentheses, `x` and `/`
-  before `+` and `-`. A result that is not finite is 0. More than 64 nested levels
+  before `+` and `-`. A result that is not finite is 0. Up to 64 nested signs or parentheses are
+  accepted. More than 64 nested levels
   (`MAX_EXPRESSION_DEPTH`) read as 0 with `gerber.gerber.macro`.
 - **3.3** `$n=<expression>` sets a variable for the statements after it.
 - **3.4** Primitives: 0 comment, 1 circle, 2 and 20 vector line, 21 centre line, 22 lower-left line,

@@ -217,7 +217,8 @@ fn a_drill_pair_may_be_written_from_the_bottom() {
 fn commands_joined_in_one_percent_block_are_gerber() {
     let joined = "%INTOP*FSLAX24Y24*MOMM*%\n%ADD10C,1*%\nD10*\nX0Y0D03*\nM02*\n";
     let lines = "%\nFSLAX24Y24*\nMOMM*\n%\n%ADD10C,1*%\nD10*\nX0Y0D03*\nM02*\n";
-    for text in [joined, lines] {
+    let split = "%F\nSLAX24Y24*M\r\nOMM*%%A\nMDisc*1,1,2,0,0*%%ADD10Disc*%D10*X0Y0D03*M02*";
+    for text in [joined, lines, split] {
         assert_eq!(gerber::read(text).items.len(), 1);
         let b = set(&[("a.gtl", text)]).board.unwrap();
         assert_eq!(b.graphics.len(), 1, "{text}");

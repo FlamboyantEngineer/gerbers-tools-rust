@@ -135,6 +135,9 @@ fn the_number_format_is_told_and_can_be_given() {
         leading_kept: false,
     };
     assert_eq!((guess.format, guess.format_assumed), (Some(format), true));
+    let origin = excellon::read(&text.replace("X10000", "X0"));
+    assert_eq!((origin.format, origin.format_assumed), (Some(format), true));
+    assert_eq!(origin.holes[0].start, Point::ZERO);
     let declared = excellon::read(&text.replace("TZ", "TZ,000.000"));
     assert_eq!(
         (declared.format, declared.format_assumed),

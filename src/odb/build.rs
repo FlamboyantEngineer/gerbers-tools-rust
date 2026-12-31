@@ -552,27 +552,23 @@ impl Symbols<'_, '_> {
         land: Land,
         cuts: &[(usize, BBox)],
     ) -> CutLand {
-        let Some(b) = self.feature_box(f, item) else {
-            return CutLand::Whole(land);
-        };
         if cuts.is_empty() {
             return CutLand::Whole(land);
         }
+        let Some(b) = self.feature_box(f, item) else {
+            return CutLand::Whole(land);
+        };
         if !self.job.quota.work(cuts.len()) {
             return CutLand::TooMuch(land);
         }
-        let near: Vec<usize> = cuts
-            .iter()
-            .filter(|(_, c)| boxes_meet(&b, c))
-            .map(|c| c.0)
-            .collect();
-        if near.is_empty() {
+        let mut near = cuts.iter().filter(|(_, c)| boxes_meet(&b, c)).peekable();
+        if near.peek().is_none() {
             return CutLand::Whole(land);
         }
         let own = self.feature_pieces(f, item);
         let mut pieces = own.clone();
         let mut cost = pieces_cost(&pieces);
-        for i in near {
+        for &(i, _) in near {
             let more = self.feature_pieces(f, &f.items[i]);
             let n = pieces_cost(&more);
             cost = cost.saturating_add(n);
@@ -1606,8 +1602,9 @@ pub(crate) fn read(
             let net = tag.and_then(|t| t.net);
             let late = first_negative.is_some_and(|k| i > k);
             // In a job with nets, a line that is in no net and no trace is text or a drawing in copper.
-            let is_trace = tag.is_some_and(|t| t.role == Role::Trace);
-            let is_track = net.is_some() || is_trace || !has_nets;
+            let role = tag.map(|t| t.role);
+            let pin = matches!(role, Some(Role::Pin(..)));
+            let is_track = net.is_some() || role == Some(Role::Trace) || !has_nets;
             if late && !item.negative {
                 // What would have been a track or a zone.
                 let round = |symbol: usize| {
@@ -1616,7 +1613,6 @@ pub(crate) fn read(
                         Some((_, false))
                     )
                 };
-                let pin = matches!(tag.map(|t| t.role), Some(Role::Pin(..)));
                 late_on_layer += usize::from(match &item.kind {
                     Kind::Line { symbol, .. } | Kind::Arc { symbol, .. } => round(*symbol),
                     Kind::Surface(_) => net.is_some() && !pin,
@@ -1624,51 +1620,38 @@ pub(crate) fn read(
                 });
             }
             if copper && !item.negative {
-                match (tag.map(|t| t.role), &item.kind) {
+                let mut copper_land = || {
+                    let whole = land_of(&mut symbols, f, item, layer)?;
+                    let cuts = &negatives[negatives.partition_point(|n| n.0 < i)..];
+                    let mut land = match symbols.cut_land(f, item, whole, cuts) {
+                        CutLand::Whole(land) => land,
+                        CutLand::Cut { cut, .. } if pin => cut,
+                        // A via has round lands only.
+                        CutLand::Cut { whole: land, .. } | CutLand::TooMuch(land) => {
+                            uncut_lands += 1;
+                            land
+                        }
+                        // Drawn in file order, where the negative features erase it.
+                        CutLand::Gone => return None,
+                    };
+                    land.id = feature_id(item, &job.quota);
+                    land.function = uses.land(item);
+                    Some(land)
+                };
+                match (role, &item.kind) {
                     (Some(Role::Pin(c, p)), Kind::Pad { .. } | Kind::Surface(_)) => {
-                        let cuts = &negatives[negatives.partition_point(|n| n.0 < i)..];
-                        let land = land_of(&mut symbols, f, item, layer)
-                            .map(|land| symbols.cut_land(f, item, land, cuts));
-                        let land = match land {
-                            Some(CutLand::Whole(land) | CutLand::Cut { cut: land, .. }) => {
-                                Some(land)
-                            }
-                            Some(CutLand::TooMuch(land)) => {
-                                uncut_lands += 1;
-                                Some(land)
-                            }
-                            // Drawn in file order, where the negative features erase it.
-                            Some(CutLand::Gone) | None => None,
-                        };
-                        if let Some(mut land) = land {
-                            land.id = feature_id(item, &job.quota);
-                            land.function = uses.land(item);
-                            let e = pin_lands.entry((c, p)).or_insert((net, Vec::new()));
-                            e.1.push(land);
+                        if let Some(land) = copper_land() {
+                            pin_lands
+                                .entry((c, p))
+                                .or_insert((net, Vec::new()))
+                                .1
+                                .push(land);
                             continue;
                         }
                     }
                     (Some(Role::Via(v)), Kind::Pad { .. }) => {
-                        let cuts = &negatives[negatives.partition_point(|n| n.0 < i)..];
-                        let land = land_of(&mut symbols, f, item, layer)
-                            .map(|land| symbols.cut_land(f, item, land, cuts));
-                        let land = match land {
-                            Some(CutLand::Whole(land)) => Some(land),
-                            // A via has round lands only.
-                            Some(CutLand::Cut { whole: land, .. } | CutLand::TooMuch(land)) => {
-                                uncut_lands += 1;
-                                Some(land)
-                            }
-                            Some(CutLand::Gone) | None => None,
-                        };
-                        if let Some(mut land) = land {
-                            land.id = feature_id(item, &job.quota);
-                            land.function = uses.land(item);
-                            via_lands
-                                .entry(v)
-                                .or_insert_with(|| (net, Vec::new()))
-                                .1
-                                .push(land);
+                        if let Some(land) = copper_land() {
+                            via_lands.entry(v).or_insert((net, Vec::new())).1.push(land);
                             continue;
                         }
                     }
@@ -1736,11 +1719,10 @@ pub(crate) fn read(
             let first = board.graphics.len();
             emit(&mut board, &mut symbols, &mut warnings, f, item, layer, net);
             // What is left of the land of a pin here was erased by a later feature.
-            let is_erased = matches!(tag.map(|t| t.role), Some(Role::Pin(..)));
-            if copper && !item.negative && !is_erased {
+            if copper && !item.negative && !pin {
                 let function = uses
                     .land(item)
-                    .or_else(|| matches!(tag?.role, Role::Via(_)).then_some(LandFunction::Via));
+                    .or_else(|| matches!(role, Some(Role::Via(_))).then_some(LandFunction::Via));
                 record_flash(&mut board, &mut symbols, f, item, function, first);
             }
         }

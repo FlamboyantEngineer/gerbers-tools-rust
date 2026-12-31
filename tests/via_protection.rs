@@ -18,6 +18,20 @@ const OPEN: ViaProtection = ViaProtection {
     plugged: [false; 2],
     covered: [false; 2],
 };
+const FILLED: ViaProtection = ViaProtection {
+    filled: true,
+    ..OPEN
+};
+const FILLED_CAPPED: ViaProtection = ViaProtection {
+    capped: true,
+    ..FILLED
+};
+const PLUGGED_BACK_COVERED_FRONT: ViaProtection = ViaProtection {
+    plugged: [false, true],
+    covered: [true, false],
+    ..OPEN
+};
+
 /// Vias at 1, 2, 3 and 4 mm, from the top to the bottom.
 const DRILL: &str = "M48\nMETRIC\nT1C0.3\n%\nT1\nX1.0Y1.0\nX2.0Y1.0\nX3.0Y1.0\nX4.0Y1.0\nM30\n";
 const COPPER: &str = "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.6*%\nD10*\nX1000000Y1000000D03*\nM02*\n";
@@ -70,23 +84,7 @@ fn kicad_layers_of_closed_vias_set_the_protection_of_the_holes() {
     ]);
     assert_eq!(
         holes(&board),
-        [
-            ViaProtection {
-                filled: true,
-                capped: true,
-                ..OPEN
-            },
-            ViaProtection {
-                filled: true,
-                ..OPEN
-            },
-            ViaProtection {
-                plugged: [false, true],
-                covered: [true, false],
-                ..OPEN
-            },
-            OPEN,
-        ]
+        [FILLED_CAPPED, FILLED, PLUGGED_BACK_COVERED_FRONT, OPEN]
     );
     assert!(codes.is_empty(), "{codes:?}");
     // They are shown on layers of their own, not on copper or mask.
@@ -133,26 +131,17 @@ fn the_function_of_a_tool_says_how_its_vias_are_closed() {
         #@! TA.AperFunction,Plated,PTH,ComponentDrill\nT3C0.8\n\
         %\nT1\nX1.0Y1.0\nT2\nX2.0Y1.0\nT3\nX3.0Y1.0\nM30\n"
         .replace("#@!", "; #@!");
-    let full = ViaProtection {
-        filled: true,
-        capped: true,
-        ..OPEN
-    };
     let (board, _) = read(&[("a-PTH.drl", &drill)]);
-    assert_eq!(holes(&board), [full, OPEN, OPEN]);
+    assert_eq!(holes(&board), [FILLED_CAPPED, OPEN, OPEN]);
 
     let gerber = "%TF.FileFunction,Plated,1,2,PTH*%\n%FSLAX46Y46*%\n%MOMM*%\n\
         %TA.AperFunction,ViaDrill,V*%\n%ADD10C,0.3*%\n%TD*%\n%ADD11C,0.3*%\n\
         D10*\nX1000000Y1000000D03*\nD11*\nX2000000Y1000000D03*\nM02*\n";
-    let filled = ViaProtection {
-        filled: true,
-        ..OPEN
-    };
     let (board, _) = read(&[("a-PTH-drl.gbr", gerber)]);
-    assert_eq!(holes(&board), [filled, OPEN]);
+    assert_eq!(holes(&board), [FILLED, OPEN]);
     // The same holes in an Excellon file that does not say it.
     let (board, _) = read(&[("a-PTH-drl.gbr", gerber), ("a-PTH.drl", DRILL)]);
-    assert_eq!(holes(&board), [filled, OPEN, OPEN, OPEN]);
+    assert_eq!(holes(&board), [FILLED, OPEN, OPEN, OPEN]);
 }
 
 /// GT-GROUP-1.3
@@ -226,22 +215,7 @@ fn odb_layers_of_closed_vias_set_the_protection_of_the_vias() {
     let mut vias = design.board.unwrap().vias;
     vias.sort_by_key(|v| v.position.x);
     let read: Vec<_> = vias.iter().map(|v| v.protection).collect();
-    assert_eq!(
-        read,
-        [
-            ViaProtection {
-                filled: true,
-                capped: true,
-                ..OPEN
-            },
-            ViaProtection {
-                plugged: [false, true],
-                covered: [true, false],
-                ..OPEN
-            },
-            OPEN,
-        ]
-    );
+    assert_eq!(read, [FILLED_CAPPED, PLUGGED_BACK_COVERED_FRONT, OPEN]);
     let missed = design
         .diagnostics
         .iter()

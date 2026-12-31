@@ -30,7 +30,8 @@ Code: `src/groups.rs`, and `src/job.rs` for job files alone. `group_files` finds
   more than one file each: then each name forms a group, and the files without a board name form one.
 - **2.2** A group takes the board name, or, when it holds several names or several files without one, the folder's (`Gerbers` at the root).
 - **2.3** A netlist joins the group of its name, else the only group of a folder without job files, else it
-  stands alone.
+  stands alone. As for drills, an exact match takes precedence when the name ends in a layer or plating
+  word. For example, `amp-PTH.ipc` joins `amp-PTH.gtl` even when `amp.gtl` is present.
 - **2.4** Drill files in a folder `NC Drill` and netlists in `Test Points` join the artwork of the same name in
   the folder `Gerber` beside them, when only one such folder has it.
 - **2.5** Groups come sorted by the path of their first file.
@@ -48,8 +49,10 @@ Code: `src/groups.rs`, and `src/job.rs` for job files alone. `group_files` finds
   8 are named, and the last counts the rest. Their paths are among `Loaded::missing`, except those not followed. An
   entry without a file function whose extension is of no fabrication file (1.2), such as a readme, does not count.
 - **3.3** The documents of the group are the job file, its files in order, then the drill files and netlists
-  of the same board name in its folder. A netlist of another name is taken when it is the only one and
-  nothing else in the folder could own it.
+  of the same board name in its folder. The longest matching name among the jobs and artwork in that
+  folder decides which jobs take each companion. A job also counts under the board names of its listed
+  files, even when those files live elsewhere. A netlist of another name is taken when it is the only
+  one and nothing else in the folder could own it. This also applies when opening a job directly.
 - **3.4** Jobs may share files. A job that cannot be read is a group of its own, so that opening it shows why.
 
 ## GT-GROUP-4 Reading

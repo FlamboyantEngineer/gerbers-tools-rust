@@ -123,19 +123,15 @@ fn native() -> Design {
         },
         ..Hole::default()
     });
-    let drawn = |layer, shape, width: Option<f64>| Graphic {
-        layer,
-        shape,
-        stroke: Stroke {
+    let drawn = |layer, shape, width: Option<f64>| {
+        let stroke = Stroke {
             width: width.map_or(-1, mm),
             ..Stroke::default()
-        },
-        filled: width.is_none(),
-        component: None,
-        net: None,
-        clear: false,
-        keepout: None,
-        id: None,
+        };
+        Graphic {
+            filled: width.is_none(),
+            ..Graphic::new(layer, shape, stroke)
+        }
     };
     let window = |x: f64, w: f64, h: f64| {
         let (left, right) = (x - w / 2.0, x + w / 2.0);

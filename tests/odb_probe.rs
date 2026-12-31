@@ -9,6 +9,9 @@ use gerber_tools::odb::{
 use std::cell::Cell;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
+#[path = "support/zip.rs"]
+mod zip;
+
 const MIB: usize = 1 << 20;
 
 /// An archive that counts the bytes taken from it.
@@ -43,37 +46,7 @@ fn probe(bytes: &[u8]) -> (bool, usize) {
 
 /// A zip of stored files, whose checksums are left out.
 fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut central = Vec::new();
-    for (name, data) in files {
-        let offset = out.len() as u32;
-        let size = (data.len() as u32).to_le_bytes();
-        let mut packing = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        packing.extend(size);
-        packing.extend(size);
-        packing.extend((name.len() as u16).to_le_bytes());
-        out.extend(b"PK\x03\x04");
-        out.extend(&packing);
-        out.extend([0; 2]);
-        out.extend(name.as_bytes());
-        out.extend(*data);
-        central.extend(b"PK\x01\x02\x14\0");
-        central.extend(&packing);
-        central.extend([0; 12]);
-        central.extend(offset.to_le_bytes());
-        central.extend(name.as_bytes());
-    }
-    let count = (files.len() as u16).to_le_bytes();
-    let start = (out.len() as u32).to_le_bytes();
-    let size = (central.len() as u32).to_le_bytes();
-    out.extend(central);
-    out.extend(b"PK\x05\x06\0\0\0\0");
-    out.extend(count);
-    out.extend(count);
-    out.extend(size);
-    out.extend(start);
-    out.extend([0; 2]);
-    out
+    zip::pack(files, false, |_, _| 0).0
 }
 
 fn tar(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -100,6 +73,13 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     out
 }
 
+#[track_caller]
+fn check_probe(bytes: &[u8], expected: bool) {
+    let (job, read) = probe(bytes);
+    assert_eq!(job, expected, "after {read} bytes");
+    assert!(read < 100_000, "{job} after {read} bytes");
+}
+
 /// GT-ARCHIVE-4.1
 #[test]
 fn a_large_zip_is_told_from_its_directory() {
@@ -110,23 +90,22 @@ fn a_large_zip_is_told_from_its_directory() {
         ("big.bin", &payload),
         ("note.txt", b"job/matrix/matrix"),
     ]);
-    let (job, read) = probe(&other);
-    assert!(!job && read < 100_000, "{job} after {read} bytes");
-    let (job, read) = probe(&zip(&[
-        ("big.bin", &payload),
-        ("Job\\MATRIX\\Matrix.Z", b"x"),
-    ]));
-    assert!(job && read < 100_000, "{job} after {read} bytes");
+    check_probe(&other, false);
+    check_probe(
+        &zip(&[("big.bin", &payload), ("Job\\MATRIX\\Matrix.Z", b"x")]),
+        true,
+    );
 }
 
 /// GT-ARCHIVE-4.1
 #[test]
 fn a_large_tar_is_told_from_its_headers() {
     let payload = vec![b'x'; 10 * MIB];
-    let (job, read) = probe(&tar(&[("big.bin", &payload), ("a/steps/x", b"x")]));
-    assert!(!job && read < 100_000, "{job} after {read} bytes");
-    let (job, read) = probe(&tar(&[("big.bin", &payload), ("job/matrix/matrix", b"x")]));
-    assert!(job && read < 100_000, "{job} after {read} bytes");
+    check_probe(&tar(&[("big.bin", &payload), ("a/steps/x", b"x")]), false);
+    check_probe(
+        &tar(&[("big.bin", &payload), ("job/matrix/matrix", b"x")]),
+        true,
+    );
 }
 
 /// GT-ARCHIVE-3.4: a name record of 1 MiB is read, a longer one refuses the archive.
@@ -190,20 +169,12 @@ fn an_archive_inside_gzip_or_compress_is_unpacked_to_tell() {
     let mut packed = gzip(&job);
     let end = packed.len() - 8;
     packed.truncate(end);
-    packed.extend(crc32(&job).to_le_bytes());
+    packed.extend(zip::crc32(&job).to_le_bytes());
     packed.extend((job.len() as u32).to_le_bytes());
     assert!(is_job_archive("job.zip.gz", &packed));
     assert!(probe(&packed).0);
     let features = include_bytes!("odb/compress/features.Z");
     assert!(!probe(features).0);
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(!0u32, |c, &b| {
-        (0..8).fold(c ^ u32::from(b), |c, _| {
-            c >> 1 ^ if c & 1 == 1 { 0xEDB8_8320 } else { 0 }
-        })
-    })
 }
 
 /// A file that may not be read.

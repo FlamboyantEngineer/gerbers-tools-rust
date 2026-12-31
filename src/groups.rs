@@ -157,13 +157,20 @@ fn is_drill_file(path: &str) -> bool {
 /// `amp-RoundHoles-Plated`), or in digits that are (`amp_1_2`): the artwork beside it decides.
 /// The name is empty when nothing but a layer is named (`copper_top`, `drill_1_16`).
 fn board_names(path: &str) -> impl Iterator<Item = &str> {
-    let first = board_name_of_layer(path);
-    // A suffix such as -PTH may be part of the board name itself. Consider
-    // that spelling before taking off the first drill word.
-    let exact = file_name(path)
-        .rsplit_once('.')
-        .filter(|(stem, ext)| *stem != first && is_drill_extension(ext))
-        .map(|(stem, _)| stem);
+    const REPORT: &str = "Fabrication Testpoint Report for ";
+    let file = file_name(path);
+    let (stem, extension) = file.rsplit_once('.').unwrap_or((file, ""));
+    let netlist = is_netlist_extension(extension);
+    let report = stem
+        .split_at_checked(REPORT.len())
+        .and_then(|(prefix, board)| {
+            (netlist && prefix.eq_ignore_ascii_case(REPORT) && !board.is_empty()).then_some(board)
+        });
+    let first = report.unwrap_or_else(|| board_name_of_layer(stem, extension, netlist));
+    // A suffix such as -PTH may be part of the board name itself. A test
+    // report already gives the full board name after its prefix.
+    let exact = (stem != first && report.is_none() && (netlist || is_drill_extension(extension)))
+        .then_some(stem);
     let drill = is_drill_like(path);
     let shorter = std::iter::successors(Some(first), move |&name| {
         if !drill {
@@ -226,23 +233,13 @@ fn matched_name(path: &str, known: impl Fn(&str) -> bool) -> &str {
 
 /// The file name without the last part that names a layer; empty when the whole name does.
 // KiCad exports both canonical layer names and newer display names.
-fn board_name_of_layer(path: &str) -> &str {
-    const REPORT: &str = "Fabrication Testpoint Report for ";
-    let file = file_name(path);
-    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
-    if ext(path).eq_ignore_ascii_case("gbr")
+fn board_name_of_layer<'a>(stem: &'a str, extension: &str, netlist: bool) -> &'a str {
+    if extension.eq_ignore_ascii_case("gbr")
         && let Some((board, _)) = altium_layer(stem)
     {
         return board;
     }
-    if is_netlist(path)
-        && let Some((prefix, board)) = stem.split_at_checked(REPORT.len())
-        && prefix.eq_ignore_ascii_case(REPORT)
-        && !board.is_empty()
-    {
-        return board;
-    }
-    let is_layer = !is_job(path) && !is_netlist(path);
+    let is_layer = !is_job_extension(extension) && !netlist;
     if is_layer && let Some((board, _)) = split_words(stem) {
         return board;
     }
@@ -255,14 +252,14 @@ fn board_name_of_layer(path: &str) -> &str {
             "outline" | "profile" | "margin"
         );
         // Beside `profile.gbr`, a board can be called so (`profile.gtl`).
-        return if is_layer && generic && !is_board_image_extension(ext(path)) {
+        return if is_layer && generic && !is_board_image_extension(extension) {
             ""
         } else {
             stem
         };
     };
     let last = last.to_ascii_lowercase();
-    if is_job(path) {
+    if is_job_extension(extension) {
         return if last == "job" { head } else { stem };
     }
     if last == "drl" {
@@ -278,7 +275,7 @@ fn board_name_of_layer(path: &str) -> &str {
     let shorter = strip_drill_word(stem);
     if shorter != stem {
         // A copper or mask extension already tells us what layer this is.
-        return if is_board_image_extension(ext(path)) {
+        return if is_board_image_extension(extension) {
             stem
         } else {
             shorter
@@ -481,84 +478,71 @@ fn manifest<'a>(path: &str, bytes: &[u8], sources: &Sources<'a>) -> Result<Manif
     })
 }
 
-/// The files of one folder that a job may take besides those it lists, by board name in lower
-/// case.
+/// The jobs in one folder, indexed by board name, and the extra files of each.
 #[derive(Default)]
 struct Companions<'a> {
-    /// Drill files under each name they may have.
-    drills: BTreeMap<String, Vec<&'a str>>,
-    netlists: BTreeMap<String, Vec<&'a str>>,
-    /// The netlist, when there is only one.
-    only_netlist: Option<&'a str>,
-    /// Artwork that no job lists.
-    has_loose_artwork: bool,
+    jobs: usize,
+    owners: BTreeMap<String, BTreeSet<&'a str>>,
+    drills: BTreeMap<&'a str, Vec<&'a str>>,
+    netlists: BTreeMap<&'a str, Vec<&'a str>>,
+    /// The sole netlist, when no other job or loose artwork could own it.
+    fallback: Option<&'a str>,
 }
 
 impl<'a> Companions<'a> {
-    /// `files` are those in the folder that no job lists.
-    fn new(files: impl Iterator<Item = &'a str>) -> Self {
-        let mut found = Self::default();
-        let mut netlists = 0;
-        for path in files {
-            if is_netlist(path) {
-                netlists += 1;
-                found.only_netlist = (netlists == 1).then_some(path);
-                found
-                    .netlists
-                    .entry(board_name(path).to_lowercase())
-                    .or_default()
-                    .push(path);
-            }
-            if is_drill_file(path) {
-                for name in board_names(path) {
-                    let list = found.drills.entry(name.to_lowercase()).or_default();
-                    if list.last() != Some(&path) {
-                        list.push(path);
-                    }
-                }
-            }
-            found.has_loose_artwork |= is_gerber_extension(ext(path)) && !is_drill_like(path);
+    /// A job can name its board even when the layers live in another folder.
+    /// Collect every job's names before matching a drill or netlist.
+    fn register(&mut self, sources: &Sources<'a>, job: &'a str, layers: &[&'a str]) {
+        self.jobs += 1;
+        if layers.is_empty() {
+            return;
         }
-        found
+        let name = board_name(job).to_lowercase();
+        for name in std::iter::once(name).chain(layers.iter().map(|p| sources.key(p))) {
+            self.owners.entry(name).or_default().insert(job);
+        }
     }
 
-    /// The drill files, then the netlists of a job with these layers. KiCad commonly leaves
-    /// drills out of `FilesAttributes`. Without a netlist of its name it takes the only one, if
-    /// nothing else in the folder can own it (`only_job`).
-    fn of_job(
-        &self,
-        sources: &Sources<'a>,
-        job: &str,
-        layers: &[&'a str],
-        only_job: bool,
-    ) -> Vec<&'a str> {
-        let mut names: BTreeSet<String> = layers.iter().map(|p| sources.key(p)).collect();
-        names.insert(board_name(job).to_lowercase());
-        let dir = folder(job);
-        // The longest name that is known here decides: a drill for amp_1_2 must not also get
-        // attached to amp.
-        let belongs = |path: &str| {
-            let known =
-                |n: &str| names.contains(n) || sources.artwork.contains(&(dir, n.to_owned()));
-            names.contains(&matched_name(path, known).to_lowercase())
-        };
-        let drills: BTreeSet<&str> = names
-            .iter()
-            .filter_map(|n| self.drills.get(n))
-            .flatten()
-            .copied()
-            .filter(|p| belongs(p))
-            .collect();
-        let netlists: BTreeSet<&str> = names
-            .iter()
-            .filter_map(|n| self.netlists.get(n))
-            .flatten()
-            .copied()
-            .collect();
-        let fallback = self
-            .only_netlist
-            .filter(|_| only_job && netlists.is_empty());
-        drills.into_iter().chain(netlists).chain(fallback).collect()
+    /// Assign each unlisted file to the jobs matching its longest known
+    /// name. The input is in path order within each folder.
+    fn index(&mut self, sources: &Sources<'a>, files: impl Iterator<Item = &'a str>) {
+        let mut sole = self.jobs == 1;
+        for path in files {
+            let list = if is_netlist(path) {
+                sole &= self.fallback.is_none();
+                self.fallback = Some(path);
+                &mut self.netlists
+            } else if is_drill_file(path) {
+                &mut self.drills
+            } else {
+                if is_gerber_extension(ext(path)) && !is_drill_like(path) {
+                    sole = false;
+                }
+                continue;
+            };
+            let dir = sources.directory(path);
+            let name = matched_name(path, |n| {
+                self.owners.contains_key(n) || sources.artwork.contains(&(dir, n.to_owned()))
+            });
+            if let Some(jobs) = self.owners.get(&name.to_lowercase()) {
+                for &job in jobs {
+                    list.entry(job).or_default().push(path);
+                }
+            }
+        }
+        if !sole {
+            self.fallback = None;
+        }
+    }
+
+    fn take(&mut self, job: &str) -> Vec<&'a str> {
+        let mut found = self.drills.remove(job).unwrap_or_default();
+        if let Some(netlists) = self.netlists.remove(job) {
+            found.extend(netlists);
+        } else {
+            found.extend(self.fallback);
+        }
+        found
     }
 }
 
@@ -615,7 +599,7 @@ pub fn group_files_with<P: AsRef<str>>(
     let mut groups = Vec::new();
     let mut claimed = BTreeSet::new();
     let mut jobs = Vec::new();
-    let mut jobs_per_folder = BTreeMap::new();
+    let mut companions: BTreeMap<&str, Companions<'_>> = BTreeMap::new();
     for (path, original) in spelled.iter().filter(|(p, _)| is_job(p)) {
         let path = path.as_ref();
         // Why a job cannot be read is told when it is opened.
@@ -625,7 +609,10 @@ pub fn group_files_with<P: AsRef<str>>(
                 |m| m.map_or_else(|_| Vec::new(), |m| m.paths),
             );
         claimed.extend(layers.iter().copied());
-        *jobs_per_folder.entry(folder(path)).or_insert(0usize) += 1;
+        companions
+            .entry(folder(path))
+            .or_default()
+            .register(&sources, path, &layers);
         jobs.push((path, layers));
     }
     let mut folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -633,19 +620,16 @@ pub fn group_files_with<P: AsRef<str>>(
         let dir = sources.directory(path);
         folders.entry(dir).or_default().push(path);
     }
-    let companions: BTreeMap<&str, Companions<'_>> = folders
-        .iter()
-        .filter(|(dir, _)| jobs_per_folder.contains_key(*dir))
-        .map(|(&dir, files)| (dir, Companions::new(files.iter().copied())))
-        .collect();
+    for (&dir, files) in &mut companions {
+        if let Some(loose) = folders.get(dir) {
+            files.index(&sources, loose.iter().copied());
+        }
+    }
     for (job, mut layers) in jobs {
         if !layers.is_empty()
-            && let Some(files) = companions.get(folder(job))
+            && let Some(files) = companions.get_mut(folder(job))
         {
-            // A fallback must never take a later job's named netlist or
-            // one belonging to loose artwork in the same folder.
-            let only_job = jobs_per_folder[folder(job)] == 1 && !files.has_loose_artwork;
-            let found = files.of_job(&sources, job, &layers, only_job);
+            let found = files.take(job);
             claimed.extend(found.iter().copied());
             layers.extend(found);
         }
@@ -694,11 +678,11 @@ pub fn group_files_with<P: AsRef<str>>(
             set_of.extend(stems.into_keys().map(|name| (name, 0)));
         }
         for n in netlists {
-            let name = board_name(n).to_lowercase();
+            let name = sources.key(n);
             let set = set_of
                 .get(&name)
                 .copied()
-                .or((sets.len() == 1 && !jobs_per_folder.contains_key(dir)).then_some(0));
+                .or((sets.len() == 1 && !companions.contains_key(dir)).then_some(0));
             let set = set.unwrap_or(sets.len());
             if set == sets.len() {
                 sets.push((false, Vec::new()));
@@ -947,8 +931,10 @@ fn plan<'a>(paths: &'a [Cow<'_, str>], first: &[u8]) -> Result<Plan<'a>, Error> 
         .iter()
         .copied()
         .filter(|p| !listed.entries.contains_key(p) && sources.directory(p) == folder(head));
-    let found = Companions::new(unlisted).of_job(&sources, head, &listed.paths, true);
-    listed.paths.extend(found);
+    let mut companions = Companions::default();
+    companions.register(&sources, head, &listed.paths);
+    companions.index(&sources, unlisted);
+    listed.paths.extend(companions.take(head));
     let base = head.strip_suffix(name).unwrap_or("");
     let files = listed.paths.iter().map(|&path| Planned {
         name: path.strip_prefix(base).unwrap_or(path),

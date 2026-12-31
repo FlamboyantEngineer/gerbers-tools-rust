@@ -43,17 +43,13 @@ fn read_board(top: &str, netlist: &str) -> ecad_model::Design {
     read_set(&files.map(|(name, text)| SourceFile { name, text }))
 }
 
+fn top_and_ipc<'a>(top: &'a str, ipc: &'a str) -> [SourceFile<'a>; 2] {
+    [("test.gtl", top), ("test.ipc", ipc)].map(|(name, text)| SourceFile { name, text })
+}
+
 fn read_top(top: &str, ipc: &str) -> ecad_model::Design {
-    read_set(&[
-        SourceFile {
-            name: "b.gtl",
-            text: top,
-        },
-        SourceFile {
-            name: "b.ipc",
-            text: ipc,
-        },
-    ])
+    let files = [("b.gtl", top), ("b.ipc", ipc)];
+    read_set(&files.map(|(name, text)| SourceFile { name, text }))
 }
 
 /// The board's three files plus `netlist` as `board.ipc`.
@@ -863,16 +859,7 @@ fn kicad_x2_names_need_matching_copper_and_unambiguous_abbreviations() {
         let ipc = format!(
             "P  UNITS CUST 1\n327{short:<17}U1    -1          A01X+001000Y+001000\n{extra}999\n"
         );
-        read_with_points(&[
-            SourceFile {
-                name: "test.gtl",
-                text: &top,
-            },
-            SourceFile {
-                name: "test.ipc",
-                text: &ipc,
-            },
-        ])
+        read_with_points(&top_and_ipc(&top, &ipc))
     };
     for (full, short) in [
         ("Net-(D1-K)", "NET-(D1-K)"),
@@ -1052,16 +1039,7 @@ fn the_short_message_is_the_same_on_every_read() {
     top.push_str("M02*");
     ipc.push_str("999\n");
     let message = || {
-        let d = read_set(&[
-            SourceFile {
-                name: "test.gtl",
-                text: &top,
-            },
-            SourceFile {
-                name: "test.ipc",
-                text: &ipc,
-            },
-        ]);
+        let d = read_set(&top_and_ipc(&top, &ipc));
         d.diagnostics
             .iter()
             .find(|d| d.code == "gerber.netlist.short")

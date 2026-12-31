@@ -12,6 +12,8 @@ use gerber_tools::odb::{self, Options, Step, archive};
 
 #[path = "support/odb_job.rs"]
 mod odb_job;
+#[path = "support/zip.rs"]
+mod zip;
 use odb_job::{PROFILE, as_files, board, job, read};
 
 fn count(d: &Design, code: &str) -> usize {
@@ -159,49 +161,12 @@ fn attributes_of_a_part_are_read() {
     assert_eq!(own(1), [("MPN", "P-2"), ("mpn", "P-3"), name]);
 }
 
-/// The CRC-32 of a zip.
-fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(!0, |mut crc, &byte| {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
-        }
-        crc
-    })
-}
-
-/// A zip of `files`, not compressed. The checksum of the file `damaged` is wrong.
+/// Stored files, with the checksum of the file named by `damaged` changed.
 fn zip(files: &[(String, String)], damaged: &str) -> Vec<u8> {
-    let (mut out, mut directory) = (Vec::new(), Vec::new());
-    for (path, text) in files {
-        let at = u32::try_from(out.len()).unwrap().to_le_bytes();
-        let size = u32::try_from(text.len()).unwrap().to_le_bytes();
-        let crc = crc32(text.as_bytes()) ^ u32::from(path == damaged);
-        let name = u16::try_from(path.len()).unwrap().to_le_bytes();
-        // Method, time and date, then what both headers share.
-        let mut shared = vec![0; 6];
-        shared.extend([crc.to_le_bytes(), size, size].concat());
-        shared.extend(name);
-        shared.extend([0; 2]);
-        out.extend(b"PK\x03\x04\x14\0\0\0");
-        out.extend(&shared);
-        out.extend(path.as_bytes());
-        out.extend(text.as_bytes());
-        directory.extend(b"PK\x01\x02\x14\0\x14\0\0\0");
-        directory.extend(&shared);
-        directory.extend([0; 10]);
-        directory.extend(at);
-        directory.extend(path.as_bytes());
-    }
-    let count = u16::try_from(files.len()).unwrap().to_le_bytes();
-    let at = u32::try_from(out.len()).unwrap().to_le_bytes();
-    let size = u32::try_from(directory.len()).unwrap().to_le_bytes();
-    out.extend(directory);
-    out.extend(b"PK\x05\x06\0\0\0\0");
-    out.extend([count, count].concat());
-    out.extend([size, at].concat());
-    out.extend([0; 2]);
-    out
+    zip::pack(files, false, |name, data| {
+        zip::crc32(data) ^ u32::from(name == damaged)
+    })
+    .0
 }
 
 /// A job with one copper layer that holds `pads` pads.
@@ -269,6 +234,13 @@ fn the_limits_of_a_job_are_the_hosts() {
     assert!(board(&d).graphics.len() < 20);
 }
 
+#[track_caller]
+fn jobs_in_zip(bytes: &[u8]) -> (Vec<String>, Vec<odb::JobFiles>) {
+    let names = archive::entry_names("fab.zip", bytes, &odb::Limits::default()).unwrap();
+    let jobs = odb::find_jobs(&names);
+    (names, jobs)
+}
+
 /// GT-ODB-1.9: a job that is left unread is named, and can be asked for.
 #[test]
 fn the_other_jobs_of_an_archive_are_named() {
@@ -279,10 +251,11 @@ fn the_other_jobs_of_an_archive_are_named() {
     }
     // An older job that the first one keeps is part of it.
     files.push(("RevA/user/old/matrix/matrix".to_owned(), String::new()));
+    let bytes = zip(&files, "");
     let read = |root: Option<&str>| {
         let mut options = Options::default();
         options.root = root.map(str::to_owned);
-        odb::read_archive("fab.zip", &zip(&files, ""), &options)
+        odb::read_archive("fab.zip", &bytes, &options)
     };
     // The outline is one graphic more.
     let pads = |d: &Design| board(d).graphics.len() - 1;
@@ -295,9 +268,7 @@ fn the_other_jobs_of_an_archive_are_named() {
         "job: there is more than one job; read the one in RevA, not RevB"
     );
     assert_eq!(several.items, ["RevB"]);
-    let limits = odb::Limits::default();
-    let names = archive::entry_names("fab.zip", &zip(&files, ""), &limits).unwrap();
-    let jobs = odb::find_jobs(&names);
+    let (_, jobs) = jobs_in_zip(&bytes);
     assert_eq!(jobs[2].root, "RevB");
     let d = read(Some(&jobs[2].root)).unwrap();
     assert_eq!((pads(&d), count(&d, "odb.job.several")), (2, 0));
@@ -344,8 +315,7 @@ fn a_job_keeps_its_layers_across_root_spellings() {
 
     let bytes = zip(&files, duplicate);
     let mut options = Options::default();
-    let names = archive::entry_names("fab.zip", &bytes, &options.limits).unwrap();
-    let jobs = odb::find_jobs(&names);
+    let (names, jobs) = jobs_in_zip(&bytes);
     assert_eq!(jobs.len(), 2);
     let job = &jobs[0];
     assert_eq!(job.root, "./J");
@@ -374,8 +344,7 @@ fn repeated_separators_after_the_job_folder_keep_one_board() {
     files.push(("J/matrix/matrix.Z".to_owned(), String::new()));
     let bytes = zip(&files, "");
     let mut options = Options::default();
-    let names = archive::entry_names("fab.zip", &bytes, &options.limits).unwrap();
-    let jobs = odb::find_jobs(&names);
+    let (names, jobs) = jobs_in_zip(&bytes);
     assert_eq!(jobs.len(), 1);
     let job = &jobs[0];
     assert_eq!(job.matrix, names[0]);
@@ -404,8 +373,7 @@ fn an_archive_can_hold_both_absolute_and_relative_jobs() {
     }
     let bytes = zip(&files, "");
     let mut options = Options::default();
-    let names = archive::entry_names("fab.zip", &bytes, &options.limits).unwrap();
-    let jobs = odb::find_jobs(&names);
+    let (_, jobs) = jobs_in_zip(&bytes);
     assert_eq!(jobs.len(), 2);
     let first = odb::read_archive("fab.zip", &bytes, &options).unwrap();
     let note = first

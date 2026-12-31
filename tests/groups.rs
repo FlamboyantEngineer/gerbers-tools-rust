@@ -119,6 +119,58 @@ fn exact_board_stem_can_end_in_a_drill_word() {
     }
 }
 
+/// GT-GROUP-3.3: different jobs can name the same board through their listed layers.
+#[test]
+fn jobs_with_artwork_in_subfolders_share_only_exact_companions() {
+    let paths = [
+        "a.gbrjob",
+        "b.gbrjob",
+        "c.gbrjob",
+        "layers/amp.gtl",
+        "layers/amp-PTH.gtl",
+        "amp-PTH.drl",
+        "amp-PTH.ipc",
+        "amp.ipc",
+    ];
+    let groups = group_files(&paths, &mut |job: &str| {
+        let board = if job == paths[0] { "amp" } else { "amp-PTH" };
+        let text = format!(r#"{{"FilesAttributes":[{{"Path":"layers/{board}.gtl"}}]}}"#);
+        Ok(Some(text.into_bytes()))
+    });
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].documents, [paths[0], paths[3], paths[7]]);
+    for i in [1, 2] {
+        assert_eq!(
+            groups[i].documents,
+            [paths[i], paths[4], paths[5], paths[6]]
+        );
+    }
+}
+
+/// GT-GROUP-2.3: a plating suffix can belong to a netlist's board name too.
+#[test]
+fn netlists_match_the_longest_loose_board_name() {
+    let paths = [
+        "amp.gbl",
+        "amp.gtl",
+        "amp.ipc",
+        "amp-PTH.gbl",
+        "amp-PTH.gtl",
+        "AMP-pth.d356",
+    ];
+    let groups = group_files(&paths, &mut |_: &str| Ok(None));
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].documents, paths[3..]);
+    assert_eq!(groups[1].documents, paths[..3]);
+
+    // Without that board, the shorter match is still available.
+    let other = [paths[0], paths[1], paths[5], "psu.gbl", "psu.gtl"];
+    let groups = group_files(&other, &mut |_: &str| Ok(None));
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].documents, other[..3]);
+    assert_eq!(groups[1].documents, other[3..]);
+}
+
 #[test]
 fn a_known_non_drill_needs_an_explicit_job_function() {
     let paths = [

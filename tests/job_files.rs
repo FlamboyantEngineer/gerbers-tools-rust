@@ -104,6 +104,28 @@ fn in_memory_files_follow_the_job_even_when_given_in_reverse() {
     assert_eq!(board.graphics[0].layer, Layer::TOP_COPPER);
 }
 
+/// GT-GROUP-3.3: the caller can supply more than one board when opening a job directly.
+#[test]
+fn an_unlisted_netlist_stays_with_its_loose_artwork_on_open() {
+    let job = r#"{"FilesAttributes":[{"Path":"amp.gtl"}]}"#;
+    let entries = [
+        ("amp.gbrjob", job),
+        ("amp.gtl", FLASH),
+        ("other.gtl", FLASH),
+        (
+            "other.ipc",
+            "P  UNITS SI\n327SIG              U1    -1          A01X+000000Y+000000\n999\n",
+        ),
+    ];
+    let opened = open_both(&entries);
+    assert_eq!(opened.read, ["amp.gbrjob", "amp.gtl"]);
+    assert_eq!(opened.design.board.unwrap().nets.len(), 0);
+
+    let sole = open_both(&[entries[0], entries[1], entries[3]]);
+    assert_eq!(sole.read, ["amp.gbrjob", "amp.gtl", "other.ipc"]);
+    assert!(sole.design.board.unwrap().net_by_name("SIG").is_some());
+}
+
 /// GT-GROUP-1.1, GT-GROUP-3.3: artwork and drills in separate roots stay separate.
 #[test]
 fn a_rooted_job_cannot_take_a_relative_drill() {

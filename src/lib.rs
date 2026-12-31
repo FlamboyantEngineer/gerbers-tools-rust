@@ -1933,6 +1933,8 @@ mod set_tests {
     use std::fmt::Write as _;
 
     const FLASH: &str = "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
+    const RECT: &str = "%FSLAX46Y46*%%MOMM*%%ADD10C,0.1*%D10*X0Y0D02*X10000000Y0D01*\
+            X10000000Y5000000D01*X0Y5000000D01*X0Y0D01*M02*";
 
     fn set(files: &[(&str, &str)]) -> Design {
         let files: Vec<SourceFile<'_>> = files
@@ -2127,9 +2129,7 @@ mod set_tests {
 
     #[test]
     fn mechanical_one_is_the_outline_without_a_profile_layer() {
-        let rect = "%FSLAX46Y46*%%MOMM*%%ADD10C,0.1*%D10*X0Y0D02*X10000000Y0D01*\
-            X10000000Y5000000D01*X0Y5000000D01*X0Y0D01*M02*";
-        let d = set(&[("b.GTL", FLASH), ("b.GM1", rect)]);
+        let d = set(&[("b.GTL", FLASH), ("b.GM1", RECT)]);
         assert_eq!(codes(&d), ["gerber.layers.outline-from-mechanical"]);
         assert_eq!(d.board.unwrap().outlines.len(), 1);
     }
@@ -2611,10 +2611,8 @@ mod set_tests {
     /// G4-6: an empty profile file does not block the mechanical layer 1 outline.
     #[test]
     fn an_empty_profile_falls_back_to_mechanical_one() {
-        let rect = "%FSLAX46Y46*%%MOMM*%%ADD10C,0.1*%D10*X0Y0D02*X10000000Y0D01*\
-            X10000000Y5000000D01*X0Y5000000D01*X0Y0D01*M02*";
         let empty = "%FSLAX46Y46*%%MOMM*%M02*";
-        let d = set(&[("b.GTL", FLASH), ("b.GM1", rect), ("b.GKO", empty)]);
+        let d = set(&[("b.GTL", FLASH), ("b.GM1", RECT), ("b.GKO", empty)]);
         assert_eq!(codes(&d), ["gerber.layers.outline-from-mechanical"]);
         assert!(
             d.diagnostics[0]
@@ -2810,17 +2808,7 @@ mod golden {
         assert!(b.graphics[1..].iter().all(|g| g.clear));
         let state = |at: Point| {
             let inside = |c: &ecad_model::geometry::Contour| {
-                let pts = c.flatten(100.0);
-                let (x, y) = (at.x as f64, at.y as f64);
-                let mut hit = false;
-                for (k, a) in pts.iter().enumerate() {
-                    let b = pts[(k + 1) % pts.len()];
-                    let (ax, ay, bx, by) = (a.x as f64, a.y as f64, b.x as f64, b.y as f64);
-                    if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax {
-                        hit = !hit;
-                    }
-                }
-                hit
+                ecad_model::outline::point_in_polygon(at, &c.flatten(100.0))
             };
             let mut dark = false;
             for g in &b.graphics {

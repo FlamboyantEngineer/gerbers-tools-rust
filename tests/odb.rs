@@ -15,6 +15,8 @@ use gerber_tools::odb::{self, Limits, OdbFile, Options};
 mod odb_files;
 #[path = "support/tar_member.rs"]
 mod tar_member;
+#[path = "support/zip.rs"]
+mod zip;
 
 fn demo_files() -> Vec<(String, Vec<u8>)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/odb/demo");
@@ -469,19 +471,10 @@ fn tar(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-/// CRC-32 of gzip and zip, one bit at a time.
-fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(!0u32, |c, &b| {
-        (0..8).fold(c ^ u32::from(b), |c, _| {
-            c >> 1 ^ if c & 1 == 1 { 0xEDB8_8320 } else { 0 }
-        })
-    })
-}
-
 fn gzip(data: &[u8]) -> Vec<u8> {
     let mut gz = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3];
     gz.extend(miniz_oxide::deflate::compress_to_vec(data, 6));
-    gz.extend(crc32(data).to_le_bytes());
+    gz.extend(zip::crc32(data).to_le_bytes());
     gz.extend((data.len() as u32).to_le_bytes());
     gz
 }
@@ -518,58 +511,14 @@ fn reads_a_tgz() {
 
 #[test]
 fn reads_a_zip() {
-    // Deflated entries, with a central directory.
-    let mut out = Vec::new();
-    let mut central = Vec::new();
     let files = demo_files();
-    for (name, data) in &files {
-        let packed = miniz_oxide::deflate::compress_to_vec(data, 6);
-        let offset = out.len() as u32;
-        let mut local = Vec::new();
-        local.extend(b"PK\x03\x04");
-        local.extend(20u16.to_le_bytes());
-        local.extend(0u16.to_le_bytes());
-        local.extend(8u16.to_le_bytes());
-        local.extend([0u8; 4]); // time, date
-        local.extend(crc32(data).to_le_bytes());
-        local.extend((packed.len() as u32).to_le_bytes());
-        local.extend((data.len() as u32).to_le_bytes());
-        local.extend((name.len() as u16).to_le_bytes());
-        local.extend(0u16.to_le_bytes());
-        local.extend(name.as_bytes());
-        out.extend(local);
-        out.extend(&packed);
-        central.extend(b"PK\x01\x02");
-        central.extend(20u16.to_le_bytes());
-        central.extend(20u16.to_le_bytes());
-        central.extend(0u16.to_le_bytes());
-        central.extend(8u16.to_le_bytes());
-        central.extend([0u8; 4]);
-        central.extend(crc32(data).to_le_bytes());
-        central.extend((packed.len() as u32).to_le_bytes());
-        central.extend((data.len() as u32).to_le_bytes());
-        central.extend((name.len() as u16).to_le_bytes());
-        central.extend([0u8; 8]); // extra, comment, disk, internal attrs
-        central.extend([0u8; 4]); // external attrs
-        central.extend(offset.to_le_bytes());
-        central.extend(name.as_bytes());
-    }
-    let cd_offset = out.len() as u32;
-    out.extend(&central);
-    out.extend(b"PK\x05\x06");
-    out.extend([0u8; 4]);
-    out.extend((files.len() as u16).to_le_bytes());
-    out.extend((files.len() as u16).to_le_bytes());
-    out.extend((central.len() as u32).to_le_bytes());
-    out.extend(cd_offset.to_le_bytes());
-    out.extend(0u16.to_le_bytes());
+    let (mut out, cd) = zip::pack(&files, true, |_, data| zip::crc32(data));
     let d = odb::read_archive("demo.zip", &out, &Options::default()).unwrap();
     check_demo(&d);
 
     assert!(is_job("demo.zip", &out));
 
     // GT-ARCHIVE-3.3: a password or another method is told apart from damage.
-    let cd = cd_offset as usize;
     for (at, value, reason) in [(6, 1, "needs a password"), (cd + 10, 12, "method 12")] {
         let mut other = out.clone();
         other[at] = value;
@@ -582,7 +531,7 @@ fn reads_a_zip() {
 
     // G7-4: contents that do not match the checksum are refused; the names still read.
     let mut damaged = out.clone();
-    damaged[cd_offset as usize + 16] ^= 1;
+    damaged[cd + 16] ^= 1;
     let refused = odb::archive::unpack("bad.zip", &damaged, &Limits::default()).unwrap_err();
     assert!(
         matches!(&refused, Error::Damaged(why) if why.contains("checksum")),

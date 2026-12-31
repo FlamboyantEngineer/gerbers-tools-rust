@@ -48,19 +48,15 @@ fn graphic(layer: Layer, art: &Art, net: Option<usize>) -> Graphic {
             (Shape::Line { start, end }, Some(width))
         }
     };
+    let stroke = Stroke {
+        width: width.map_or(-1, mm),
+        ..Stroke::default()
+    };
     Graphic {
-        layer,
-        shape,
-        stroke: Stroke {
-            width: width.map_or(-1, mm),
-            ..Stroke::default()
-        },
         filled: width.is_none(),
-        component: None,
         net,
         clear: art.clear,
-        keepout: None,
-        id: None,
+        ..Graphic::new(layer, shape, stroke)
     }
 }
 

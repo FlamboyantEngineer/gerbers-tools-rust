@@ -2646,18 +2646,7 @@ mod behaviour_tests {
 
     /// Whether `p` is inside the filled area of `img` (dark minus later clear items).
     fn covered(img: &Image, p: Point) -> bool {
-        let inside = |pts: &[Point]| {
-            let (x, y) = (p.x as f64, p.y as f64);
-            let mut hit = false;
-            for (k, a) in pts.iter().enumerate() {
-                let b = pts[(k + 1) % pts.len()];
-                let (ax, ay, bx, by) = (a.x as f64, a.y as f64, b.x as f64, b.y as f64);
-                if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax {
-                    hit = !hit;
-                }
-            }
-            hit
-        };
+        let inside = |pts: &[Point]| outline::point_in_polygon(p, pts);
         let mut on = false;
         for it in &img.items {
             let hit = match &it.shape {

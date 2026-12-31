@@ -126,6 +126,35 @@ fn an_unlisted_netlist_stays_with_its_loose_artwork_on_open() {
     assert!(sole.design.board.unwrap().net_by_name("SIG").is_some());
 }
 
+/// GT-GROUP-3.3 applies both at discovery and when callers supply the whole folder.
+#[test]
+fn a_listed_netlist_or_loose_drill_prevents_netlist_fallback() {
+    let job = r#"{"FilesAttributes":[{"Path":"amp.gtl"}]}"#;
+    let listed = r#"{"FilesAttributes":[{"Path":"amp.gtl"},{"Path":"amp.ipc"}]}"#;
+    for (manifest, third, claimed) in [(job, "other.drl", 2), (listed, "amp.ipc", 3)] {
+        let entries = [
+            ("amp.gbrjob", manifest),
+            ("amp.gtl", FLASH),
+            (third, ""),
+            ("other.ipc", ""),
+        ];
+        let paths = entries.map(|e| e.0);
+        let groups = group_files(&paths, &mut files(&entries));
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].documents, paths[..claimed]);
+        assert_eq!(groups[1].documents, paths[claimed..]);
+        assert_eq!(open_both(&entries).read, paths[..claimed]);
+    }
+    let missing = [
+        ("amp.gbrjob", listed),
+        ("amp.gtl", FLASH),
+        ("other.ipc", ""),
+    ];
+    let opened = open_both(&missing);
+    assert_eq!(opened.read, ["amp.gbrjob", "amp.gtl"]);
+    assert_eq!(opened.missing, ["amp.ipc"]);
+}
+
 /// GT-GROUP-1.1, GT-GROUP-3.3: artwork and drills in separate roots stay separate.
 #[test]
 fn a_rooted_job_cannot_take_a_relative_drill() {

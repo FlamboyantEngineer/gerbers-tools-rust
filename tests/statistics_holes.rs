@@ -314,6 +314,36 @@ fn a_routed_cut_is_one_slot() {
     assert_eq!(found.unique, slots(2));
 }
 
+/// GT-STAT-4.3, 4.4 and GT-DRILL-7.4. The two plots describe the same arc.
+#[test]
+fn mixed_drill_formats_keep_source_order_and_count_each_arc_once() {
+    let gerber = "%FSLAX46Y46*%%MOMM*%%TF.FileFunction,Plated,1,2,PTH,Route*%%ADD10C,1*%\
+        D10*X0Y0D02*G03X10000000I5000000D01*M02*";
+    let program = drill(
+        "Plated,1,2,PTH",
+        "T1C1.0\n",
+        "T1\nG00X0.0Y0.0\nG03X10.0I5.0\n",
+    );
+    let sources = ["route.gbr", "route.drl"];
+    let read = set(&[(sources[0], gerber), (sources[1], &program)]);
+    let found = read.hole_statistics();
+    assert_eq!(
+        found
+            .files
+            .iter()
+            .map(|f| f.file.as_str())
+            .collect::<Vec<_>>(),
+        sources
+    );
+    assert_eq!(found.all, HoleCount { holes: 0, slots: 2 });
+    assert_eq!(found.duplicates.slots, 1);
+    let board = read.design.board.unwrap();
+    assert_eq!(board.fabrication.hole_sources, sources);
+    assert!(board.holes.len() > 2);
+    assert_eq!(board.fabrication.holes.len(), board.holes.len());
+    assert!(board.fabrication.holes.iter().all(|h| h.source == Some(1)));
+}
+
 fn job(drill: &str, tools: &str) -> HoleStatistics {
     let matrix = "STEP {\nCOL=1\nNAME=PCB\n}\n\
         LAYER {\nROW=1\nCONTEXT=BOARD\nTYPE=SIGNAL\nNAME=TOP\n}\n\

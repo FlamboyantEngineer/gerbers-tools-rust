@@ -66,7 +66,7 @@ impl Look {
             }
             Aperture::Rect { w, h, .. } => Some(plain(PadShape::Rect, *w, *h)),
             Aperture::Obround { w, h, .. } => Some(plain(PadShape::Oval, *w, *h)),
-            Aperture::Macro(pieces) => named(pieces, area(shapes)),
+            Aperture::Macro(pieces) => named(pieces, shapes),
             Aperture::Polygon { .. } | Aperture::Block(_) => None,
         };
         found.unwrap_or_else(|| {
@@ -99,11 +99,10 @@ fn area(shapes: &[Shape]) -> f64 {
     shapes.sum()
 }
 
-/// The rectangle, oval, circle or rounded rectangle that a macro of this area makes. Programs write these as a box
+/// The rectangle, oval, circle or rounded rectangle a macro makes. Programs write these as a box
 /// with a disc at each corner or end.
-fn named(pieces: &[Exposed], area: f64) -> Option<Look> {
+fn named(pieces: &[Exposed], shapes: &[Shape]) -> Option<Look> {
     let mut discs: Vec<(Point, Coord)> = Vec::new();
-    let mut boxes: Vec<[Point; 4]> = Vec::new();
     for (piece, dark) in pieces {
         if !dark {
             return None;
@@ -111,12 +110,15 @@ fn named(pieces: &[Exposed], area: f64) -> Option<Look> {
         match piece {
             Piece::Circle { center, radius } if *radius > 0 => {
                 if !discs.contains(&(*center, *radius)) {
+                    // No supported shape needs more than four distinct discs.
+                    if discs.len() == 4 {
+                        return None;
+                    }
                     discs.push((*center, *radius));
                 }
             }
-            Piece::Circle { .. } => {}
-            Piece::Outline { outline, holes } if holes.is_empty() => boxes.extend(corners(outline)),
-            Piece::Outline { .. } => return None,
+            Piece::Outline { holes, .. } if !holes.is_empty() => return None,
+            _ => {}
         }
     }
     let radius = discs.first().map_or(0, |d| d.1);
@@ -125,7 +127,14 @@ fn named(pieces: &[Exposed], area: f64) -> Option<Look> {
     }
     let (a, b, c, d) = match discs[..] {
         [] => {
-            let &[a, b, c, d] = boxes.first().filter(|_| boxes.len() == 1)?;
+            let mut boxes = pieces.iter().filter_map(|(piece, _)| match piece {
+                Piece::Outline { outline, .. } => corners(outline),
+                Piece::Circle { .. } => None,
+            });
+            let [a, b, c, d] = boxes.next()?;
+            if boxes.next().is_some() {
+                return None;
+            }
             (a, b, c, d)
         }
         [(a, _)] => (a, a, a, a),
@@ -144,22 +153,24 @@ fn named(pieces: &[Exposed], area: f64) -> Option<Look> {
         _ => return None,
     };
     rounded(a, b, c, d, radius)
-        .filter(|(_, expected)| (expected - area).abs() <= expected * SAME_AREA)
+        .filter(|(_, expected)| (expected - area(shapes)).abs() <= expected * SAME_AREA)
         .map(|(look, _)| look)
 }
 
 /// The corners of an outline of four straight sides.
 fn corners(outline: &Contour) -> Option<[Point; 4]> {
-    let mut points = vec![outline.start];
+    let mut points = [outline.start; 4];
+    let mut count = 1;
     for segment in &outline.segments {
         let PathSegment::Line { to } = segment else {
             return None;
         };
-        if points.last() != Some(to) && *to != outline.start {
-            points.push(*to);
+        if points[count - 1] != *to && *to != outline.start {
+            *points.get_mut(count)? = *to;
+            count += 1;
         }
     }
-    points.try_into().ok()
+    (count == points.len()).then_some(points)
 }
 
 /// The shape that a disc of `radius` covers inside and along the rectangle of these corners, and its area. `None` when
@@ -231,17 +242,10 @@ mod tests {
         (*flashes[0].look).clone()
     }
 
-    const ROUND_RECT: &str = "%AMRoundRect*4,1,4,$2,$3,$4,$5,$6,$7,$8,$9,$2,$3,0*\
-        1,1,$1+$1,$2,$3*1,1,$1+$1,$4,$5*1,1,$1+$1,$6,$7*1,1,$1+$1,$8,$9*\
-        20,1,$1+$1,$2,$3,$4,$5,0*20,1,$1+$1,$4,$5,$6,$7,0*20,1,$1+$1,$6,$7,$8,$9,0*\
-        20,1,$1+$1,$8,$9,$2,$3,0*%";
-
     /// GT-LAYER-9.3: the macros of the usual programs give the shape they stand for.
     #[test]
     fn macros_of_simple_shapes_are_named() {
-        let r = look(&format!(
-            "{ROUND_RECT}%ADD10RoundRect,0.25X-0.45X0.2625X-0.45X-0.2625X0.45X-0.2625X0.45X0.2625X0*%"
-        ));
+        let r = look(&crate::gerber_macro::round_rect(0.45, 0.2625));
         let round = PadShape::RoundRect {
             corner_radius: 250_000,
         };

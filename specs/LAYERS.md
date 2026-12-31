@@ -12,7 +12,8 @@ comes before all this ([SETS.md](SETS.md)). Drill holes are in
   its first test or conductor record. A file without such a record is none.
 - **1.2** A drill file: the first line that is neither empty nor a comment is `M48`.
 - **1.3** Gerber: `%FS` anywhere, or in the first 4096 bytes `%MO`, or `G04` and `D0`, or a format or unit command
-  inside a `%…%` block of several commands (`%INTOP*FSLAX24Y24*MOMM*%`).
+  inside a `%…%` block of several commands (`%INTOP*FSLAX24Y24*MOMM*%`). Identification joins lines
+  inside these commands as in GT-GERBER-1.1.
 - **1.4** A drill file: in the first 4096 bytes a tool definition (`T<n>` and `C<d>`, and nothing but letters with
   numbers in the line), or `METRIC` or `INCH`, alone or with zeros and digits after a comma, beside another drill
   block. Also a file of nothing but the blocks of a drill program up to the first with X and Y, which comes after

@@ -41,7 +41,8 @@ holes and slots, plating, layer pair, warnings.
 - **2.7** A line with a coordinate that is no number (`X1.0.5`, `X1,5`, `X` alone) is skipped, with
   `gerber.drill.bad-number`.
 - **2.8** `DrillFile::format` is the unit and format its integers were read with, `None` without integers, and
-  `format_assumed` tells that the file does not declare its digits or its zeros. A format in `ReadOptions` is used in
+  `format_assumed` tells that the file does not declare its digits or its zeros, even if every integer is zero.
+  A format in `ReadOptions` is used in
   place of all that the file declares and the reader would assume, the unit too.
 
 ## GT-DRILL-3 Tools
@@ -78,7 +79,8 @@ holes and slots, plating, layer pair, warnings.
   one that is not drawn.
 - **4.8** `G05`, `G90` and `G91` may also follow the coordinates of a block, and count for it.
 - **4.9** The pieces of one cut share a number (`Drilled::route`): from `M15`, `G00` or the choice of a tool to the next of
-  these, to `M16`, `M17` or `G05`. Each copy of a pattern has numbers of its own. Holes and `G85` slots have none.
+  these, to `M16`, `M17` or `G05`. A standalone `G00` or `G05` ends the cut even without coordinates.
+  Each copy of a pattern has numbers of its own. Holes and `G85` slots have none.
 
 ## GT-DRILL-5 Plating
 
@@ -108,16 +110,18 @@ holes and slots, plating, layer pair, warnings.
 - **7.1** Every hole and slot becomes a `Hole`: its centre, the tool diameter, for a slot its whole length
   and its direction, plating and span. Holes are not joined to pads or vias.
 - **7.2** A Gerber file whose function is `Plated`, `NonPlated` or `MixedPlating` also gives holes: filled
-  circles, flashed obrounds, and lines and arcs drawn with a round aperture. Clear and other objects stay
+  circles, flashed obrounds, and lines and arcs drawn with a round aperture. The 100 mm tool diameter
+  limit also applies to lines and arcs. Wider drawings, clear objects and other shapes stay
   artwork on the drill layer, the dark ones with one `gerber.drill.unsupported` for the file. In a `MixedPlating` file,
   the aperture's `TA.AperFunction,Plated` or `TA.AperFunction,NonPlated` determines plating first,
   then the file name. Rule 7.3 applies to duplicates and 5.2 supplies the default.
 - **7.3** A hole in both an Excellon and a Gerber drill file (same span, ends within 3 µm in X and in Y,
   diameter within 4 µm, either direction) counts once, from the Excellon file. When that file does not say
   whether it is plated, the Gerber file does; plated wins when Gerber files disagree. The same goes
-  for its via type.
+  for its via type. Several tools at the same Excellon position and diameter share that evidence.
+  A nearby position receives evidence only from Gerber holes within tolerance of that position.
 - **7.4** Each hole has a `HoleRecord` in `Board::fabrication`, with its file in `source`, an index into
-  `hole_sources`, the drill files in order.
+  `hole_sources`, the drill files in input order across both formats.
 - **7.5** Its function is that of the tool or the aperture (`TA.AperFunction`): `ViaDrill`, `ComponentDrill`,
   `ComponentDrill,PressFit`, `MechanicalDrill`, `CastellatedDrill` or `BackDrill`, behind `Plated,PTH,` or alone. No
   size and no name makes a hole a via, and no file function names a microvia.

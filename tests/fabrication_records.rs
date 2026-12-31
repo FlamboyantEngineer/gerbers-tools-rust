@@ -13,6 +13,8 @@ use ecad_model::{Board, Design, Owner, Point};
 use gerber_tools::odb::{self, Options};
 use gerber_tools::{SourceFile, read_group, read_set};
 
+#[path = "support/gerber_macro.rs"]
+mod gerber_macro;
 #[path = "support/odb_files.rs"]
 mod odb_files;
 
@@ -158,14 +160,8 @@ fn copies_of_a_flash_are_lands_of_their_own() {
 /// GT-LAYER-9.3
 #[test]
 fn a_macro_of_a_known_shape_is_named() {
-    // The rounded rectangle that KiCad writes: an outline between four discs, joined by lines.
-    let round = "%AMRoundRect*0 Rectangle with rounded corners*4,1,4,$2,$3,$4,$5,$6,$7,$8,$9,$2,$3,0*\
-        1,1,$1+$1,$2,$3*1,1,$1+$1,$4,$5*1,1,$1+$1,$6,$7*1,1,$1+$1,$8,$9*\
-        20,1,$1+$1,$2,$3,$4,$5,0*20,1,$1+$1,$4,$5,$6,$7,0*20,1,$1+$1,$6,$7,$8,$9,0*\
-        20,1,$1+$1,$8,$9,$2,$3,0*%";
-    let board = top(&format!(
-        "{round}%ADD10RoundRect,0.25X-0.75X0.25X-0.75X-0.25X0.75X-0.25X0.75X0.25X0*%D10*X0Y0D03*"
-    ));
+    let aperture = gerber_macro::round_rect(0.75, 0.25);
+    let board = top(&format!("{aperture}D10*X0Y0D03*"));
     let found = flash(&board);
     let Some(PadShape::RoundRect { .. }) = found.shape else {
         panic!("{found:?}")

@@ -51,8 +51,9 @@ Code: `src/groups.rs`, and `src/job.rs` for job files alone. `group_files` finds
 - **3.3** The documents of the group are the job file, its files in order, then the drill files and netlists
   of the same board name in its folder. The longest matching name among the jobs and artwork in that
   folder decides which jobs take each companion. A job also counts under the board names of its listed
-  files, even when those files live elsewhere. A netlist of another name is taken when it is the only
-  one and nothing else in the folder could own it. This also applies when opening a job directly.
+  files, even when those files live elsewhere. A netlist of another name is taken only if the job
+  lists no netlist and the folder has no other netlist, job, loose artwork or loose drill set.
+  A listed netlist still counts when missing. This also applies when opening a job directly.
 - **3.4** Jobs may share files. A job that cannot be read is a group of its own, so that opening it shows why.
 
 ## GT-GROUP-4 Reading

@@ -67,6 +67,7 @@
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `gerber.layers.duplicate-layer` | warning | Two files draw one layer |
+| `gerber.layers.edge-plating` | note | The edge of the board is plated, and no file says which edges |
 | `gerber.layers.land-limit` | note | More lands than the limit; the rest have no records |
 | `gerber.layers.layer-order` | warning | The order of the inner layers is a guess |
 | `gerber.layers.missing-file` | warning | A file that a job file lists is not among the files, or may not be followed |

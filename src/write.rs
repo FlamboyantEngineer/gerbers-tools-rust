@@ -349,8 +349,10 @@ fn file_function(board: &Board, layer: Layer) -> String {
         Layer::SolderPaste(s) => format!("Paste,{}", side(s)),
         Layer::Adhesive(s) => format!("Glue,{}", side(s)),
         Layer::Fabrication(s) => format!("AssemblyDrawing,{}", side(s)),
-        Layer::BoardOutline if board.plated_edges.is_empty() => "Profile,NP".to_owned(),
-        Layer::BoardOutline => "Profile,P".to_owned(),
+        Layer::BoardOutline if board.build.edge_plating || !board.plated_edges.is_empty() => {
+            "Profile,P".to_owned()
+        }
+        Layer::BoardOutline => "Profile,NP".to_owned(),
         Layer::Drill => "Drillmap".to_owned(),
         Layer::Courtyard(_) | Layer::Mechanical(_) | Layer::User(_) | Layer::KeepOut => {
             let info = board.layers.iter().find(|info| info.layer == layer);

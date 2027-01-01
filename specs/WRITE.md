@@ -22,7 +22,7 @@ diagnostics. IPC-D-356, ODB++ and job files are not written.
 - **2.1** The file is ASCII with LF line ends and ends with `M02`. The same input gives the same bytes. An aperture is
   defined once for each function it has.
 - **2.2** `FileFunction` follows from the layer: `Copper,L<n>,Top|Inr|Bot`, `Soldermask`, `Legend`, `Paste`, `Glue` and
-  `AssemblyDrawing` with the side, `Profile,NP` (`P` when the board has plated edges), `Drillmap`, and
+  `AssemblyDrawing` with the side, `Profile,NP` (`P` when the board has plated edges or its build options say so), `Drillmap`, and
   `OtherDrawing,<name of the layer>` for courtyards, mechanical, user and keep-out layers. The caller can give another
   one, and a mechanical, user, courtyard or keep-out layer with a function of the format in `LayerInfo::function`, such as
   `Vcut,Top`, has that. `FilePolarity` is `Negative` for a solder mask, which is drawn as its openings, and for a negative plane.

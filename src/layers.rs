@@ -457,6 +457,15 @@ pub(crate) fn is_plane_name(name: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether a `FileFunction` value is that of the profile of a board whose edge is plated: `Profile,P`.
+pub(crate) fn is_plated_profile(function: &str) -> bool {
+    let mut fields = function.split(',').map(str::trim);
+    fields
+        .next()
+        .is_some_and(|f| f.eq_ignore_ascii_case("profile"))
+        && fields.next().is_some_and(|f| f.eq_ignore_ascii_case("p"))
+}
+
 /// The layer named by a `FileFunction` value such as `Copper,L2,Inr`.
 pub(crate) fn from_file_function(rest: &str) -> Option<Layer> {
     let body = rest.split(['*', '\r', '\n']).next()?;

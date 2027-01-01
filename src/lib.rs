@@ -920,6 +920,16 @@ impl<'a> SetReader<'a> {
             report.drill_format = drill.format;
             report.drill_format_assumed = drill.format_assumed;
         }
+        board.build.edge_plating |= artwork.iter().any(|a| {
+            a.layer == Layer::BoardOutline
+                && (a.function.as_deref()).is_some_and(layers::is_plated_profile)
+        });
+        if board.build.edge_plating {
+            design.diagnostics.push(Diagnostic::info(
+                "gerber.layers.edge-plating",
+                "the edge of the board is plated; the files do not say which edges",
+            ));
+        }
         let mut profile = assemble_outline(&mut board, &regions, &mut design);
         let unbounded = board.outlines.is_empty();
         let first = design.diagnostics.len();

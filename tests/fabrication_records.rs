@@ -11,7 +11,7 @@ use ecad_model::layer::Layer;
 use ecad_model::stackup::{BuildOptions, EdgeConnector};
 use ecad_model::{Board, Design, Owner, Point};
 use gerber_tools::odb::{self, Options};
-use gerber_tools::{SourceFile, read_group, read_set};
+use gerber_tools::{SourceFile, read_group, read_set, write};
 
 #[path = "support/gerber_macro.rs"]
 mod gerber_macro;
@@ -319,6 +319,35 @@ fn a_job_file_states_the_build_of_the_board() {
 }
 
 /// A job of two copper layers and a through drill whose step has `files`.
+/// GT-LAYER-5.5: a profile says that the edge is plated, not where. Written again it says the same.
+#[test]
+fn a_plated_profile_says_that_the_edge_is_plated() {
+    let read = |function: &str| {
+        let outline = format!(
+            "%FSLAX46Y46*%%MOMM*%%TF.FileFunction,{function}*%%ADD10C,0.1*%D10*X0Y0D02*\
+             X5000000D01*Y5000000D01*X0D01*Y0D01*M02*"
+        );
+        set(&[("b-Edge_Cuts.gbr", &outline)])
+    };
+    let said = |design: &Design| {
+        let mut notes = design.diagnostics.iter();
+        notes.any(|d| d.code == "gerber.layers.edge-plating")
+    };
+    let plated = read("Profile,P");
+    let board = plated.board.as_ref().unwrap();
+    assert!(board.build.edge_plating && said(&plated));
+    assert!(board.outlines.len() == 1 && board.plated_edges.is_empty());
+    let bare = read("Profile,NP");
+    assert!(!bare.board.as_ref().unwrap().build.edge_plating && !said(&bare));
+    for (board, function) in [
+        (board, "Profile,P*"),
+        (bare.board.as_ref().unwrap(), "Profile,NP*"),
+    ] {
+        let written = write::layer(board, Layer::BoardOutline, &write::Options::default());
+        assert!(written.unwrap().text.contains(function));
+    }
+}
+
 fn job(files: &[(&str, &str)]) -> Board {
     let mut matrix = "STEP {\nCOL=1\nNAME=PCB\n}\n".to_owned();
     for (i, (name, kind, more)) in [

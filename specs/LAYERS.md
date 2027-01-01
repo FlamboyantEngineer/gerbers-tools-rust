@@ -113,6 +113,9 @@ Folders and case do not matter. The first rule that fits decides.
 - **5.4** `FabricationData::thickness` is the thickness that the job file states, and `None` for the usual 1.6 mm.
   `ImpedanceControlled`, `EdgePlating`, `EdgeConnector` and `EdgeConnectorBevelled` of its `GeneralSpecs` give `Board::build`
   when they are `true`.
+- **5.5** `Profile,P` sets `BuildOptions::edge_plating` too. Neither it nor the job file says which edges are plated, so
+  `Board::plated_edges` stays empty and `gerber.layers.edge-plating` says so. `Profile,NP` proves nothing: KiCad writes it
+  for every board. The viewers then show plating where copper reaches the edge (PV-DRAW-9.4 of pcb-viewer-rust).
 
 ## GT-LAYER-6 Polarity
 

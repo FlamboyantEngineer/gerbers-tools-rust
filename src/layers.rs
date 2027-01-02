@@ -178,7 +178,23 @@ pub fn is_job_extension(extension: &str) -> bool {
 /// assert_eq!(identify("amp.drl", "M48\nMETRIC\n"), FileKind::Drill { plated: None });
 /// ```
 pub fn identify(name: &str, text: &str) -> FileKind {
-    identify_with(name, text, None)
+    let text = crate::warning::strip_bom_str(text);
+    match classify(text) {
+        FileKind::Gerber(_) => {
+            let layer = crate::gerber::file_function(text)
+                .and_then(|values| from_file_function(&values.join(",")))
+                .or_else(|| from_name(name));
+            FileKind::Gerber(layer)
+        }
+        FileKind::Drill { .. } => {
+            let plated = excellon::file_function(text)
+                .as_deref()
+                .and_then(plating_from_function)
+                .or_else(|| plating_from_name(name));
+            FileKind::Drill { plated }
+        }
+        other => other,
+    }
 }
 
 /// [`identify`] for the bytes of a file: UTF-8, or Latin-1 when they are not valid UTF-8.
@@ -186,8 +202,8 @@ pub fn identify_bytes(name: &str, bytes: &[u8]) -> FileKind {
     identify(name, &crate::warning::decode(bytes))
 }
 
-pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) -> FileKind {
-    let text = crate::warning::strip_bom_str(text);
+/// Set readers already have to parse the attributes. Skip a second pass here.
+pub(crate) fn classify(text: &str) -> FileKind {
     let head = &text[..text.floor_char_boundary(4096)];
     if crate::ipc356::is_netlist(text) {
         return FileKind::Netlist;
@@ -205,24 +221,13 @@ pub(crate) fn identify_with(name: &str, text: &str, job_function: Option<&str>) 
             || head.contains("%MO")
             || head.contains("G04") && head.contains("D0")
             || has_joined_format(text));
-    let is_drill = header || !is_gerber && excellon::is_program(text);
-    if is_drill {
-        let function = file_function_in(text).or(job_function);
-        let plated = function
-            .and_then(plating_from_function)
-            .or_else(|| plating_from_name(name));
-        return FileKind::Drill { plated };
+    if is_gerber {
+        FileKind::Gerber(None)
+    } else if header || excellon::is_program(text) {
+        FileKind::Drill { plated: None }
+    } else {
+        FileKind::Unknown
     }
-    if !is_gerber {
-        return FileKind::Unknown;
-    }
-    // A layer's own X2 attribute, including one saved as a G04 comment,
-    // supersedes any file function provided by the job.
-    let function = file_function_in(text).or(job_function);
-    if let Some(layer) = function.and_then(from_file_function) {
-        return FileKind::Gerber(Some(layer));
-    }
-    FileKind::Gerber(from_name(name))
 }
 
 /// Whether a `%…%` block of several commands (`%INTOP*FSLAX24Y24*MOMM*%`) holds a format or a
@@ -240,14 +245,6 @@ fn has_joined_format(text: &str) -> bool {
                     .iter()
                     .any(|f| c.starts_with(f))
         })
-}
-
-/// The value of the first `TF.FileFunction` attribute written in `text` (as `%TF…*%` or as a
-/// `#@!` comment), up to its end. Identification needs it before the file is parsed; readers
-/// use their parsed attributes.
-pub(crate) fn file_function_in(text: &str) -> Option<&str> {
-    let (_, rest) = text.split_once("TF.FileFunction,")?;
-    rest.split(['*', '\r', '\n']).next()
 }
 
 /// Plating from a `FileFunction` (or `AperFunction`) value such as `Plated,1,2,PTH`:

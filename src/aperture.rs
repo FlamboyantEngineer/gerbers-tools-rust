@@ -1296,7 +1296,7 @@ mod tests {
         }
     }
 
-    /// Asserts that every piece, and so the whole shape, is centred near `at`.
+    /// Asserts that the bounding box of the whole shape is centred near `at`.
     fn assert_centred(pieces: &[Exposed], at: Point) {
         let mut all = BBox::EMPTY;
         for (piece, _) in pieces {
@@ -1457,22 +1457,23 @@ mod tests {
         assert!(radius - sum.distance(Point::ZERO) / 2.0 < 5_001.0);
     }
 
+    fn primitive(statement: &str) -> Vec<Exposed> {
+        let m = Macro {
+            statements: vec![statement.into()],
+        };
+        evaluated(&m, &[])
+    }
+
     #[test]
     fn rotated_thermal_turns_its_centre_about_the_macro_origin() {
-        let m = Macro {
-            statements: vec!["7,2,0,1,0.6,0.1,90".into()],
-        };
-        let pieces = evaluated(&m, &[]);
+        let pieces = primitive("7,2,0,1,0.6,0.1,90");
         assert_eq!(pieces.len(), 4);
         assert_centred(&pieces, Point::from_mm(0.0, 2.0));
     }
 
     #[test]
     fn rotated_moire_keeps_rings_and_cross_hair_together() {
-        let m = Macro {
-            statements: vec!["6,2,0,1,0.1,0.1,1,0.05,1.2,90".into()],
-        };
-        let pieces = evaluated(&m, &[]);
+        let pieces = primitive("6,2,0,1,0.1,0.1,1,0.05,1.2,90");
         assert_eq!(pieces.len(), 3);
         for piece in &pieces {
             assert_centred(std::slice::from_ref(piece), Point::from_mm(0.0, 2.0));
@@ -1481,9 +1482,6 @@ mod tests {
 
     #[test]
     fn thermal_has_four_spokes_gaps() {
-        let m = Macro {
-            statements: vec!["7,0,0,1.0,0.6,0.2,0".into()],
-        };
-        assert_eq!(evaluated(&m, &[]).len(), 4);
+        assert_eq!(primitive("7,0,0,1.0,0.6,0.2,0").len(), 4);
     }
 }

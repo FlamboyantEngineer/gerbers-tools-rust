@@ -30,7 +30,9 @@ comes before all this ([SETS.md](SETS.md)). Drill holes are in
 ## GT-LAYER-2 Layer from the file function
 
 - **2.1** The first of these that names a layer decides: the file's own `TF.FileFunction` (also as a
-  `G04 #@!` comment), the job file's `FileFunction`, the file name.
+  `G04 #@!` comment), the job file's `FileFunction`, the file name. Identification and per-file reports use the
+  last decoded file function before the program ends, even when a set has no room to plot the file.
+  Plain comments and macro statements are not file attributes.
 - **2.2** The values are, in any case of letters:
 
 | File function | Model layer |

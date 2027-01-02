@@ -282,29 +282,29 @@ fn shape_cost(shape: &Shape) -> usize {
 /// Parses and plots a Gerber file. Never fails: what cannot be read is left out and named in
 /// [`Image::warnings`]. Text that is no Gerber file gives an image without items.
 pub fn read(text: &str) -> Image {
-    read_bytes(text.as_bytes())
+    read_limited(warning::strip_bom_str(text), Limits::default())
 }
 
 /// Parses and plots a Gerber file given as bytes. The format is ASCII; a UTF-8 byte order mark
 /// is skipped, attribute values are read as UTF-8, or as Latin-1 when the file is not valid UTF-8,
 /// and other bytes outside ASCII are ignored with a warning.
 pub fn read_bytes(bytes: &[u8]) -> Image {
-    read_limited(bytes, Limits::default())
+    read_limited(&warning::decode(bytes), Limits::default())
 }
 
 /// [`read_bytes`] for one file of a set, whose files together stay inside `budget`. A file that
 /// reaches what the files before it left is cut like one that reaches its own limit, with the
 /// same warning. The flashes that can be lands come with the image.
-pub(crate) fn read_bytes_within(bytes: &[u8], budget: &mut SetBudget) -> (Image, Vec<Flashed>) {
+pub(crate) fn read_within(text: &str, budget: &mut SetBudget) -> (Image, Vec<Flashed>) {
     let limits = Limits::default().with(budget.0, usize::min);
-    let (image, left) = read_counted(bytes, limits);
+    let (image, left) = read_counted(text, limits);
     let used = limits.with(left, usize::saturating_sub);
     budget.0 = budget.0.with(used, usize::saturating_sub);
     image
 }
 
 /// What the Gerber files of one set may still take together, in memory and in work: four times
-/// the limits of one file at the start. For [`read_bytes_within`].
+/// the limits of one file at the start. For [`read_within`].
 #[derive(Debug, Clone)]
 pub(crate) struct SetBudget(Limits);
 
@@ -394,18 +394,18 @@ impl Default for Limits {
     }
 }
 
-fn read_limited(bytes: &[u8], limits: Limits) -> Image {
-    read_counted(bytes, limits).0.0
+fn read_limited(text: &str, limits: Limits) -> Image {
+    read_counted(text, limits).0.0
 }
 
 /// An image with its flashes.
 #[cfg(test)]
 pub(crate) fn read_flashes(bytes: &[u8]) -> (Image, Vec<Flashed>) {
-    read_counted(bytes, Limits::default()).0
+    read_counted(&warning::decode(bytes), Limits::default()).0
 }
 
 /// Reads an image, and gives what it left of `limits`.
-fn read_counted(bytes: &[u8], limits: Limits) -> ((Image, Vec<Flashed>), Limits) {
+fn read_counted(text: &str, limits: Limits) -> ((Image, Vec<Flashed>), Limits) {
     let mut p = Plotter {
         max_items: limits.items,
         segments_left: limits.segments,
@@ -461,12 +461,16 @@ fn read_counted(bytes: &[u8], limits: Limits) -> ((Image, Vec<Flashed>), Limits)
         warnings: Warnings::default(),
         out: Image::default(),
     };
-    let text = warning::decode(bytes);
-    let bytes = text.as_bytes();
-    let ended = p.run(bytes);
+    let ended = scan(text, |at, block| {
+        p.warnings.at = Some(at);
+        match block {
+            Block::Extended(body) => p.extended(body),
+            Block::Word(word) => p.word(word),
+        }
+    });
     p.finish_step_repeat();
     p.warnings.at = None;
-    if !ended && !bytes.trim_ascii().is_empty() {
+    if !ended && !text.trim_ascii().is_empty() {
         p.warnings.warn(
             "gerber.gerber.no-end",
             "the file ends without M02; its end may be missing",
@@ -487,7 +491,7 @@ fn read_counted(bytes: &[u8], limits: Limits) -> ((Image, Vec<Flashed>), Limits)
     let image = p.stack.swap_remove(0);
     p.out.items = image.items;
     p.out.image_negative = p.image_negative;
-    p.out.warnings = p.warnings.into_vec_of(bytes);
+    p.out.warnings = p.warnings.into_vec_of(text.as_bytes());
     let left = Limits {
         items: limits.items.saturating_sub(p.emitted),
         segments: p.segments_left,
@@ -513,39 +517,95 @@ pub(crate) fn commands(block: &str) -> impl Iterator<Item = Cow<'_, str>> {
     })
 }
 
-impl Plotter {
-    /// Reads the commands up to the end of the program: false when there is none.
-    fn run(&mut self, bytes: &[u8]) -> bool {
-        let mut i = 0;
-        while i < bytes.len() {
-            self.warnings.at = Some(i);
-            match bytes[i] {
-                b'%' => {
-                    let end = bytes[i + 1..]
-                        .iter()
-                        .position(|&b| b == b'%')
-                        .map_or(bytes.len(), |e| i + 1 + e);
-                    let body = String::from_utf8_lossy(&bytes[i + 1..end]);
-                    self.extended(&body);
-                    i = end + 1;
-                }
-                b'\r' | b'\n' | b' ' | b'\t' => i += 1,
-                _ => {
-                    let end = bytes[i..]
-                        .iter()
-                        .position(|&b| b == b'*')
-                        .map_or(bytes.len(), |e| i + e);
-                    let word = bytes[i..end].trim_ascii();
-                    if !word.is_empty() && self.word(word) {
-                        return true;
-                    }
-                    i = end + 1;
+enum Block<'a> {
+    Extended(&'a str),
+    Word(&'a [u8]),
+}
+
+/// Follow the same command boundaries and program end for a full plot and a layer lookup.
+/// Structured X2 comments count as extended commands.
+fn scan(text: &str, mut accept: impl FnMut(usize, Block<'_>)) -> bool {
+    let mut rest = text;
+    while !rest.is_empty() {
+        rest = rest.trim_ascii_start();
+        let at = text.len() - rest.len();
+        if let Some(body) = rest.strip_prefix('%') {
+            let (block, next) = body.split_once('%').unwrap_or((body, ""));
+            accept(at, Block::Extended(block));
+            rest = next;
+            continue;
+        }
+        let (word, next) = rest.split_once('*').unwrap_or((rest, ""));
+        rest = next;
+        let mut w = word.trim_ascii_end();
+        // A sequence number and the deprecated prefixes.
+        if let Some(tail) = w.strip_prefix(['N', 'n']) {
+            let after = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+            if after.len() != tail.len() {
+                w = after.trim_ascii_start();
+            }
+        }
+        for prefix in ["G54", "G55"] {
+            w = w.strip_prefix(prefix).unwrap_or(w);
+        }
+        if let Some(body) = w.strip_prefix("G04").or_else(|| w.strip_prefix("G4 ")) {
+            if let Some(attribute) = body
+                .trim_ascii_start()
+                .strip_prefix("#@!")
+                .map(str::trim_ascii)
+                && ["TF", "TA", "TO", "TD"]
+                    .iter()
+                    .any(|c| attribute.starts_with(c))
+            {
+                accept(at, Block::Extended(attribute));
+            }
+        } else if let Some(m) = w.strip_prefix('M').and_then(|s| s.parse::<u32>().ok()) {
+            if m == 0 || m == 2 {
+                return true;
+            }
+        } else if !w.is_empty() {
+            accept(at, Block::Word(w.as_bytes()));
+        }
+    }
+    false
+}
+
+/// Split fields before unescaping, since a comma may itself be escaped.
+fn file_attribute(rest: &str) -> (String, impl Iterator<Item = String> + '_) {
+    let mut parts = rest.trim_start_matches('.').split(',');
+    (
+        x2_unescape(parts.next().unwrap_or_default()),
+        parts.map(x2_unescape),
+    )
+}
+
+/// The last file function before the end of the program, without plotting any objects.
+pub(crate) fn file_function(text: &str) -> Option<Vec<String>> {
+    if !text.contains('T') {
+        return None;
+    }
+    let mut function = None;
+    scan(text, |_, block| {
+        let Block::Extended(body) = block else {
+            return;
+        };
+        let mut parts = commands(body).filter(|s| !s.is_empty()).peekable();
+        if parts.peek().is_some_and(|cmd| cmd.starts_with("AM")) {
+            return;
+        }
+        for cmd in parts {
+            if let Some(rest) = cmd.strip_prefix("TF") {
+                let (name, fields) = file_attribute(rest);
+                if name == "FileFunction" {
+                    function = Some(fields.collect());
                 }
             }
         }
-        false
-    }
+    });
+    function
+}
 
+impl Plotter {
     /// One `%…%` block, which may hold several `*`-terminated commands. A macro definition
     /// keeps all of them.
     fn extended(&mut self, body: &str) {
@@ -664,12 +724,8 @@ impl Plotter {
             "SR" => self.step_repeat(rest),
             "AB" => self.aperture_block(rest),
             "TF" => {
-                let mut parts = rest.trim_start_matches('.').split(',');
-                if let Some(name) = parts.next() {
-                    self.out
-                        .file_attributes
-                        .insert(x2_unescape(name), parts.map(x2_unescape).collect());
-                }
+                let (name, fields) = file_attribute(rest);
+                self.out.file_attributes.insert(name, fields.collect());
             }
             "TO" => {
                 let mut parts = rest.split(',');
@@ -1092,40 +1148,8 @@ impl Plotter {
         self.push_item(self.aperture_item(shape, width, filled));
     }
 
-    /// One word block such as `G01X100Y200D01`. Returns true at the end of the program.
-    fn word(&mut self, w: &[u8]) -> bool {
-        let mut w = w;
-        // A sequence number.
-        if let [b'N' | b'n', rest @ ..] = w {
-            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits > 0 {
-                w = rest[digits..].trim_ascii_start();
-            }
-        }
-        // Deprecated prefixes and modes.
-        for prefix in [b"G54", b"G55"] {
-            if let Some(r) = w.strip_prefix(prefix) {
-                w = r;
-            }
-        }
-        if w.starts_with(b"G04") || w.starts_with(b"G4 ") || w == b"G4" {
-            // X2 attributes written as structured comments: `G04 #@! TO.N,GND*`.
-            let body = w[if w.starts_with(b"G04") { 3 } else { 2 }..].trim_ascii_start();
-            if let Some(attribute) = body.strip_prefix(b"#@!") {
-                let attribute = String::from_utf8_lossy(attribute.trim_ascii());
-                if ["TF", "TA", "TO", "TD"]
-                    .iter()
-                    .any(|c| attribute.starts_with(c))
-                {
-                    self.command(&attribute);
-                }
-            }
-            return false;
-        }
-        if let Some(m) = w.strip_prefix(b"M").and_then(warning::int::<u32>) {
-            // `M02`, `M00` and their short forms end the program: gerbview stops there too.
-            return m == 0 || m == 2;
-        }
+    /// One word block such as `G01X100Y200D01`.
+    fn word(&mut self, w: &[u8]) {
         let mut x = None;
         let mut y = None;
         let mut i = None;
@@ -1240,7 +1264,6 @@ impl Plotter {
             }
             _ => {}
         }
-        false
     }
 
     /// Decodes a coordinate and applies the deprecated `%SF` scale factor of its axis.
@@ -2180,7 +2203,7 @@ fn sweep(from: Point, to: Point, center: Point, ccw: bool) -> f64 {
 /// `\ % * ,` and, in KiCad, every non-ASCII character). A UTF-16 surrogate pair becomes one
 /// character; a control character is dropped, as in gerbview; a malformed escape stays as
 /// written.
-fn x2_unescape(text: &str) -> String {
+pub(crate) fn x2_unescape(text: &str) -> String {
     /// The value and the length of the escape `s` starts with.
     fn unit(s: &str) -> Option<(u32, usize)> {
         let (hex, len) = if let Some(hex) = s.strip_prefix("\\u") {
@@ -2229,6 +2252,20 @@ fn x2_unescape(text: &str) -> String {
 mod tests {
     use super::*;
 
+    #[track_caller]
+    fn arc(item: &Item) -> (Point, Coord, f64) {
+        let Shape::Arc {
+            center,
+            radius,
+            sweep,
+            ..
+        } = item.shape
+        else {
+            panic!("expected an arc, got {item:?}");
+        };
+        (center, radius, sweep)
+    }
+
     const SAMPLE: &str = "G04 test*\n%FSLAX26Y26*%\n%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n\
         %ADD10C,0.1*%\n%ADD11R,1X2*%\n%AMDONUT*1,1,$1,0,0*1,0,$2,0,0*%\n%ADD12DONUT,2X1*%\n\
         D10*\nX0Y0D02*\nX5000000Y0D01*\nG75*\nG03X0Y5000000I-5000000J0D01*\n\
@@ -2251,9 +2288,7 @@ mod tests {
             }
         ));
         assert_eq!(items[0].width, 100_000);
-        let Shape::Arc { sweep, radius, .. } = items[1].shape else {
-            panic!()
-        };
+        let (_, radius, sweep) = arc(&items[1]);
         assert_eq!(radius, 5_000_000);
         assert!((sweep - 90.0).abs() < 1e-6);
         // The donut's clear centre became a hole.
@@ -2304,15 +2339,7 @@ mod tests {
         let img = read(
             "%FSLAX24Y33*%%MOMM*%%ADD10C,0.1*%D10*X10000Y1000D02*G75*G03X20000Y2000I0J1000D01*M02*",
         );
-        let Shape::Arc {
-            center,
-            radius,
-            sweep,
-            ..
-        } = img.items[0].shape
-        else {
-            panic!()
-        };
+        let (center, radius, sweep) = arc(&img.items[0]);
         assert_eq!(center, Point::from_mm(1.0, 2.0));
         assert_eq!(radius, 1_000_000);
         assert!((sweep - 90.0).abs() < 1e-6);
@@ -2457,7 +2484,7 @@ mod robustness_tests {
     #[test]
     fn step_repeat_expansion_is_capped() {
         let img = read_limited(
-            b"%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*%SRX3000Y3000I1J1*%X0Y0D03*%SR*%M02*",
+            "%FSLAX24Y24*%%MOMM*%%ADD10C,1*%D10*%SRX3000Y3000I1J1*%X0Y0D03*%SR*%M02*",
             Limits {
                 items: 10_000,
                 ..Limits::default()
@@ -2520,7 +2547,7 @@ mod robustness_tests {
         let limit = 1_000_000;
         let start = std::time::Instant::now();
         let img = read_limited(
-            repeated.as_bytes(),
+            &repeated,
             Limits {
                 segments: limit,
                 ..Limits::default()
@@ -2537,7 +2564,7 @@ mod robustness_tests {
             + &"X0Y0D03*".repeat(1000)
             + "M02*";
         let img = read_limited(
-            block.as_bytes(),
+            &block,
             Limits {
                 segments: limit,
                 ..Limits::default()
@@ -2590,7 +2617,7 @@ mod robustness_tests {
             exposure: Budget::new(50_000),
             ..Limits::default()
         };
-        let img = read_limited(text.as_bytes(), limits);
+        let img = read_limited(&text, limits);
         assert_eq!(img.items.len(), 1, "{:?}", img.items);
         let limit = limits_hit(&img);
         assert_eq!(limit.len(), 1, "{:?}", img.warnings);
@@ -2798,9 +2825,7 @@ mod behaviour_tests {
             .iter()
             .zip([Point::from_mm(2.0, 0.0), Point::from_mm(1.0, -1.0)])
         {
-            let Shape::Arc { center, sweep, .. } = item.shape else {
-                panic!("{item:?}")
-            };
+            let (center, _, sweep) = arc(item);
             assert_eq!(center, expected);
             assert!((sweep - 360.0).abs() < 1e-9);
         }
@@ -2839,17 +2864,13 @@ mod behaviour_tests {
         let img = read(
             "%FSLAX24Y24*%%MOIN*%%ADD10C,0.005*%G74*D10*X5057Y1969D02*G03X4860Y2165I196J0D01*M02*",
         );
-        let Shape::Arc { center, sweep, .. } = img.items[0].shape else {
-            panic!("{:?}", img.items)
-        };
+        let (center, _, sweep) = arc(&img.items[0]);
         assert_eq!(center, Point::new(12_346_940, 5_001_260));
         assert!((sweep - 90.29).abs() < 0.01, "{sweep}");
         // 2.3 format, a quarter arc from (0.021, 0) to (0.010, 0.010) with I10.
         let img =
             read("%FSLAX23Y23*%%MOIN*%%ADD10C,0.005*%G74*D10*X21Y0D02*G03X10Y10I10J0D01*M02*");
-        let Shape::Arc { sweep, .. } = img.items[0].shape else {
-            panic!("{:?}", img.items)
-        };
+        let (_, _, sweep) = arc(&img.items[0]);
         assert!(sweep.abs() < 100.0, "{sweep}");
     }
 
@@ -2967,15 +2988,7 @@ mod behaviour_tests {
         };
         assert_eq!(start, Point::from_mm(1.0, 2.0));
         assert_eq!(end, Point::from_mm(2.0, 2.0));
-        let Shape::Arc {
-            center,
-            radius,
-            sweep,
-            ..
-        } = img.items[1].shape
-        else {
-            panic!()
-        };
+        let (center, radius, sweep) = arc(&img.items[1]);
         assert_eq!(center, start);
         assert_eq!(radius, 1_000_000);
         assert!((sweep - 90.0).abs() < 1e-6);
@@ -3374,10 +3387,10 @@ mod round8_tests {
     #[test]
     fn bars_that_cross_all_others_are_bounded() {
         // 2 x 30 bars with two long sides each cross in 60 x 60 points.
-        let img = read_limited(grid(30).as_bytes(), crossings(3_000));
+        let img = read_limited(&grid(30), crossings(3_000));
         assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
         assert_eq!(img.items.len(), 1, "only the disc is left");
-        let img = read_limited(grid(30).as_bytes(), crossings(5_000));
+        let img = read_limited(&grid(30), crossings(5_000));
         assert_eq!(img.warnings, []);
         assert_eq!(img.items.len(), 2);
         // A million points are refused before they are worked out.
@@ -3396,7 +3409,7 @@ mod round8_tests {
             write!(t, ",{x:.3},0,{:.3},1", x + 0.005).unwrap();
         }
         t += ",2,-1,0,-1,0*%%ADD10A*%D10*X0Y0D02*X90000D01*M02*";
-        let img = read_limited(t.as_bytes(), crossings(10_000));
+        let img = read_limited(&t, crossings(10_000));
         assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
         // The comb itself, at both ends of the draw; the first has the drawn path.
         let at: Vec<_> = img.items.iter().map(|i| i.shape.bbox().min).collect();
@@ -3418,11 +3431,11 @@ mod round8_tests {
             exposure: Budget::new(100_000),
             ..Limits::default()
         };
-        let ((img, _), left) = read_counted(t.as_bytes(), limits);
+        let ((img, _), left) = read_counted(&t, limits);
         assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
         assert_eq!(left.exposure.vertices, 0);
         // With the real limits it stops at what one operation may hold.
-        let ((img, _), left) = read_counted(t.as_bytes(), Limits::default());
+        let ((img, _), left) = read_counted(&t, Limits::default());
         assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
         let used = Budget::MAX_VERTICES - left.exposure.vertices;
         assert!(used < MAX_HELD_VERTICES + 1_000, "{used}");
@@ -3437,7 +3450,7 @@ mod round8_tests {
         };
         let thermals = "7,0,0,99999,9999,1,0*".repeat(1_000);
         let t = format!("{HEAD}%AMA*{thermals}%%ADD10A*%M02*");
-        let ((img, _), left) = read_counted(t.as_bytes(), limits);
+        let ((img, _), left) = read_counted(&t, limits);
         assert_eq!(limits_hit(&img).len(), 1, "{:?}", img.warnings);
         assert_eq!(left.macro_segments, 0);
         // It stopped long before the last of the 1 000 statements.
@@ -3447,7 +3460,7 @@ mod round8_tests {
         for d in 10..110 {
             write!(t, "%ADD{d}A*%").unwrap();
         }
-        let ((img, _), left) = read_counted((t + "M02*").as_bytes(), limits);
+        let ((img, _), left) = read_counted(&(t + "M02*"), limits);
         let hit = limits_hit(&img);
         assert_eq!(hit.len(), 1, "{:?}", img.warnings);
         assert!(hit[0].count > 40, "{hit:?}");
@@ -3504,7 +3517,7 @@ mod round8_tests {
             sweep: Budget::new(100_000),
             ..Limits::default()
         };
-        let ((img, _), left) = read_counted(t.as_bytes(), limits);
+        let ((img, _), left) = read_counted(&t, limits);
         assert_eq!(limits_hit(&img).len(), 2, "{:?}", img.warnings);
         assert_eq!(left.sweep.vertices, 0);
         // One body a draw, not 300, each with its path. A straight draw stays exact while the
@@ -3528,17 +3541,14 @@ mod round8_tests {
             ..Limits::default()
         });
         let read: Vec<(usize, usize)> = (0..4)
-            .map(|_| read_bytes_within(t.as_bytes(), &mut budget).0)
+            .map(|_| read_within(&t, &mut budget).0)
             .map(|img| (img.items.len(), limits_hit(&img).len()))
             .collect();
         assert_eq!(read, [(100, 0), (100, 0), (50, 1), (0, 1)]);
         // A set starts with four files' worth, and one file cannot take more than its own.
         let mut budget = SetBudget::default();
         assert_eq!(budget.0.items, 4 * MAX_ITEMS);
-        assert_eq!(
-            read_bytes_within(t.as_bytes(), &mut budget).0,
-            super::read(&t)
-        );
+        assert_eq!(read_within(&t, &mut budget).0, super::read(&t));
         assert_eq!(budget.0.items, 4 * MAX_ITEMS - 100);
         assert_eq!(budget.0.segments, 4 * MAX_SEGMENTS - 100);
     }

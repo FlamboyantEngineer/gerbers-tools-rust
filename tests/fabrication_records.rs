@@ -318,7 +318,6 @@ fn a_job_file_states_the_build_of_the_board() {
     assert_eq!(silent.build, BuildOptions::default());
 }
 
-/// A job of two copper layers and a through drill whose step has `files`.
 /// GT-LAYER-5.5: a profile says that the edge is plated, not where. Written again it says the same.
 #[test]
 fn a_plated_profile_says_that_the_edge_is_plated() {
@@ -348,6 +347,7 @@ fn a_plated_profile_says_that_the_edge_is_plated() {
     }
 }
 
+/// A job of two copper layers and a through drill whose step has `files`.
 fn job(files: &[(&str, &str)]) -> Board {
     let mut matrix = "STEP {\nCOL=1\nNAME=PCB\n}\n".to_owned();
     for (i, (name, kind, more)) in [

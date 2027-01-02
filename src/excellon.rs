@@ -113,7 +113,13 @@ pub struct ReadOptions<'a> {
 /// Parses an Excellon drill file. Never fails: what cannot be read is left out and named in
 /// [`DrillFile::warnings`].
 pub fn read(text: &str) -> DrillFile {
-    read_bytes(text.as_bytes())
+    read_within(
+        warning::strip_bom_str(text),
+        &ReadOptions::default(),
+        None,
+        MAX_HOLES,
+    )
+    .file
 }
 
 /// Parses an Excellon drill file given as bytes. A UTF-8 byte order mark is skipped and bytes
@@ -137,7 +143,7 @@ pub fn read_bytes(bytes: &[u8]) -> DrillFile {
 /// assert_eq!(excellon::read_with(text, &options).holes[0].start.x, 100_000_000);
 /// ```
 pub fn read_with(bytes: &[u8], options: &ReadOptions<'_>) -> DrillFile {
-    read_within(bytes, options, None, MAX_HOLES).file
+    read_within(&warning::decode(bytes), options, None, MAX_HOLES).file
 }
 
 /// What a drill file says of a hole beside its geometry.
@@ -151,6 +157,8 @@ pub(crate) struct HoleFacts {
 /// A drill file as [`read_within`] gives it.
 pub(crate) struct ReadDrill {
     pub(crate) file: DrillFile,
+    /// The active X2 file function, before any job or filename fallback.
+    pub(crate) function: Option<String>,
     /// One for each hole of the file.
     pub(crate) facts: Vec<HoleFacts>,
     /// The number format that a set may try to improve on.
@@ -197,13 +205,12 @@ impl std::fmt::Display for Format {
 /// `None` when the caller or the file gives the digits (or writes no integer coordinates). At most
 /// `max_holes` holes are read: a set gives what its other files have left.
 pub(crate) fn read_within(
-    bytes: &[u8],
+    text: &str,
     options: &ReadOptions<'_>,
     forced: Option<Format>,
     max_holes: usize,
 ) -> ReadDrill {
-    let text = String::from_utf8_lossy(warning::strip_bom(bytes));
-    let mut r = Reader::new(&text);
+    let mut r = Reader::new(text);
     if let Some(given) = options.format {
         r.metric = given.metric;
         r.int_digits = given.int_digits.min(9);
@@ -215,7 +222,7 @@ pub(crate) fn read_within(
     r.forced = forced;
     r.max_holes = max_holes.min(MAX_HOLES);
     let mut at = 0;
-    let ended = lines(&text).any(|raw| {
+    let ended = lines(text).any(|raw| {
         r.warnings.at = Some(at);
         // One byte ended the line; a CR LF leaves an empty line between its two.
         at += raw.len() + 1;
@@ -228,7 +235,7 @@ pub(crate) fn read_within(
             "the file ends without M30; its end may be missing",
         );
     }
-    r.finish(options, &text)
+    r.finish(options, text)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -350,6 +357,31 @@ fn end_program(cmd: &str) -> bool {
     cmd.strip_prefix("M30")
         .or_else(|| cmd.strip_prefix("M00"))
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['X', 'Y', '*']))
+}
+
+fn attribute(comment: &str) -> Option<&str> {
+    comment
+        .strip_prefix("#@!")?
+        .split('*')
+        .next()
+        .map(str::trim)
+}
+
+fn function_value(attribute: &str) -> Option<String> {
+    let value = attribute.strip_prefix("TF.FileFunction,")?;
+    Some(crate::gerber::x2_unescape(value.trim()))
+}
+
+/// Read the active file function without interpreting any drill moves.
+pub(crate) fn file_function(text: &str) -> Option<String> {
+    if !text.contains("TF.FileFunction,") {
+        return None;
+    }
+    lines(text)
+        .take_while(|raw| !end_program(&block(raw)))
+        .filter_map(|raw| attribute(raw.trim_start().strip_prefix(';')?.trim_start()))
+        .filter_map(function_value)
+        .last()
 }
 
 /// Whether text without an `M48` header is a drill program all the same: it declares a unit or
@@ -737,25 +769,28 @@ impl Reader {
     }
 
     fn comment(&mut self, comment: &str) {
-        let c = comment.to_ascii_uppercase();
-        let attribute = c.strip_prefix("#@!").map(str::trim_start);
-        if let Some(a) = attribute {
-            if let Some(f) = layers::file_function_in(comment) {
-                self.file_function = Some(f.trim().to_owned());
-            } else if let Some(f) = a.strip_prefix("TA.APERFUNCTION,") {
-                self.current_type = layers::plating_from_function(f);
-                self.current_function = layers::hole_from_function(f);
+        if let Some(a) = attribute(comment) {
+            if let Some(f) = function_value(a) {
+                self.file_function = Some(f);
+            } else if let Some((name, value)) = a.split_once(',')
+                && name.eq_ignore_ascii_case("TA.AperFunction")
+            {
+                // Uppercasing first would turn short Unicode escapes into long ones.
+                let f = crate::gerber::x2_unescape(value);
+                self.current_type = layers::plating_from_function(&f);
+                self.current_function = layers::hole_from_function(&f);
                 // A one-sided type does not name its side, which is then taken to be the top.
-                self.current_protection = layers::via_type_from_function(f)
+                self.current_protection = layers::via_type_from_function(&f)
                     .map(|kind| ViaProtection::from_ipc4761(kind, Side::Top))
                     .unwrap_or_default();
-            } else if matches!(a.trim_end_matches('*'), "TD" | "TD.APERFUNCTION") {
+            } else if a.eq_ignore_ascii_case("TD") || a.eq_ignore_ascii_case("TD.AperFunction") {
                 self.current_type = None;
                 self.current_function = None;
                 self.current_protection = ViaProtection::default();
             }
             return;
         }
+        let c = comment.to_ascii_uppercase();
         if c.contains("TYPE=NON_PLATED") || c.contains("TYPE=NPTH") {
             self.current_type = Some(false);
         } else if c.contains("TYPE=PLATED") || c.contains("TYPE=PTH") {
@@ -1398,6 +1433,7 @@ impl Reader {
         self.out.warnings = self.warnings.into_vec_of(text.as_bytes());
         ReadDrill {
             file: self.out,
+            function: self.file_function,
             facts,
             assumed: self.assumed,
             pair_from_name,

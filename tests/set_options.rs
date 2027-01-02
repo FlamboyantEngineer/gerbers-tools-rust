@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use gerber_tools::excellon::Format;
 use gerber_tools::{
-    FileHint, FileKind, Limits, SetOptions, SetRead, SourceBytes, group_files, open_group_with,
-    read_set_with,
+    FileHint, FileKind, Limits, SetOptions, SetRead, SourceBytes, group_files, identify,
+    open_group_with, read_set_with,
 };
 
 const FLASH: &str = "%FSLAX46Y46*%%MOMM*%%ADD10C,1*%D10*X0Y0D03*M02*";
@@ -33,6 +33,47 @@ fn kinds(set: &SetRead) -> Vec<(&str, FileKind)> {
         .iter()
         .map(|f| (f.name.as_str(), f.kind))
         .collect()
+}
+
+/// GT-LAYER-2.1 and 5.5: an identification-only read must agree with the full plot.
+#[test]
+fn an_escaped_profile_function_survives_the_object_limit() {
+    let name = "outline.gtl";
+    let text = "%FSLAX46Y46*%%MOMM*%G04 #@! TF.FileFunction,Copper,L1,Top*\
+        %TF.FileFunc\ntion,Pro\\u0066ile,\\u0050*%G04 TF.FileFunction,Legend*\
+        M02*%TF.FileFunction,Copper,L2,Bot*%";
+    let expected = FileKind::Gerber(Some(Layer::BoardOutline));
+    assert_eq!(identify(name, text), expected);
+    let mut options = SetOptions::default();
+    for limit in [usize::MAX, 0] {
+        options.limits.objects = limit;
+        let set = read(&[(name, text)], &options);
+        assert_eq!(set.files[0].kind, expected);
+        assert_eq!(set.files[0].function.as_deref(), Some("Profile,P"));
+        assert!(set.design.board.unwrap().build.edge_plating);
+    }
+}
+
+/// GT-DRILL-5.1 and 5.3: a tool can override the file's declared plating.
+#[test]
+fn drill_reports_and_tools_use_decoded_active_attributes() {
+    let name = "a-PTH.drl";
+    let text = "M48\n; #@! TF.FileFunction,Plated,1,4,PTH\n\
+        ; #@! TF.FileFunction,Non\\u0050lated,1,\\u0032,NPTH*\nMETRIC\n\
+        T1C0.5\n; #@! TA.AperFunction,Pl\\u0061ted,PTH,ViaDrill,V\\u0049I\n\
+        T2C0.3\n%\nT1\nX1.0Y1.0\nT2\nX2.0Y1.0\nM30\n; #@! TF.FileFunction,Plated,1,4,PTH\n";
+    let expected = FileKind::Drill {
+        plated: Some(false),
+    };
+    assert_eq!(identify(name, text), expected);
+    let set = read(&[(name, text)], &SetOptions::default());
+    let file = &set.files[0];
+    assert_eq!(file.kind, expected);
+    assert_eq!(file.function.as_deref(), Some("NonPlated,1,2,NPTH"));
+    let board = set.design.board.unwrap();
+    assert_eq!(board.copper_layer_count, 2);
+    assert!(!board.holes[0].drill.plated);
+    assert!(board.holes[1].drill.plated && board.holes[1].protection.capped);
 }
 
 /// GT-SET-1.1, GT-SET-2.1: layers that no name tells are given by the caller.

@@ -358,8 +358,8 @@ impl DrillLayers {
 /// An Excellon file read with an assumed number format.
 struct Guessed<'a> {
     name: &'a str,
-    /// A copy, because the set does not keep the bytes of its files.
-    data: Vec<u8>,
+    /// Keep decoded text for the alternative formats. A set releases each file as it goes.
+    text: String,
     job_function: Option<&'a str>,
     plated: Option<bool>,
     format: excellon::Format,
@@ -419,11 +419,10 @@ impl SetBudget {
     /// nothing is left, files are only identified.
     fn read_gerber(&mut self, text: &str) -> (gerber::Image, Vec<flash::Flashed>) {
         if !self.images.is_full() {
-            return gerber::read_bytes_within(text.as_bytes(), &mut self.images);
+            return gerber::read_within(text, &mut self.images);
         }
         let mut image = gerber::Image::default();
-        if let Some(function) = layers::file_function_in(text) {
-            let values = function.split(',').map(str::to_owned).collect();
+        if let Some(values) = gerber::file_function(text) {
             image
                 .file_attributes
                 .insert("FileFunction".to_owned(), values);
@@ -489,7 +488,7 @@ impl<'a> SetReader<'a> {
         let order = self.files.len();
         let job_function = job.and_then(|j| j.function.as_deref());
         let text = warning::decode(data);
-        let kind = layers::identify_with(name, &text, job_function);
+        let kind = layers::classify(&text);
         self.files.push(FileReport {
             name: path.to_owned(),
             kind,
@@ -511,10 +510,11 @@ impl<'a> SetReader<'a> {
                 };
                 let excellon::ReadDrill {
                     file: mut d,
+                    function,
                     mut facts,
                     assumed: format,
                     pair_from_name,
-                } = excellon::read_within(data, &options, None, max_holes);
+                } = excellon::read_within(&text, &options, None, max_holes);
                 self.budget.holes = self.budget.holes.saturating_sub(d.holes.len());
                 set_plating(&mut d.holes, &mut facts, hint.plated);
                 let first = self.design.diagnostics.len();
@@ -522,9 +522,8 @@ impl<'a> SetReader<'a> {
                 self.files[order].kind = FileKind::Drill {
                     plated: hint.plated.or(d.plated),
                 };
-                self.files[order].function = layers::file_function_in(&text)
-                    .or(job_function)
-                    .map(|f| f.trim().to_owned());
+                self.files[order].function =
+                    function.or_else(|| job_function.map(|f| f.trim().to_owned()));
                 let layers = hint.span.map_or_else(
                     || DrillLayers::new(d.layers, pair_from_name, name),
                     DrillLayers::given,
@@ -542,7 +541,7 @@ impl<'a> SetReader<'a> {
                     from_gerber: false,
                     guessed: format.map(|format| Guessed {
                         name,
-                        data: data.to_vec(),
+                        text: text.into_owned(),
                         job_function,
                         plated: hint.plated,
                         format,
@@ -1242,7 +1241,7 @@ fn refit_guessed_formats(board: &Board, drills: &mut [Drills<'_>], design: &mut 
                 job_function: g.job_function,
                 format: None,
             };
-            let mut read = excellon::read_within(&g.data, &options, Some(format), g.max_holes);
+            let mut read = excellon::read_within(&g.text, &options, Some(format), g.max_holes);
             set_plating(&mut read.file.holes, &mut read.facts, g.plated);
             let b = holes_bbox(&read.file.holes);
             if !fits_within(&b, &art) {

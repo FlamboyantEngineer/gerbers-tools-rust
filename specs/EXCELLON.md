@@ -94,6 +94,8 @@ holes and slots, plating, layer pair, warnings.
   makes vias closed as that IPC-4761 type says (`Hole::protection`). A one-sided type is taken to be on the top,
   since the file does not name the side. `TD` or `TD.AperFunction` clears plating and via type for
   subsequent definitions. Deleting an unrelated attribute leaves both in force.
+- **5.4** In `#@!` comments, file and aperture functions use the X2 escapes of GT-GERBER-9.3. The last
+  file function before the end of the program gives the file's plating and layer pair.
 
 ## GT-DRILL-6 Layer pair
 

@@ -2249,22 +2249,23 @@ pub(crate) fn x2_unescape(text: &str) -> String {
 }
 
 #[cfg(test)]
+#[track_caller]
+fn arc(item: &Item) -> (Point, Coord, f64) {
+    let Shape::Arc {
+        center,
+        radius,
+        sweep,
+        ..
+    } = item.shape
+    else {
+        panic!("expected an arc, got {item:?}");
+    };
+    (center, radius, sweep)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[track_caller]
-    fn arc(item: &Item) -> (Point, Coord, f64) {
-        let Shape::Arc {
-            center,
-            radius,
-            sweep,
-            ..
-        } = item.shape
-        else {
-            panic!("expected an arc, got {item:?}");
-        };
-        (center, radius, sweep)
-    }
 
     const SAMPLE: &str = "G04 test*\n%FSLAX26Y26*%\n%MOMM*%\n%TF.FileFunction,Copper,L1,Top*%\n\
         %ADD10C,0.1*%\n%ADD11R,1X2*%\n%AMDONUT*1,1,$1,0,0*1,0,$2,0,0*%\n%ADD12DONUT,2X1*%\n\
